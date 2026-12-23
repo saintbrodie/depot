@@ -132,6 +132,15 @@ export const AssetCard: React.FC<Props> = ({
               ? ' · Originals' : ''}
           </span>
           <div style={{ display: 'flex', gap: 4 }}>
+            {asset.retrieval_evidence?.source === 'unreviewed_local_observation' && (
+              <span
+                className="badge badge-accent"
+                title="Matched via unreviewed local model observation"
+                style={{ background: 'rgba(11,13,17,0.86)' }}
+              >
+                Unreviewed AI
+              </span>
+            )}
             {asset.has_video && (
               <span className="badge badge-accent" style={{ background: 'rgba(11,13,17,0.82)' }}>
                 <Film size={11} /> Video

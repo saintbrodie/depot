@@ -10,6 +10,7 @@ import {
   LayoutGrid,
   List,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Tag as TagIcon,
   X,
@@ -18,7 +19,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { api, formatBytes, formatDate, formatFormatLabel } from '../api';
 import { useAuth } from '../AuthContext';
 import { AssetCard } from '../components/AssetCard';
-import { AssetSummary, CollectionSummary, Facets } from '../types';
+import { Modal } from '../components/Modal';
+import { AssetSummary, BulkPreviewResponse, CollectionSummary, Facets } from '../types';
 
 interface Props {
   searchQuery: string;
@@ -181,6 +183,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const collectionId = searchParams.get('collection_id') || '';
   const availability = searchParams.get('availability') || '';
   const hasPreview = searchParams.get('has_preview') || '';
+  const searchModeParam = searchParams.get('mode') || 'keyword';
+  const searchMode: 'keyword' | 'hybrid' | 'semantic' =
+    searchModeParam === 'hybrid' || searchModeParam === 'semantic' ? searchModeParam : 'keyword';
+  const [actualMode, setActualMode] = useState<string>('keyword');
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null);
 
   const [openSections, setOpenSections] = useState<Record<FilterSectionKey, boolean>>(() => ({
     libraries: true,
@@ -284,6 +291,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const [bulkCollectionId, setBulkCollectionId] = useState('');
   const [bulkPublisherInput, setBulkPublisherInput] = useState('');
   const [bulkCategorySlug, setBulkCategorySlug] = useState('');
+  const [bulkPreview, setBulkPreview] = useState<{ action: string; extra: Record<string, any>; data: BulkPreviewResponse } | null>(null);
+  const [lastBatchId, setLastBatchId] = useState<string | null>(null);
+  const [smartModalOpen, setSmartModalOpen] = useState(false);
+  const [smartName, setSmartName] = useState('');
+  const [smartScope, setSmartScope] = useState<'team' | 'project' | 'personal'>('team');
 
   useEffect(() => {
     api<{ items: CollectionSummary[] }>('/api/collections')
@@ -333,6 +345,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       if (collectionId) params.set('collection_id', collectionId);
       if (availability) params.set('availability', availability);
       if (hasPreview === 'true' || hasPreview === 'false') params.set('has_preview', hasPreview);
+      if (searchMode !== 'keyword') params.set('mode', searchMode);
       if (shelf === 'favorites') params.set('favorites_only', 'true');
       params.set('sort', sort);
       params.set('page', String(page));
@@ -343,6 +356,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         total: number;
         total_pages: number;
         facets: Facets;
+        search_mode_actual?: string;
+        fallback_reason?: string | null;
       }>(`/api/assets?${params.toString()}`);
 
       for (const asset of res.items) {
@@ -353,6 +368,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       setTotal(res.total);
       setTotalPages(res.total_pages);
       setFacets(res.facets);
+      setActualMode(res.search_mode_actual || 'keyword');
+      setFallbackReason(res.fallback_reason || null);
       facetsLoadedRef.current = true;
     } catch (err: any) {
       notify(err.message || 'Failed loading assets', 'error');
@@ -373,6 +390,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     collectionId,
     availability,
     hasPreview,
+    searchMode,
     shelf,
     sort,
     page,
@@ -479,18 +497,39 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     setOpenSections((prev) => ({ ...prev, [k]: !prev[k] }));
   };
 
-  const runBulk = async (action: string, extra: Record<string, any> = {}) => {
+  const buildBulkPayload = (action: string, extra: Record<string, any> = {}) => {
     const ids = Array.from(selected);
-    if (!ids.length) return;
     const sharedAction = ['add_tags', 'remove_tags', 'add_to_collection'].includes(action);
     const groups = photoSelectionGroups.current;
     const assetIds = ids.filter((id) => !sharedAction || !groups.has(id));
     const photoGroupIds = Array.from(new Set(sharedAction ? ids.flatMap((id) => groups.get(id) ?? []) : []));
+    return { ids, payload: { asset_ids: assetIds, photo_group_ids: photoGroupIds, action, ...extra } };
+  };
+
+  const previewBulk = async (action: string, extra: Record<string, any> = {}) => {
+    const { ids, payload } = buildBulkPayload(action, extra);
+    if (!ids.length) return;
     try {
-      await api('/api/assets/bulk', {
+      const data = await api<BulkPreviewResponse>('/api/assets/bulk/preview', {
         method: 'POST',
-        body: JSON.stringify({ asset_ids: assetIds, photo_group_ids: photoGroupIds, action, ...extra }),
+        body: JSON.stringify(payload),
       });
+      setBulkPreview({ action, extra, data });
+    } catch (err: any) {
+      notify(err.message || 'Bulk preview failed', 'error');
+    }
+  };
+
+  const runBulk = async (action: string, extra: Record<string, any> = {}) => {
+    const { ids, payload } = buildBulkPayload(action, extra);
+    if (!ids.length) return;
+    try {
+      const res = await api<{ batch_id?: string | null; reversible?: boolean }>('/api/assets/bulk', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setBulkPreview(null);
+      if (res.reversible && res.batch_id) setLastBatchId(res.batch_id);
       notify(`Applied bulk action to ${ids.length} asset(s)`, 'success');
       setSelected(new Set());
       setBulkTagInput('');
@@ -500,6 +539,52 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       loadAssets();
     } catch (err: any) {
       notify(err.message || 'Bulk action failed', 'error');
+    }
+  };
+
+  const undoLastBulk = async () => {
+    if (!lastBatchId) return;
+    try {
+      await api(`/api/assets/bulk/${lastBatchId}/undo`, { method: 'POST' });
+      setLastBatchId(null);
+      notify('Reverted last bulk edit', 'success');
+      loadAssets();
+    } catch (err: any) {
+      notify(err.message || 'Undo failed', 'error');
+    }
+  };
+
+  const saveSmartCollection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!smartName.trim()) return;
+    try {
+      await api('/api/smart-collections', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: smartName.trim(),
+          scope: smartScope,
+          definition: {
+            query_version: '1',
+            q: searchQuery.trim() || null,
+            library_id: libraryId || null,
+            category: category || null,
+            kind: assetKind || null,
+            application: application || null,
+            package_format: pkgFormat || null,
+            folder: folder || null,
+            tags: tagSlug ? tagSlug.split(',').map((s) => s.trim()).filter(Boolean) : [],
+            availability: availability || null,
+            has_preview: hasPreview === 'true' ? true : hasPreview === 'false' ? false : null,
+            mode: searchMode,
+            sort,
+          },
+        }),
+      });
+      setSmartModalOpen(false);
+      setSmartName('');
+      notify('Saved dynamic smart collection', 'success');
+    } catch (err: any) {
+      notify(err.message || 'Failed saving smart collection', 'error');
     }
   };
 
@@ -974,6 +1059,32 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
 
             <select
               className="select"
+              aria-label="Search mode"
+              style={{ height: 32, padding: '0 10px' }}
+              value={searchMode}
+              onChange={(e) => updateParams({ mode: e.target.value === 'keyword' ? null : e.target.value })}
+            >
+              <option value="keyword">Mode: Keyword</option>
+              <option value="hybrid">Mode: Hybrid</option>
+              <option value="semantic">Mode: Semantic</option>
+            </select>
+            {fallbackReason && searchMode !== 'keyword' && (
+              <span className="badge badge-neutral" title={fallbackReason}>
+                Using {actualMode}
+              </span>
+            )}
+            {!isGuest && (activeFilterCount > 0 || searchQuery.trim()) && (
+              <button type="button" className="btn btn-sm" onClick={() => setSmartModalOpen(true)}>
+                <FolderPlus size={13} /> Save Smart View
+              </button>
+            )}
+            {!isGuest && lastBatchId && (
+              <button type="button" className="btn btn-sm" onClick={undoLastBulk}>
+                <RotateCcw size={13} /> Undo Bulk Edit
+              </button>
+            )}
+            <select
+              className="select"
               aria-label="Sort assets"
               style={{ height: 32, padding: '0 10px' }}
               value={sort}
@@ -1235,7 +1346,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
               type="button"
               className="btn btn-sm"
               disabled={!bulkTagInput.trim()}
-              onClick={() => runBulk('add_tags', { tag_names: bulkTagInput.split(',').map((s) => s.trim()) })}
+              onClick={() => previewBulk('add_tags', { tag_names: bulkTagInput.split(',').map((s) => s.trim()) })}
             >
               <TagIcon size={12} /> Tag
             </button>
@@ -1258,11 +1369,36 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
               type="button"
               className="btn btn-sm"
               disabled={!bulkCollectionId}
-              onClick={() => runBulk('add_to_collection', { collection_id: bulkCollectionId })}
+              onClick={() => previewBulk('add_to_collection', { collection_id: bulkCollectionId })}
             >
               <FolderPlus size={12} /> Add
             </button>
           </div>
+
+          {facets && (
+            <div style={{ display: 'flex', gap: 5 }}>
+              <select
+                className="select"
+                aria-label="Bulk target category"
+                style={{ height: 32, padding: '0 8px' }}
+                value={bulkCategorySlug}
+                onChange={(e) => setBulkCategorySlug(e.target.value)}
+              >
+                <option value="">Category…</option>
+                {facets.categories.map((c) => (
+                  <option key={c.slug} value={c.slug}>{c.name}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!bulkCategorySlug}
+                onClick={() => previewBulk('set_category', { category_slug: bulkCategorySlug })}
+              >
+                Move
+              </button>
+            </div>
+          )}
 
           {user?.role === 'admin' && (
             <>
@@ -1279,35 +1415,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                   type="button"
                   className="btn btn-sm"
                   disabled={!bulkPublisherInput.trim()}
-                  onClick={() => runBulk('set_publisher', { publisher: bulkPublisherInput.trim() })}
+                  onClick={() => previewBulk('set_publisher', { publisher: bulkPublisherInput.trim() })}
                 >
                   Apply
                 </button>
               </div>
-              {facets && (
-                <div style={{ display: 'flex', gap: 5 }}>
-                  <select
-                    className="select"
-                    aria-label="Bulk target category"
-                    style={{ height: 32, padding: '0 8px' }}
-                    value={bulkCategorySlug}
-                    onChange={(e) => setBulkCategorySlug(e.target.value)}
-                  >
-                    <option value="">Category…</option>
-                    {facets.categories.map((c) => (
-                      <option key={c.slug} value={c.slug}>{c.name}</option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!bulkCategorySlug}
-                    onClick={() => runBulk('set_category', { category_slug: bulkCategorySlug })}
-                  >
-                    Move
-                  </button>
-                </div>
-              )}
               <button type="button" className="btn btn-sm" onClick={() => runBulk('reindex')}>
                 <RefreshCw size={12} /> Reindex
               </button>
@@ -1327,6 +1439,91 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           </button>
         </div>
       )}
+
+      <Modal
+        open={Boolean(bulkPreview)}
+        onClose={() => setBulkPreview(null)}
+        title="Preview Bulk Change"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setBulkPreview(null)}>Cancel</button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!bulkPreview || bulkPreview.data.target_count === 0}
+              onClick={() => bulkPreview && runBulk(bulkPreview.action, bulkPreview.extra)}
+            >
+              Apply to {bulkPreview?.data.affected_count ?? 0} item(s)
+            </button>
+          </>
+        }
+      >
+        {bulkPreview && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+              Action: <strong>{bulkPreview.action.replace(/_/g, ' ')}</strong> ·{' '}
+              {bulkPreview.data.reversible ? 'Reversible (audit + undo)' : 'Non-reversible'}
+            </div>
+            {bulkPreview.data.warnings.map((w, idx) => (
+              <div key={idx} className="badge badge-danger">{w}</div>
+            ))}
+            <div className="data-table-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
+              <table className="data-table">
+                <thead>
+                  <tr><th>Asset</th><th>Before</th><th>After</th></tr>
+                </thead>
+                <tbody>
+                  {bulkPreview.data.changes.map((c) => (
+                    <tr key={c.asset_id}>
+                      <td>{c.title}</td>
+                      <td className="mono" style={{ fontSize: 12 }}>
+                        {Array.isArray(c.before) ? c.before.join(', ') || '—' : String(c.before)}
+                      </td>
+                      <td className="mono" style={{ fontSize: 12 }}>
+                        {Array.isArray(c.after) ? c.after.join(', ') || '—' : String(c.after)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={smartModalOpen}
+        onClose={() => setSmartModalOpen(false)}
+        title="Save Smart Collection"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setSmartModalOpen(false)}>Cancel</button>
+            <button type="submit" form="save-smart-col-form" className="btn btn-primary">Save</button>
+          </>
+        }
+      >
+        <form id="save-smart-col-form" onSubmit={saveSmartCollection} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="field">
+            <label htmlFor="smart-col-name">Name</label>
+            <input
+              id="smart-col-name"
+              className="input"
+              placeholder="e.g. Dark Metal Textures"
+              value={smartName}
+              onChange={(e) => setSmartName(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="smart-col-scope">Visibility</label>
+            <select id="smart-col-scope" className="select" value={smartScope} onChange={(e) => setSmartScope(e.target.value as any)}>
+              <option value="team">Team (re-evaluated per viewer)</option>
+              <option value="project">Project</option>
+              <option value="personal">Personal</option>
+            </select>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

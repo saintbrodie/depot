@@ -60,6 +60,92 @@ export interface AssetSummary {
   display_path: string;
   indexed_at: string | null;
   photo_group?: PhotoGroup;
+  retrieval_evidence?: {
+    source: string;
+    observation_id?: string;
+    modality?: string;
+    model?: string;
+    confidence?: number | null;
+    short_description?: string;
+  };
+}
+
+export interface SmartCollectionDefinition {
+  query_version?: '1';
+  q?: string | null;
+  library_id?: string | null;
+  category?: string | null;
+  kind?: string | null;
+  application?: string | null;
+  package_format?: string | null;
+  folder?: string | null;
+  tags?: string[];
+  availability?: string | null;
+  has_preview?: boolean | null;
+  mode?: 'keyword' | 'semantic' | 'hybrid';
+  sort?: string;
+}
+
+export interface SmartCollection {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  scope: 'personal' | 'team' | 'project';
+  project_code: string | null;
+  color: string;
+  owner_id: string | null;
+  query_version: string;
+  definition: SmartCollectionDefinition;
+  asset_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BulkPreviewResponse {
+  action: string;
+  target_count: number;
+  affected_count: number;
+  reversible: boolean;
+  changes: { asset_id: string; title: string; before: unknown; after: unknown }[];
+  warnings: string[];
+}
+
+export interface CatalogHealth {
+  library_id: string | null;
+  denominators: {
+    total_assets: number;
+    total_libraries: number;
+    online_libraries: number;
+    offline_libraries: number;
+    excluded_rules_count: number;
+  };
+  uncategorized: {
+    count: number;
+    items: { id: string; title: string; relative_path: string; package_format: string; kind: string }[];
+  };
+  unknown_format_count: number;
+  missing_previews: {
+    count: number;
+    items: { id: string; title: string; relative_path: string; package_format: string }[];
+  };
+  stale_previews_count: number;
+  offline_or_missing_count: number;
+  exact_duplicates: {
+    group_count: number;
+    groups: {
+      sha256: string;
+      byte_size: number;
+      count: number;
+      assets: { id: string; library_id: string; library_name: string; title: string; relative_path: string }[];
+    }[];
+  };
+  failed_jobs_count: number;
+  pending_reviews: {
+    photo_reviews: number;
+    relationship_reviews: number;
+    ai_suggestions: number;
+  } | null;
 }
 
 export interface PhotoFile extends AssetSummary {

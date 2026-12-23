@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timezone
 from typing import Literal
 
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, or_, select
@@ -15,7 +17,9 @@ from app.api.deps import (
     get_client_ip,
     require_admin,
     require_asset,
+    require_download,
     require_non_guest,
+    require_preview,
     require_search,
     request_token,
     serialize_asset_detail,
@@ -31,10 +35,12 @@ from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrenc
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoTag
 from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
+from app.models.universal import BulkChangeBatch
 from app.models.user import User
+from app.services.agent_context import DEFAULT_LIMIT, DEFAULT_MAX_BYTES, MAX_LIMIT, MAX_MAX_BYTES, MIN_MAX_BYTES, build_agent_context
 from app.services.archives import get_or_build_manifest
 from app.services.catalog_access import (
-    Operation, asset_access, intact_container_allowed, occurrence_access, relationship_access, visible_asset,
+    Operation, asset_access, intact_container_allowed, occurrence_access, relationship_access, token_operations, visible_asset,
 )
 from app.services.descriptors import slugify
 from app.services.folder_delivery import BundleError, resolve_folder_plan
@@ -43,6 +49,67 @@ from app.services.photo_groups import photo_membership
 from app.services.search import search_assets, search_components, sync_asset_fts
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
+search_router = APIRouter(prefix="/api/search", tags=["search"])
+
+
+class AgentContextRequest(BaseModel):
+    query: str | None = Field(default=None, max_length=500)
+    task: str | None = Field(default=None, max_length=500)
+    library_id: str | None = None
+    category: str | None = None
+    kind: str | None = Field(default=None, max_length=48)
+    application: str | None = Field(default=None, max_length=96)
+    package_format: str | None = None
+    folder: str | None = Field(default=None, max_length=1024)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+    availability: str | None = None
+    mode: Literal["keyword", "semantic", "hybrid"] = "hybrid"
+    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
+    max_bytes: int = Field(default=DEFAULT_MAX_BYTES, ge=MIN_MAX_BYTES, le=MAX_MAX_BYTES)
+    cursor: str | None = Field(default=None, max_length=256)
+
+
+def _caller_operations(request: Request, user: User) -> frozenset[str]:
+    tok = request_token(request)
+    if tok is not None:
+        return token_operations(tok.scopes_json)
+    if user.auth_provider == "guest":
+        return frozenset((Operation.SEARCH, Operation.PREVIEW, Operation.DOWNLOAD))
+    ops = {Operation.SEARCH, Operation.PREVIEW, Operation.DOWNLOAD, Operation.EXPORT}
+    if user.role == "admin":
+        ops.add(Operation.ADMIN)
+    return frozenset(ops)
+
+
+@search_router.post("/context")
+def search_context_endpoint(
+    body: AgentContextRequest,
+    request: Request,
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    try:
+        return build_agent_context(
+            db,
+            user,
+            allowed_ops=_caller_operations(request, user),
+            query=body.query,
+            task=body.task,
+            library_id=body.library_id,
+            category=body.category,
+            kind=body.kind,
+            application=body.application,
+            package_format=body.package_format,
+            folder=body.folder,
+            tags=body.tags,
+            availability=body.availability,
+            mode=body.mode,
+            limit=body.limit,
+            max_bytes=body.max_bytes,
+            cursor=body.cursor,
+        )
+    except (PathSecurityError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 class AssetUpdateRequest(BaseModel):
@@ -512,30 +579,199 @@ def enrich_asset(
     return {"job_id": job.id, "status": job.status}
 
 
+@router.get("/{asset_id}/previews")
+def get_asset_previews(
+    asset_id: str,
+    user: User = Depends(require_preview),
+    db: Session = Depends(get_db),
+):
+    asset = require_asset(db, asset_id, user, Operation.PREVIEW)
+    return {
+        "asset_id": asset.id,
+        "previews": [
+            {
+                "id": p.id,
+                "media_type": p.media_type,
+                "url": f"/api/media/thumbnails/{p.id}",
+                "is_primary": p.is_primary,
+            }
+            for p in asset.previews
+        ],
+    }
+
+
+@router.get("/{asset_id}/download-info")
+def get_asset_download_info(
+    asset_id: str,
+    version_id: str | None = Query(default=None),
+    user: User = Depends(require_download),
+    db: Session = Depends(get_db),
+):
+    asset = require_asset(db, asset_id, user, Operation.DOWNLOAD)
+    if not intact_container_allowed(db, asset.id, Operation.DOWNLOAD):
+        raise HTTPException(status_code=404, detail="Asset not found")
+    if version_id:
+        if not any(v.id == version_id for v in asset.versions):
+            raise HTTPException(status_code=404, detail="Asset version not found")
+        url = f"/api/downloads/assets/{asset.id}?version_id={version_id}"
+    else:
+        url = f"/api/downloads/assets/{asset.id}"
+    return {
+        "asset_id": asset.id,
+        "download_url": url,
+        "auth_header_required": "Authorization: Bearer <token>",
+        "read_only": True,
+    }
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _resolve_bulk_targets(db: Session, body: BulkActionRequest, user: User) -> tuple[list[str], list[str]]:
+    if body.action in ("set_publisher", "reindex", "enrich") and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Administrator role required for this bulk action")
+    asset_ids = list(
+        db.scalars(select(Asset.id).where(Asset.id.in_(body.asset_ids), asset_access(user.id)))
+    ) if body.asset_ids else []
+    group_ids: list[str] = []
+    if body.photo_group_ids:
+        if body.action not in ("add_tags", "remove_tags", "add_to_collection"):
+            raise HTTPException(status_code=422, detail="This action requires specific files.")
+        membership = photo_membership(user.id).subquery()
+        group_ids = list(
+            db.scalars(
+                select(membership.c.group_id).where(membership.c.group_id.in_(body.photo_group_ids)).distinct()
+            )
+        )
+    return asset_ids, group_ids
+
+
+def _validate_bulk_params(db: Session, body: BulkActionRequest, user: User) -> tuple[Category | None, Collection | None]:
+    cat: Category | None = None
+    col: Collection | None = None
+    if body.action == "add_to_collection":
+        if not body.collection_id:
+            raise HTTPException(status_code=400, detail="collection_id is required")
+        col = db.get(Collection, body.collection_id)
+        if col is None:
+            raise HTTPException(status_code=404, detail="Collection not found")
+        if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
+            raise HTTPException(status_code=403, detail="Cannot modify another user's personal collection")
+    elif body.action == "set_category":
+        cat = db.scalar(select(Category).where(Category.slug == body.category_slug))
+        if cat is None:
+            raise HTTPException(status_code=400, detail="Unknown category")
+    return cat, col
+
+
+@router.post("/bulk/preview")
+def bulk_action_preview(
+    body: BulkActionRequest,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    asset_ids, group_ids = _resolve_bulk_targets(db, body, user)
+    cat, col = _validate_bulk_params(db, body, user)
+    changes: list[dict] = []
+    warnings: list[str] = []
+    affected_count = 0
+    reversible = body.action in ("add_tags", "remove_tags", "add_to_collection", "set_category", "set_publisher")
+
+    assets = list(db.scalars(select(Asset).where(Asset.id.in_(asset_ids)))) if asset_ids else []
+    if body.action in ("add_tags", "remove_tags"):
+        clean_tags = [t.strip() for t in body.tag_names if t and t.strip()]
+        if not clean_tags:
+            warnings.append("No tag names provided.")
+        slugs = [slugify(t) for t in clean_tags]
+        for asset in assets:
+            existing_slugs = {at.tag.slug for at in asset.asset_tags if at.tag}
+            delta = [t for t, s in zip(clean_tags, slugs) if (s not in existing_slugs if body.action == "add_tags" else s in existing_slugs)]
+            if delta:
+                affected_count += 1
+            changes.append({
+                "asset_id": asset.id,
+                "title": asset.title,
+                "before": sorted(existing_slugs),
+                "after": sorted(existing_slugs | set(slugs)) if body.action == "add_tags" else sorted(existing_slugs - set(slugs)),
+            })
+        affected_count += len(group_ids)
+    elif body.action == "add_to_collection" and col is not None:
+        for asset in assets:
+            exists = db.scalar(
+                select(CollectionAsset.id).where(CollectionAsset.collection_id == col.id, CollectionAsset.asset_id == asset.id)
+            )
+            if exists is None:
+                affected_count += 1
+            changes.append({
+                "asset_id": asset.id,
+                "title": asset.title,
+                "before": "in collection" if exists else "not in collection",
+                "after": col.name,
+            })
+        affected_count += len(group_ids)
+    elif body.action == "set_category" and cat is not None:
+        for asset in assets:
+            before_slug = asset.category.slug if asset.category else "uncategorized"
+            if asset.category_id != cat.id:
+                affected_count += 1
+            changes.append({
+                "asset_id": asset.id,
+                "title": asset.title,
+                "before": before_slug,
+                "after": cat.slug,
+            })
+    elif body.action == "set_publisher":
+        pub_val = (body.publisher or "").strip() or None
+        for asset in assets:
+            if asset.publisher != pub_val:
+                affected_count += 1
+            changes.append({
+                "asset_id": asset.id,
+                "title": asset.title,
+                "before": asset.publisher or "(none)",
+                "after": pub_val or "(none)",
+            })
+    else:
+        for asset in assets:
+            changes.append({"asset_id": asset.id, "title": asset.title, "before": "indexed", "after": f"queue {body.action}"})
+        affected_count = len(assets)
+
+    if len(body.asset_ids) > len(asset_ids):
+        warnings.append(f"{len(body.asset_ids) - len(asset_ids)} selected asset(s) are hidden or unavailable and will be skipped.")
+
+    return {
+        "action": body.action,
+        "target_count": len(asset_ids) + len(group_ids),
+        "affected_count": affected_count,
+        "reversible": reversible,
+        "changes": changes[:100],
+        "warnings": warnings,
+    }
+
+
 @router.post("/bulk")
 def bulk_action(
     body: BulkActionRequest,
+    request: Request,
     user: User = Depends(require_non_guest),
     db: Session = Depends(get_db),
 ):
     affected = 0
     jobs_queued = 0
 
-    if body.action in ("set_category", "set_publisher", "reindex", "enrich") and user.role != "admin":
-        raise HTTPException(status_code=403, detail="Administrator role required for this bulk action")
-    asset_ids = list(db.scalars(select(Asset.id).where(Asset.id.in_(body.asset_ids), asset_access(user.id))))
-    group_ids: list[str] = []
-    if body.photo_group_ids:
-        if body.action not in ("add_tags", "remove_tags", "add_to_collection"):
-            raise HTTPException(status_code=422, detail="This action requires specific files.")
-        membership = photo_membership(user.id).subquery()
-        group_ids = list(db.scalars(
-            select(membership.c.group_id).where(membership.c.group_id.in_(body.photo_group_ids)).distinct()
-        ))
+    asset_ids, group_ids = _resolve_bulk_targets(db, body, user)
     if not asset_ids and not group_ids:
-        return {"status": "ok", "affected": 0, "jobs_queued": 0}
+        return {"status": "ok", "affected": 0, "jobs_queued": 0, "batch_id": None, "reversible": False}
+
+    cat, col = _validate_bulk_params(db, body, user)
+    undo_snapshot: dict = {"action": body.action}
 
     if body.action in ("add_tags", "remove_tags"):
+        added_asset_tags: list[list[str]] = []
+        removed_asset_tags: list[list[str]] = []
+        added_photo_tags: list[list[str]] = []
+        removed_photo_tags: list[list[str]] = []
         for tname in body.tag_names:
             tname_clean = tname.strip()
             if not tname_clean:
@@ -554,31 +790,35 @@ def bulk_action(
                 )
                 if body.action == "add_tags" and existing is None:
                     db.add(AssetTag(asset_id=aid, tag_id=tag.id, added_by=user.id))
+                    added_asset_tags.append([aid, tag.id])
                     affected += 1
                 elif body.action == "remove_tags" and existing is not None:
                     db.delete(existing)
+                    removed_asset_tags.append([aid, tag.id])
                     affected += 1
             for group_id in group_ids:
                 shared = db.get(PhotoTag, (group_id, tag.id))
                 if body.action == "add_tags" and shared is None:
                     db.add(PhotoTag(group_id=group_id, tag_id=tag.id))
+                    added_photo_tags.append([group_id, tag.id])
                     affected += 1
                 elif body.action == "remove_tags" and shared is not None:
                     db.delete(shared)
+                    removed_photo_tags.append([group_id, tag.id])
                     affected += 1
-        db.commit()
+        db.flush()
         for aid in asset_ids:
             sync_asset_fts(db, aid)
-        db.commit()
+        undo_snapshot.update({
+            "added_asset_tags": added_asset_tags,
+            "removed_asset_tags": removed_asset_tags,
+            "added_photo_tags": added_photo_tags,
+            "removed_photo_tags": removed_photo_tags,
+        })
 
-    elif body.action == "add_to_collection":
-        if not body.collection_id:
-            raise HTTPException(status_code=400, detail="collection_id is required")
-        col = db.get(Collection, body.collection_id)
-        if col is None:
-            raise HTTPException(status_code=404, detail="Collection not found")
-        if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
-            raise HTTPException(status_code=403, detail="Cannot modify another user's personal collection")
+    elif body.action == "add_to_collection" and col is not None:
+        added_col_assets: list[list[str]] = []
+        added_col_photos: list[list[str]] = []
         for aid in asset_ids:
             exists = db.scalar(
                 select(CollectionAsset).where(
@@ -587,51 +827,204 @@ def bulk_action(
             )
             if exists is None:
                 db.add(CollectionAsset(collection_id=col.id, asset_id=aid, added_by=user.id))
+                added_col_assets.append([col.id, aid])
                 affected += 1
         for group_id in group_ids:
             if db.get(PhotoCollection, (group_id, col.id)) is None:
                 db.add(PhotoCollection(group_id=group_id, collection_id=col.id))
+                added_col_photos.append([group_id, col.id])
                 affected += 1
-        db.commit()
+        undo_snapshot.update({
+            "added_collection_assets": added_col_assets,
+            "added_collection_photos": added_col_photos,
+        })
 
-    elif body.action == "set_category":
-        cat = db.scalar(select(Category).where(Category.slug == body.category_slug))
-        if cat is None:
-            raise HTTPException(status_code=400, detail="Unknown category")
+    elif body.action == "set_category" and cat is not None:
+        prior_assets: list[dict] = []
         for aid in asset_ids:
             asset = db.get(Asset, aid)
             if asset is None:
                 continue
+            prior_assets.append({
+                "asset_id": aid,
+                "category_id": asset.category_id,
+                "manual_override_fields_json": asset.manual_override_fields_json or "[]",
+            })
             asset.category_id = cat.id
             overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
             overrides.add("category_id")
             asset.manual_override_fields_json = json.dumps(sorted(overrides))
             sync_asset_fts(db, aid)
             affected += 1
-        db.commit()
+        undo_snapshot["prior_assets"] = prior_assets
 
     elif body.action == "set_publisher":
         pub_val = (body.publisher or "").strip() or None
+        prior_assets = []
         for aid in asset_ids:
             asset = db.get(Asset, aid)
             if asset is None:
                 continue
+            prior_assets.append({
+                "asset_id": aid,
+                "publisher": asset.publisher,
+                "manual_override_fields_json": asset.manual_override_fields_json or "[]",
+            })
             asset.publisher = pub_val
             overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
             overrides.add("publisher")
             asset.manual_override_fields_json = json.dumps(sorted(overrides))
             sync_asset_fts(db, aid)
             affected += 1
-        db.commit()
+        undo_snapshot["prior_assets"] = prior_assets
 
     elif body.action == "reindex":
         for aid in asset_ids:
             enqueue_job(db, "reindex_asset", asset_id=aid, created_by=user.id)
             jobs_queued += 1
+        return {"status": "ok", "affected": affected, "jobs_queued": jobs_queued, "batch_id": None, "reversible": False}
 
     elif body.action == "enrich":
         for aid in asset_ids:
             enqueue_job(db, "enrich_asset", asset_id=aid, created_by=user.id)
             jobs_queued += 1
+        return {"status": "ok", "affected": affected, "jobs_queued": jobs_queued, "batch_id": None, "reversible": False}
 
-    return {"status": "ok", "affected": affected, "jobs_queued": jobs_queued}
+    batch = BulkChangeBatch(
+        id=str(uuid4()),
+        user_id=user.id,
+        action=body.action,
+        summary_json=json.dumps({
+            "affected": affected,
+            "target_assets": len(asset_ids),
+            "target_photo_groups": len(group_ids),
+            "category_slug": body.category_slug,
+            "tag_names": body.tag_names,
+            "collection_id": body.collection_id,
+            "publisher": body.publisher,
+        }),
+        undo_snapshot_json=json.dumps(undo_snapshot),
+        created_at=_iso_now(),
+    )
+    db.add(batch)
+    db.commit()
+    log_audit(
+        db,
+        "bulk_action",
+        "bulk_batch",
+        batch.id,
+        user=user,
+        details={"action": body.action, "affected": affected, "asset_count": len(asset_ids)},
+        ip_address=get_client_ip(request),
+    )
+    return {"status": "ok", "affected": affected, "jobs_queued": jobs_queued, "batch_id": batch.id, "reversible": True}
+
+
+@router.post("/bulk/{batch_id}/undo")
+def undo_bulk_action(
+    batch_id: str,
+    request: Request,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    batch = db.get(BulkChangeBatch, batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Bulk change batch not found")
+    if batch.user_id != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only the batch owner or an administrator can undo this change")
+    if batch.reverted_at is not None:
+        raise HTTPException(status_code=409, detail="Bulk change batch has already been reverted")
+
+    snapshot = json.loads(batch.undo_snapshot_json or "{}")
+    action = snapshot.get("action") or batch.action
+    restored = 0
+    touched_assets: set[str] = set()
+
+    def _can_edit(aid: str) -> bool:
+        return visible_asset(db, aid, user.id, Operation.SEARCH) is not None
+
+    if action in ("add_tags", "remove_tags"):
+        for aid, tag_id in snapshot.get("added_asset_tags", []):
+            if not _can_edit(aid):
+                continue
+            row = db.scalar(select(AssetTag).where(AssetTag.asset_id == aid, AssetTag.tag_id == tag_id))
+            if row is not None:
+                db.delete(row)
+                touched_assets.add(aid)
+                restored += 1
+        for aid, tag_id in snapshot.get("removed_asset_tags", []):
+            if not _can_edit(aid) or db.get(Tag, tag_id) is None:
+                continue
+            row = db.scalar(select(AssetTag).where(AssetTag.asset_id == aid, AssetTag.tag_id == tag_id))
+            if row is None:
+                db.add(AssetTag(asset_id=aid, tag_id=tag_id, added_by=user.id))
+                touched_assets.add(aid)
+                restored += 1
+        for gid, tag_id in snapshot.get("added_photo_tags", []):
+            row = db.get(PhotoTag, (gid, tag_id))
+            if row is not None:
+                db.delete(row)
+                restored += 1
+        for gid, tag_id in snapshot.get("removed_photo_tags", []):
+            if db.get(Tag, tag_id) is not None and db.get(PhotoTag, (gid, tag_id)) is None:
+                db.add(PhotoTag(group_id=gid, tag_id=tag_id))
+                restored += 1
+
+    elif action == "add_to_collection":
+        for col_id, aid in snapshot.get("added_collection_assets", []):
+            if not _can_edit(aid):
+                continue
+            row = db.scalar(
+                select(CollectionAsset).where(CollectionAsset.collection_id == col_id, CollectionAsset.asset_id == aid)
+            )
+            if row is not None:
+                db.delete(row)
+                restored += 1
+        for gid, col_id in snapshot.get("added_collection_photos", []):
+            row = db.get(PhotoCollection, (gid, col_id))
+            if row is not None:
+                db.delete(row)
+                restored += 1
+
+    elif action == "set_category":
+        for entry in snapshot.get("prior_assets", []):
+            aid = entry["asset_id"]
+            if not _can_edit(aid):
+                continue
+            asset = db.get(Asset, aid)
+            if asset is None:
+                continue
+            asset.category_id = entry.get("category_id")
+            asset.manual_override_fields_json = entry.get("manual_override_fields_json", "[]")
+            touched_assets.add(aid)
+            restored += 1
+
+    elif action == "set_publisher":
+        for entry in snapshot.get("prior_assets", []):
+            aid = entry["asset_id"]
+            if not _can_edit(aid):
+                continue
+            asset = db.get(Asset, aid)
+            if asset is None:
+                continue
+            asset.publisher = entry.get("publisher")
+            asset.manual_override_fields_json = entry.get("manual_override_fields_json", "[]")
+            touched_assets.add(aid)
+            restored += 1
+
+    db.flush()
+    for aid in touched_assets:
+        sync_asset_fts(db, aid)
+    batch.reverted_at = _iso_now()
+    batch.reverted_by = user.id
+    db.commit()
+    log_audit(
+        db,
+        "bulk_action_undo",
+        "bulk_batch",
+        batch.id,
+        user=user,
+        details={"action": action, "restored": restored},
+        ip_address=get_client_ip(request),
+    )
+    return {"status": "reverted", "batch_id": batch.id, "restored": restored}

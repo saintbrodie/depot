@@ -31,12 +31,19 @@ Admin endpoints enforce `role == "admin"`. Bearer calls also require the `admin`
 | Libraries | `POST /api/libraries/{id}/scan` | Queue incremental background scan |
 | Libraries | `POST /api/libraries/{id}/enrich` | Queue public metadata enrichment |
 | Libraries | `POST /api/libraries/{id}/relocate/preview`, `/apply` | Portable root relocation |
-| Assets | `GET /api/assets` | FTS5 search + facets + pagination |
+| Assets | `GET /api/assets` | FTS5/hybrid/semantic search (`mode`) + facets + pagination |
+| Search Context | `POST /api/search/context` | Compact, authorized, budget-bounded agent retrieval context |
 | Assets | `GET /api/assets/shelves` | Recently added, viewed, most downloaded |
 | Assets | `GET/PATCH /api/assets/{id}` | Detail view / admin manual edit |
+| Assets | `GET /api/assets/{id}/previews` | Scope-checked (`preview`) preview URL list |
+| Assets | `GET /api/assets/{id}/download-info` | Scope-checked (`download`) download URL metadata |
 | Assets | `GET /api/assets/{id}/manifest` | Cached read-only package file list |
 | Assets | `POST /api/assets/{id}/reindex`, `/enrich` | Single-asset background jobs |
-| Assets | `POST /api/assets/bulk` | Bulk tag, collection, publisher, category, reindex, enrich |
+| Assets | `POST /api/assets/bulk/preview` | Preview bulk tag/collection/category/publisher change without modifying data |
+| Assets | `POST /api/assets/bulk` | Bulk tag, collection, category (artist+admin), publisher, reindex, enrich (returns `batch_id`) |
+| Assets | `POST /api/assets/bulk/{batch_id}/undo` | Reverse a recorded reversible bulk change batch |
+| Smart Collections | `GET/POST/PATCH/DELETE /api/smart-collections`, `GET /api/smart-collections/{id}` | Dynamic saved queries re-evaluated per viewer |
+| Health | `GET /api/health/catalog` | Viewer-scoped catalog health, denominators, uncategorized/unknown, missing previews, exact duplicates, failed jobs |
 | Downloads | `GET /api/downloads/assets/{asset_id}?version_id=...` | ID-based Range stream or cached ZIP |
 | Downloads | `PUT /api/downloads/assets/{asset_id}/bundle-manifest` | Administrator approves exact folder membership by catalog ID |
 | Downloads | `GET /api/downloads/assets/{asset_id}/bundle` | Download the approved payload and attribution ZIP |
@@ -78,19 +85,42 @@ Use the existing asset endpoints for file-specific metadata, favorites, tags and
 
 ## MCP Server (Optional Agent Integration)
 
-Run the authenticated stdio MCP server:
+Depot's MCP stdio server supports two modes:
 
+1. **Local mode (`DEPOT_MCP_MODE=local`, default)** — direct in-process SQLAlchemy session (preserves legacy trusted local administrator `get_asset_source_path` lookup):
 ```powershell
-$env:DEPOT_API_TOKEN = "dpt_your_token_here"
+$env:DEPOT_MCP_MODE  = "local"
+$env:DEPOT_API_TOKEN = "<depot-api-token>"
 $env:DEPOT_BASE_URL  = "http://127.0.0.1:8000"
 python -m app.mcp_server.server
 ```
 
+2. **Remote / LAN HTTP bridge mode (`DEPOT_MCP_MODE=http`)** — communicates strictly with Depot's authenticated REST API over HTTP using `Authorization: Bearer <depot-api-token>`. Requires **no database access** and **no mapped network share**. `get_asset_source_path` is **denied by default** over LAN, even for administrator-owned tokens:
+```powershell
+$env:DEPOT_MCP_MODE  = "http"
+$env:DEPOT_BASE_URL  = "http://<depot-host>:8000"
+$env:DEPOT_API_TOKEN = "<depot-api-token>"
+python -m app.mcp_server.server
+```
+
+Example agent workflow (search context -> preview -> authorized download):
+1. Call `search_asset_context` with `{"task": "dark metal texture", "limit": 8, "max_bytes": 12000}`.
+2. Call `get_asset_details` / `get_asset_preview` (requires `preview` scope) for the selected ID.
+3. Call `get_asset_download_url` (requires `download` scope) and fetch the returned URL with `Authorization: Bearer <depot-api-token>`.
+4. For selective ZIP members, call `request_archive_export`, poll `get_export_status` (works after dashboard history expires), and fetch the result with both `export` and `download` scopes.
+
 ### Exposed Tools
+Legacy 7 tools (preserved signatures and return fields):
 - `search_assets` — keyword + category/UE version/format search
 - `get_asset_details` — full asset record, versions, tags, links
 - `list_categories` — all categories and counts
 - `list_collections` — accessible team/project/personal collections
 - `get_asset_preview` — authorized thumbnail/video URLs
 - `get_asset_download_url` — authorized ID-based download URL
-- `get_asset_source_path` — read-only network/UNC path
+- `get_asset_source_path` — read-only network/UNC path (trusted local admin + legacy `read` + `download` only; denied in HTTP/LAN mode)
+
+Additive M8 tools:
+- `search_asset_context` — compact, budget-bounded, authorized candidate context with explicit truncation and estimate labels
+- `request_archive_export` — queue a private selective ZIP member export job
+- `get_export_status` — poll a caller-owned export job by opaque job ID
+- `cancel_archive_export` — cancel a queued or running caller-owned export job

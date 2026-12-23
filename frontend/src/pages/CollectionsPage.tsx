@@ -1,36 +1,51 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { FolderPlus, Heart, Trash2 } from 'lucide-react';
+import { FolderPlus, Heart, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
 import { AssetCard } from '../components/AssetCard';
 import { ConfirmDialog, Modal } from '../components/Modal';
-import { AssetSummary, CollectionSummary } from '../types';
+import { AssetSummary, CollectionSummary, SmartCollection } from '../types';
 
 export const CollectionsPage: React.FC = () => {
   const { isGuest, notify } = useAuth();
   const [collections, setCollections] = useState<CollectionSummary[]>([]);
+  const [smartCollections, setSmartCollections] = useState<SmartCollection[]>([]);
   const [favorites, setFavorites] = useState<AssetSummary[]>([]);
   const [activeId, setActiveId] = useState<string>(isGuest ? '' : '__favorites__');
+  const [activeIsSmart, setActiveIsSmart] = useState(false);
   const [activeAssets, setActiveAssets] = useState<AssetSummary[]>([]);
   const [activeMeta, setActiveMeta] = useState<CollectionSummary | null>(null);
+  const [activeSmartMeta, setActiveSmartMeta] = useState<SmartCollection | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<CollectionSummary | null>(null);
+  const [deleteSmartTarget, setDeleteSmartTarget] = useState<SmartCollection | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [smartCreateOpen, setSmartCreateOpen] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [scope, setScope] = useState<'team' | 'project' | 'personal'>('team');
   const [projectCode, setProjectCode] = useState('');
+  const [smartQuery, setSmartQuery] = useState('');
+  const [smartCategory, setSmartCategory] = useState('');
+  const [smartKind, setSmartKind] = useState('');
+  const [smartFormat, setSmartFormat] = useState('');
+  const [smartMode, setSmartMode] = useState<'keyword' | 'hybrid' | 'semantic'>('keyword');
 
   const loadAll = useCallback(async () => {
     try {
-      const [colRes, favRes] = await Promise.all([
+      const [colRes, smartRes, favRes] = await Promise.all([
         api<{ items: CollectionSummary[] }>('/api/collections'),
+        api<{ items: SmartCollection[] }>('/api/smart-collections'),
         api<{ items: AssetSummary[] }>('/api/favorites?group_photos=true'),
       ]);
       setCollections(colRes.items);
+      setSmartCollections(smartRes.items);
       setFavorites(favRes.items);
       if (isGuest && colRes.items.length > 0) {
         setActiveId((cur) => (cur && cur !== '__favorites__' ? cur : colRes.items[0].id));
+      } else if (isGuest && smartRes.items.length > 0) {
+        setActiveIsSmart(true);
+        setActiveId((cur) => (cur && cur !== '__favorites__' ? cur : smartRes.items[0].id));
       }
     } catch (err: any) {
       notify(err.message || 'Failed loading collections', 'error');
@@ -44,14 +59,29 @@ export const CollectionsPage: React.FC = () => {
   useEffect(() => {
     if (!activeId) {
       setActiveMeta(null);
+      setActiveSmartMeta(null);
       setActiveAssets([]);
       return;
     }
     if (activeId === '__favorites__') {
       setActiveMeta(null);
+      setActiveSmartMeta(null);
       setActiveAssets(favorites);
       return;
     }
+    if (activeIsSmart) {
+      setActiveMeta(null);
+      api<SmartCollection & { items: AssetSummary[] }>(`/api/smart-collections/${activeId}`)
+        .then((res) => {
+          setActiveSmartMeta(res);
+          setActiveAssets(res.items);
+        })
+        .catch((err: any) => {
+          notify(err.message || 'Failed loading smart collection', 'error');
+        });
+      return;
+    }
+    setActiveSmartMeta(null);
     api<{
       id: string;
       name: string;
@@ -68,7 +98,7 @@ export const CollectionsPage: React.FC = () => {
       .catch((err: any) => {
         notify(err.message || 'Failed loading collection', 'error');
       });
-  }, [activeId, favorites, notify]);
+  }, [activeId, activeIsSmart, favorites, notify]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -89,16 +119,68 @@ export const CollectionsPage: React.FC = () => {
     }
   };
 
+  const handleCreateSmart = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const created = await api<SmartCollection>('/api/smart-collections', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          description,
+          scope,
+          project_code: projectCode || null,
+          definition: {
+            query_version: '1',
+            q: smartQuery.trim() || null,
+            category: smartCategory.trim() || null,
+            kind: smartKind.trim() || null,
+            package_format: smartFormat.trim() || null,
+            mode: smartMode,
+          },
+        }),
+      });
+      setSmartCreateOpen(false);
+      setName('');
+      setDescription('');
+      setProjectCode('');
+      setSmartQuery('');
+      setSmartCategory('');
+      setSmartKind('');
+      setSmartFormat('');
+      await loadAll();
+      setActiveIsSmart(true);
+      setActiveId(created.id);
+      notify('Smart collection created', 'success');
+    } catch (err: any) {
+      notify(err.message || 'Failed to create smart collection', 'error');
+    }
+  };
+
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     try {
       await api(`/api/collections/${deleteTarget.id}`, { method: 'DELETE' });
+      setActiveIsSmart(false);
       setActiveId('__favorites__');
       setDeleteTarget(null);
       loadAll();
       notify('Collection removed (source assets untouched)', 'info');
     } catch (err: any) {
       notify(err.message || 'Failed to delete collection', 'error');
+    }
+  };
+
+  const confirmDeleteSmart = async () => {
+    if (!deleteSmartTarget) return;
+    try {
+      await api(`/api/smart-collections/${deleteSmartTarget.id}`, { method: 'DELETE' });
+      setActiveIsSmart(false);
+      setActiveId('__favorites__');
+      setDeleteSmartTarget(null);
+      loadAll();
+      notify('Smart collection removed (source assets untouched)', 'info');
+    } catch (err: any) {
+      notify(err.message || 'Failed to delete smart collection', 'error');
     }
   };
 
@@ -150,9 +232,14 @@ export const CollectionsPage: React.FC = () => {
           </p>
         </div>
         {!isGuest && (
-          <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <FolderPlus size={15} /> New Collection
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button type="button" className="btn" onClick={() => setSmartCreateOpen(true)}>
+              <Sparkles size={15} /> New Smart Collection
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+              <FolderPlus size={15} /> New Collection
+            </button>
+          </div>
         )}
       </div>
 
@@ -162,7 +249,7 @@ export const CollectionsPage: React.FC = () => {
             <button
               type="button"
               className={`filter-item ${activeId === '__favorites__' ? 'active' : ''}`}
-              onClick={() => setActiveId('__favorites__')}
+              onClick={() => { setActiveIsSmart(false); setActiveId('__favorites__'); }}
             >
               <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Heart size={14} color="#fbbf24" /> Favorites
@@ -170,9 +257,29 @@ export const CollectionsPage: React.FC = () => {
               <span className="filter-count">{favorites.length}</span>
             </button>
           )}
-          {isGuest && collections.length === 0 && (
+          {isGuest && collections.length === 0 && smartCollections.length === 0 && (
             <div style={{ fontSize: 12.5, color: 'var(--text-muted)', padding: '6px 8px' }}>
               No shared collections yet.
+            </div>
+          )}
+
+          {smartCollections.length > 0 && (
+            <div style={{ marginTop: 14 }}>
+              <div className="filter-title" style={{ paddingLeft: 8 }}>Smart Collections</div>
+              {smartCollections.map((sc) => (
+                <button
+                  key={sc.id}
+                  type="button"
+                  className={`filter-item ${activeIsSmart && activeId === sc.id ? 'active' : ''}`}
+                  onClick={() => { setActiveIsSmart(true); setActiveId(sc.id); }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, overflow: 'hidden' }}>
+                    <Sparkles size={12} color="var(--cyan)" />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sc.name}</span>
+                  </span>
+                  <span className="filter-count">{sc.asset_count}</span>
+                </button>
+              ))}
             </div>
           )}
 
@@ -186,8 +293,8 @@ export const CollectionsPage: React.FC = () => {
                   <button
                     key={c.id}
                     type="button"
-                    className={`filter-item ${activeId === c.id ? 'active' : ''}`}
-                    onClick={() => setActiveId(c.id)}
+                    className={`filter-item ${!activeIsSmart && activeId === c.id ? 'active' : ''}`}
+                    onClick={() => { setActiveIsSmart(false); setActiveId(c.id); }}
                   >
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
                     <span className="filter-count">{c.asset_count || 0}</span>
@@ -201,15 +308,27 @@ export const CollectionsPage: React.FC = () => {
         <div style={{ minWidth: 0 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, gap: 12, flexWrap: 'wrap' }}>
             <div>
-              <h2 style={{ margin: 0, fontSize: 19 }}>
-                {activeMeta ? activeMeta.name : isGuest ? 'Shared Collections' : 'Favorites'}
+              <h2 style={{ margin: 0, fontSize: 19, display: 'flex', alignItems: 'center', gap: 8 }}>
+                {activeSmartMeta ? (
+                  <>
+                    {activeSmartMeta.name}
+                    <span className="badge badge-cyan">Dynamic</span>
+                  </>
+                ) : activeMeta ? activeMeta.name : isGuest ? 'Shared Collections' : 'Favorites'}
               </h2>
-              {activeMeta?.description && (
-                <p style={{ margin: '3px 0 0', color: 'var(--text-secondary)', fontSize: 13 }}>{activeMeta.description}</p>
+              {(activeSmartMeta?.description || activeMeta?.description) && (
+                <p style={{ margin: '3px 0 0', color: 'var(--text-secondary)', fontSize: 13 }}>
+                  {activeSmartMeta?.description || activeMeta?.description}
+                </p>
               )}
             </div>
             {!isGuest && activeMeta && (
               <button type="button" className="btn btn-sm btn-danger" onClick={() => setDeleteTarget(activeMeta)}>
+                <Trash2 size={13} /> Delete
+              </button>
+            )}
+            {!isGuest && activeSmartMeta && (
+              <button type="button" className="btn btn-sm btn-danger" onClick={() => setDeleteSmartTarget(activeSmartMeta)}>
                 <Trash2 size={13} /> Delete
               </button>
             )}
@@ -275,6 +394,59 @@ export const CollectionsPage: React.FC = () => {
         </form>
       </Modal>
 
+      <Modal
+        open={smartCreateOpen}
+        onClose={() => setSmartCreateOpen(false)}
+        title="Create Smart Collection"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setSmartCreateOpen(false)}>Cancel</button>
+            <button type="submit" form="create-smart-form" className="btn btn-primary">Create</button>
+          </>
+        }
+      >
+        <form id="create-smart-form" onSubmit={handleCreateSmart} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="field">
+            <label htmlFor="sc-name">Name</label>
+            <input id="sc-name" className="input" placeholder="e.g. Stock Footage" value={name} onChange={(e) => setName(e.target.value)} required />
+          </div>
+          <div className="field">
+            <label htmlFor="sc-scope">Scope</label>
+            <select id="sc-scope" className="select" value={scope} onChange={(e) => setScope(e.target.value as any)}>
+              <option value="team">Team (re-evaluated per viewer)</option>
+              <option value="project">Project</option>
+              <option value="personal">Personal</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="sc-query">Query</label>
+            <input id="sc-query" className="input" placeholder="Keyword or description…" value={smartQuery} onChange={(e) => setSmartQuery(e.target.value)} />
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div className="field">
+              <label htmlFor="sc-cat">Category slug</label>
+              <input id="sc-cat" className="input" placeholder="e.g. materials" value={smartCategory} onChange={(e) => setSmartCategory(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="sc-kind">Kind</label>
+              <input id="sc-kind" className="input" placeholder="e.g. video" value={smartKind} onChange={(e) => setSmartKind(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="sc-fmt">Format</label>
+              <input id="sc-fmt" className="input" placeholder="e.g. mp4" value={smartFormat} onChange={(e) => setSmartFormat(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="sc-mode">Search mode</label>
+              <select id="sc-mode" className="select" value={smartMode} onChange={(e) => setSmartMode(e.target.value as any)}>
+                <option value="keyword">Keyword</option>
+                <option value="hybrid">Hybrid</option>
+                <option value="semantic">Semantic</option>
+              </select>
+            </div>
+          </div>
+        </form>
+      </Modal>
+
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
@@ -286,6 +458,20 @@ export const CollectionsPage: React.FC = () => {
           </>
         }
         confirmLabel="Delete Collection"
+        danger
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteSmartTarget)}
+        onClose={() => setDeleteSmartTarget(null)}
+        onConfirm={confirmDeleteSmart}
+        title="Delete Smart Collection"
+        message={
+          <>
+            Delete the smart collection <strong>&ldquo;{deleteSmartTarget?.name}&rdquo;</strong>? No assets or source files will be deleted.
+          </>
+        }
+        confirmLabel="Delete Smart Collection"
         danger
       />
     </div>

@@ -23,6 +23,7 @@ PHOTOGRAPHY = "0003_photo_groups"
 FOLDER_DELIVERY = "0004_folder_delivery"
 ZIP_EXPORT = "0005_zip_exports"
 LOCAL_AI = "0006_local_ai"
+UNIVERSAL_UI = "0007_universal_ui"
 MIGRATIONS = PROJECT_ROOT / "backend" / "alembic"
 _SCHEMA_FILES = {
     BASELINE: "baseline_0001.sql",
@@ -31,6 +32,7 @@ _SCHEMA_FILES = {
     FOLDER_DELIVERY: "delivery_0004.sql",
     ZIP_EXPORT: "zip_exports_0005.sql",
     LOCAL_AI: "local_ai_0006.sql",
+    UNIVERSAL_UI: "universal_ui_0007.sql",
 }
 
 

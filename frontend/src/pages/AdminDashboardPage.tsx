@@ -18,7 +18,7 @@ import { api, formatBytes, formatFormatLabel, formatJobType, formatRelativeTime 
 import { useAuth } from '../AuthContext';
 import { ConfirmDialog, PasswordResetModal, RenameModal } from '../components/Modal';
 import { PhotoReviewQueue } from '../components/PhotoReviewQueue';
-import { BackgroundJob, CategorySummary, TagSummary, User } from '../types';
+import { BackgroundJob, CatalogHealth, CategorySummary, TagSummary, User } from '../types';
 
 type AdminTab = 'overview' | 'jobs' | 'issues' | 'taxonomy' | 'users' | 'network' | 'settings' | 'audit' | 'photos';
 type TaxonomySubTab = 'publishers' | 'tags' | 'categories';
@@ -52,6 +52,9 @@ export const AdminDashboardPage: React.FC = () => {
   const [showEmptyCats, setShowEmptyCats] = useState(false);
   const [jobs, setJobs] = useState<BackgroundJob[]>([]);
   const [issues, setIssues] = useState<any | null>(null);
+  const [catalogHealth, setCatalogHealth] = useState<CatalogHealth | null>(null);
+  const [relReviews, setRelReviews] = useState<any[]>([]);
+  const [aiSuggestions, setAiSuggestions] = useState<any[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [settings, setSettings] = useState<any[]>([]);
   const [settingDrafts, setSettingDrafts] = useState<Record<string, any>>({});
@@ -127,8 +130,16 @@ export const AdminDashboardPage: React.FC = () => {
 
   const loadIssues = useCallback(async () => {
     try {
-      const res = await api('/api/admin/issues');
+      const [res, health, rels, aiSug] = await Promise.all([
+        api('/api/admin/issues'),
+        api<CatalogHealth>('/api/health/catalog'),
+        api<{ items: any[] }>('/api/admin/relationships/review').catch(() => ({ items: [] })),
+        api<{ items: any[] }>('/api/ai/suggestions?decision=pending').catch(() => ({ items: [] })),
+      ]);
       setIssues(res);
+      setCatalogHealth(health);
+      setRelReviews(rels.items || []);
+      setAiSuggestions(aiSug.items || []);
     } catch (err: any) {
       notify(err.message || 'Failed loading issues', 'error');
     }
@@ -701,6 +712,188 @@ export const AdminDashboardPage: React.FC = () => {
 
       {tab === 'issues' && issues && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          {catalogHealth && (
+            <div className="panel">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
+                <h2 style={{ margin: 0, fontSize: 16 }}>Catalog Health &amp; Coverage</h2>
+                <button type="button" className="btn btn-sm" onClick={loadIssues}>
+                  <RefreshCw size={12} /> Refresh
+                </button>
+              </div>
+              <div className="stat-grid" style={{ marginBottom: 14 }}>
+                <div className="stat-card">
+                  <div className="stat-label">Visible Assets</div>
+                  <div className="stat-value mono">{catalogHealth.denominators.total_assets}</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Libraries Online / Offline</div>
+                  <div className="stat-value mono">
+                    {catalogHealth.denominators.online_libraries} / {catalogHealth.denominators.offline_libraries}
+                  </div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Uncategorized / Unknown</div>
+                  <div className="stat-value mono">{catalogHealth.uncategorized.count}</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Missing Previews</div>
+                  <div className="stat-value mono">{catalogHealth.missing_previews.count}</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Exact Duplicates</div>
+                  <div className="stat-value mono">{catalogHealth.exact_duplicates.group_count}</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Exclusion Rules</div>
+                  <div className="stat-value mono">{catalogHealth.denominators.excluded_rules_count}</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Failed Jobs</div>
+                  <div className="stat-value mono">{catalogHealth.failed_jobs_count}</div>
+                </div>
+                {catalogHealth.pending_reviews && (
+                  <div className="stat-card">
+                    <div className="stat-label">Pending Reviews</div>
+                    <div className="stat-value mono">
+                      {catalogHealth.pending_reviews.photo_reviews +
+                        catalogHealth.pending_reviews.relationship_reviews +
+                        catalogHealth.pending_reviews.ai_suggestions}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {catalogHealth.uncategorized.items.length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  <h3 style={{ margin: '0 0 6px', fontSize: 13.5, color: 'var(--text-secondary)' }}>
+                    Uncategorized / Unknown ({catalogHealth.uncategorized.count})
+                  </h3>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {catalogHealth.uncategorized.items.slice(0, 12).map((u) => (
+                      <Link key={u.id} to={`/assets/${u.id}`} className="badge badge-neutral">
+                        {u.title} ({u.package_format})
+                      </Link>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {catalogHealth.exact_duplicates.groups.length > 0 && (
+                <div style={{ marginTop: 12 }}>
+                  <h3 style={{ margin: '0 0 6px', fontSize: 13.5, color: 'var(--text-secondary)' }}>
+                    Byte-Verified Exact Duplicates ({catalogHealth.exact_duplicates.group_count})
+                  </h3>
+                  {catalogHealth.exact_duplicates.groups.map((g) => (
+                    <div key={g.sha256} style={{ fontSize: 12, padding: '6px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+                      <span className="mono">{g.sha256.slice(0, 12)}…</span> · {formatBytes(g.byte_size)} ({g.count} occurrences)
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 3 }}>
+                        {g.assets.map((o) => (
+                          <Link key={o.id} to={`/assets/${o.id}`} style={{ color: 'var(--cyan)' }}>
+                            {o.library_name}: {o.relative_path}
+                          </Link>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {relReviews.length > 0 && (
+            <div className="panel">
+              <h2 style={{ margin: '0 0 10px', fontSize: 16 }}>Pending Relationship Reviews ({relReviews.length})</h2>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {relReviews.map((r) => (
+                  <div key={r.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', borderBottom: '1px solid var(--border-subtle)', paddingBottom: 8 }}>
+                    <div style={{ fontSize: 12.5 }}>
+                      <strong>{r.parent_filename}</strong> → <strong>{r.child_filename}</strong>{' '}
+                      <span className="badge badge-neutral">{r.role}</span>
+                      <div style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>{r.evidence}</div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={async () => {
+                          await api(`/api/admin/relationships/review/${r.id}`, {
+                            method: 'POST',
+                            body: JSON.stringify({ decision: 'accepted' }),
+                          });
+                          notify('Relationship accepted', 'success');
+                          loadIssues();
+                        }}
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={async () => {
+                          await api(`/api/admin/relationships/review/${r.id}`, {
+                            method: 'POST',
+                            body: JSON.stringify({ decision: 'rejected' }),
+                          });
+                          notify('Relationship rejected', 'info');
+                          loadIssues();
+                        }}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {aiSuggestions.length > 0 && (
+            <div className="panel">
+              <h2 style={{ margin: '0 0 10px', fontSize: 16 }}>Pending AI Suggestions ({aiSuggestions.length})</h2>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {aiSuggestions.map((s) => (
+                  <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', borderBottom: '1px solid var(--border-subtle)', paddingBottom: 8 }}>
+                    <div style={{ fontSize: 12.5 }}>
+                      <Link to={`/assets/${s.asset_id}`} style={{ color: 'var(--cyan)' }}>{s.field_name}</Link>:{' '}
+                      <span className="mono">{JSON.stringify(s.proposed_value)}</span>
+                      <div style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>{s.model} · {s.evidence}</div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={async () => {
+                          await api(`/api/ai/suggestions/${s.id}/review`, {
+                            method: 'POST',
+                            body: JSON.stringify({ decision: 'approved' }),
+                          });
+                          notify('AI suggestion approved', 'success');
+                          loadIssues();
+                        }}
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={async () => {
+                          await api(`/api/ai/suggestions/${s.id}/review`, {
+                            method: 'POST',
+                            body: JSON.stringify({ decision: 'rejected' }),
+                          });
+                          notify('AI suggestion rejected', 'info');
+                          loadIssues();
+                        }}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="panel">
             <h2 style={{ margin: '0 0 10px', fontSize: 16 }}>Broken / Blocked Marketplace Links ({issues.broken_links.length})</h2>
             {issues.broken_links.length === 0 ? (

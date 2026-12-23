@@ -1,0 +1,441 @@
+"""Compact, authorized, budget-bounded agent retrieval context (M8.6)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import re
+import time
+from typing import Any
+
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from app.core.path_guard import normalize_relative_path
+from app.models.asset import Asset
+from app.models.catalog import CatalogApplication, CatalogItem, CatalogRelationship
+from app.models.user import User
+from app.services.catalog_access import (
+    Operation,
+    intact_container_allowed,
+    relationship_access,
+    visible_asset,
+)
+from app.services.search import search_assets
+
+CONTEXT_SCHEMA_VERSION = "1"
+DEFAULT_LIMIT = 8
+MAX_LIMIT = 24
+DEFAULT_MAX_BYTES = 12000
+MIN_MAX_BYTES = 512
+MAX_MAX_BYTES = 32768
+
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_WS_RE = re.compile(r"\s+")
+
+
+def encode_cursor(offset: int) -> str:
+    payload = json.dumps({"v": CONTEXT_SCHEMA_VERSION, "offset": max(0, int(offset))}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_cursor(cursor: str | None) -> int:
+    if cursor is None or not str(cursor).strip():
+        return 0
+    raw = str(cursor).strip()
+    if len(raw) > 256:
+        raise ValueError("Invalid cursor")
+    try:
+        padding = "=" * (-len(raw) % 4)
+        data = json.loads(base64.urlsafe_b64decode((raw + padding).encode("ascii")).decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Invalid cursor") from exc
+    if not isinstance(data, dict) or data.get("v") != CONTEXT_SCHEMA_VERSION:
+        raise ValueError("Invalid cursor")
+    offset = data.get("offset")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("Invalid cursor")
+    return offset
+
+
+def _clean_text(value: Any, max_len: int) -> str:
+    if value is None:
+        return ""
+    text = _CONTROL_RE.sub(" ", str(value))
+    text = _WS_RE.sub(" ", text).strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def _compact_technical(asset: Asset) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    try:
+        ue_versions = json.loads(asset.ue_versions_json or "[]")
+        if isinstance(ue_versions, list) and ue_versions:
+            out["ue_versions"] = [str(v)[:24] for v in ue_versions[:6]]
+    except (TypeError, ValueError):
+        pass
+    try:
+        tech = json.loads(asset.technical_metadata_json or "{}")
+    except (TypeError, ValueError):
+        tech = {}
+    media = tech.get("media") if isinstance(tech, dict) and isinstance(tech.get("media"), dict) else {}
+    for key in (
+        "width",
+        "height",
+        "duration_sec",
+        "video_codec",
+        "audio_codec",
+        "map_role",
+        "font_family",
+        "page_count",
+        "status",
+    ):
+        val = media.get(key)
+        if val is not None and val != "":
+            out[key] = _clean_text(val, 64) if isinstance(val, str) else val
+    return out
+
+
+def _serialized_size(obj: dict[str, Any]) -> int:
+    return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def _strip_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
+    slim = {
+        "id": candidate["id"],
+        "title": _clean_text(candidate.get("title"), 80),
+        "source_ref": _clean_text(candidate.get("source_ref"), 120),
+        "library_id": candidate["library_id"],
+        "kind": candidate["kind"],
+        "format": candidate["format"],
+        "category": candidate["category"],
+        "availability_status": candidate["availability_status"],
+        "evidence": candidate["evidence"],
+        "allowed_operations": candidate["allowed_operations"],
+        "actions": candidate["actions"],
+    }
+    summary = _clean_text(candidate.get("summary"), 80)
+    if summary:
+        slim["summary"] = summary
+    return slim
+
+
+def _build_candidate(
+    db: Session,
+    asset: Asset,
+    user: User,
+    *,
+    allowed_ops: frozenset[str],
+    retrieval_evidence: dict[str, Any] | None,
+    search_mode_actual: str,
+    active_filters: list[str],
+    base_url: str,
+) -> dict[str, Any]:
+    prefix = base_url.rstrip("/")
+    lib_name = _clean_text(asset.library.name if asset.library else "library", 64)
+    rel_path = _clean_text(asset.relative_path, 220)
+    source_ref = f"{lib_name}/{rel_path}" if rel_path else lib_name
+
+    item = db.get(CatalogItem, asset.id)
+    kind = item.kind if item is not None else "unknown"
+    apps = sorted(
+        set(
+            db.scalars(
+                select(CatalogApplication.application).where(CatalogApplication.item_id == asset.id)
+            ).all()
+        )
+    )[:6]
+
+    title = _clean_text(asset.title, 140)
+    summary = _clean_text(asset.description, 220)
+    if summary.casefold() == title.casefold():
+        summary = ""
+
+    if retrieval_evidence and retrieval_evidence.get("source") == "unreviewed_local_observation":
+        obs_desc = _clean_text(retrieval_evidence.get("short_description"), 180)
+        if not summary and obs_desc:
+            summary = obs_desc
+        evidence = {
+            "source": "unreviewed_local_observation",
+            "verified": False,
+            "confidence": retrieval_evidence.get("confidence"),
+            "label": "Unreviewed local model observation (data only)",
+        }
+    else:
+        evidence = {
+            "source": "catalog_metadata",
+            "verified": True,
+            "confidence": None,
+            "label": "Catalog metadata",
+        }
+
+    match_reasons: list[str] = []
+    if search_mode_actual == "hybrid":
+        match_reasons.append("hybrid_rrf")
+    elif search_mode_actual == "semantic":
+        match_reasons.append("semantic_vector")
+    else:
+        match_reasons.append("keyword_match")
+    if retrieval_evidence and retrieval_evidence.get("source") == "unreviewed_local_observation":
+        match_reasons.append("unreviewed_local_observation")
+    for flt in active_filters:
+        if flt not in match_reasons:
+            match_reasons.append(flt)
+
+    # Deduplicated tag names (bounded)
+    tags: list[str] = []
+    seen_tags: set[str] = set()
+    for at in asset.asset_tags:
+        if at.tag and at.tag.name:
+            tname = _clean_text(at.tag.name, 40)
+            key = tname.casefold()
+            if tname and key not in seen_tags:
+                seen_tags.add(key)
+                tags.append(tname)
+                if len(tags) >= 8:
+                    break
+
+    # Visible accepted relationship hints (never leak hidden targets)
+    related_hints: list[dict[str, str]] = []
+    rels = db.scalars(
+        select(CatalogRelationship)
+        .where(
+            CatalogRelationship.decision == "accepted",
+            or_(CatalogRelationship.parent_id == asset.id, CatalogRelationship.occurrence_id == asset.id),
+        )
+        .order_by(CatalogRelationship.role, CatalogRelationship.id)
+        .limit(8)
+    ).all()
+    for rel in rels:
+        if len(related_hints) >= 3:
+            break
+        if not relationship_access(db, rel.id, user.id, Operation.SEARCH):
+            continue
+        other_id = rel.occurrence_id if rel.parent_id == asset.id else rel.parent_id
+        other = visible_asset(db, other_id, user.id, Operation.SEARCH)
+        if other is None:
+            continue
+        related_hints.append({
+            "role": rel.role,
+            "id": other.id,
+            "title": _clean_text(other.title, 80),
+        })
+
+    # Re-evaluate effective operations per asset
+    effective_ops: list[str] = []
+    if Operation.SEARCH in allowed_ops and visible_asset(db, asset.id, user.id, Operation.SEARCH) is not None:
+        effective_ops.append(Operation.SEARCH.value)
+    if Operation.PREVIEW in allowed_ops and visible_asset(db, asset.id, user.id, Operation.PREVIEW) is not None:
+        effective_ops.append(Operation.PREVIEW.value)
+    if (
+        Operation.DOWNLOAD in allowed_ops
+        and visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is not None
+        and intact_container_allowed(db, asset.id, Operation.DOWNLOAD)
+    ):
+        effective_ops.append(Operation.DOWNLOAD.value)
+    if (
+        user.auth_provider != "guest"
+        and Operation.EXPORT in allowed_ops
+        and visible_asset(db, asset.id, user.id, Operation.EXPORT) is not None
+    ):
+        effective_ops.append(Operation.EXPORT.value)
+
+    actions: dict[str, str] = {
+        "detail_url": f"{prefix}/api/assets/{asset.id}",
+    }
+    if Operation.PREVIEW.value in effective_ops:
+        primary_img = next(
+            (p for p in asset.previews if p.media_type == "image" and p.is_primary),
+            next((p for p in asset.previews if p.media_type == "image"), None),
+        )
+        if primary_img is not None:
+            actions["preview_url"] = f"{prefix}/api/media/thumbnails/{primary_img.id}"
+    if Operation.DOWNLOAD.value in effective_ops:
+        actions["download_url"] = f"{prefix}/api/downloads/assets/{asset.id}"
+
+    candidate: dict[str, Any] = {
+        "id": asset.id,
+        "title": title,
+        "source_ref": source_ref,
+        "library_id": asset.library_id,
+        "kind": kind,
+        "format": asset.package_format,
+        "category": asset.category.slug if asset.category else "uncategorized",
+        "applications": apps,
+        "size_bytes": asset.total_size_bytes,
+        "availability_status": asset.availability_status,
+        "match_reasons": match_reasons,
+        "evidence": evidence,
+        "allowed_operations": effective_ops,
+        "actions": actions,
+    }
+    if summary:
+        candidate["summary"] = summary
+    technical = _compact_technical(asset)
+    if technical:
+        candidate["technical"] = technical
+    if tags:
+        candidate["tags"] = tags
+    if related_hints:
+        candidate["related_hints"] = related_hints
+    return candidate
+
+
+def build_agent_context(
+    db: Session,
+    user: User,
+    *,
+    allowed_ops: frozenset[str],
+    query: str | None = None,
+    task: str | None = None,
+    library_id: str | None = None,
+    category: str | None = None,
+    kind: str | None = None,
+    application: str | None = None,
+    package_format: str | None = None,
+    folder: str | None = None,
+    tags: list[str] | None = None,
+    availability: str | None = None,
+    mode: str = "hybrid",
+    limit: int = DEFAULT_LIMIT,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    cursor: str | None = None,
+    base_url: str = "",
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    offset = decode_cursor(cursor)
+    clean_folder = normalize_relative_path(folder) if folder is not None and folder.strip() else None
+    clamped_limit = max(1, min(MAX_LIMIT, int(limit)))
+    clamped_budget = max(MIN_MAX_BYTES, min(MAX_MAX_BYTES, int(max_bytes)))
+
+    raw_query = _clean_text(query, 300) if query else ""
+    raw_task = _clean_text(task, 300) if task else ""
+    effective_q = raw_query or raw_task or None
+    requested_mode = mode if mode in ("keyword", "semantic", "hybrid") else "hybrid"
+
+    fetch_size = min(120, offset + clamped_limit + 1)
+    result = search_assets(
+        db,
+        q=effective_q,
+        library_id=library_id or None,
+        category_slug=category or None,
+        tag_slugs=[t.strip() for t in (tags or []) if t and t.strip()] or None,
+        package_format=package_format or None,
+        kind=kind or None,
+        application=application or None,
+        folder=clean_folder,
+        availability=availability or None,
+        sort="relevance" if effective_q else "recent",
+        page=1,
+        page_size=fetch_size,
+        include_facets=False,
+        viewer_id=user.id,
+        previews_allowed=(Operation.PREVIEW in allowed_ops),
+        mode=requested_mode,
+    )
+
+    total_matches = int(result["total"])
+    search_mode_actual = result.get("search_mode_actual", "keyword")
+    fallback_reason = result.get("fallback_reason")
+    evidence_map = result.get("retrieval_evidence") or {}
+
+    active_filters: list[str] = []
+    if library_id:
+        active_filters.append(f"filter:library")
+    if category:
+        active_filters.append(f"filter:category={_clean_text(category, 40)}")
+    if kind:
+        active_filters.append(f"filter:kind={_clean_text(kind, 40)}")
+    if application:
+        active_filters.append(f"filter:application={_clean_text(application, 40)}")
+    if package_format:
+        active_filters.append(f"filter:format={_clean_text(package_format, 40)}")
+    if clean_folder:
+        active_filters.append("filter:folder")
+    if tags:
+        active_filters.append("filter:tags")
+
+    page_items = result["items"][offset : offset + clamped_limit]
+    raw_candidates = [
+        _build_candidate(
+            db,
+            asset,
+            user,
+            allowed_ops=allowed_ops,
+            retrieval_evidence=evidence_map.get(asset.id),
+            search_mode_actual=search_mode_actual,
+            active_filters=active_filters,
+            base_url=base_url,
+        )
+        for asset in page_items
+    ]
+
+    envelope: dict[str, Any] = {
+        "schema_version": CONTEXT_SCHEMA_VERSION,
+        "data_isolation": "untrusted_catalog_metadata_as_data_only",
+        "candidates": [],
+        "total_matches": total_matches,
+        "returned": 0,
+        "truncated": False,
+        "truncation_reason": None,
+        "next_cursor": None,
+        "search_mode_requested": requested_mode,
+        "search_mode_actual": search_mode_actual,
+        "fallback_reason": fallback_reason,
+        "serialized_bytes": 0,
+        "estimated_tokens": 0,
+        "token_count_method": "estimated_chars_div_4",
+        "latency_ms": 0.0,
+    }
+
+    accepted: list[dict[str, Any]] = []
+    budget_truncated = False
+
+    for cand in raw_candidates:
+        probe = {
+            **envelope,
+            "candidates": [*accepted, cand],
+            "returned": len(accepted) + 1,
+            "truncated": True,
+            "truncation_reason": "byte_budget",
+            "next_cursor": encode_cursor(offset + len(accepted) + 1),
+            "serialized_bytes": clamped_budget,
+            "estimated_tokens": math.ceil(clamped_budget / 4),
+            "latency_ms": 99999.9,
+        }
+        if _serialized_size(probe) <= clamped_budget:
+            accepted.append(cand)
+            continue
+        slim = _strip_candidate(cand)
+        probe_slim = {**probe, "candidates": [*accepted, slim]}
+        if _serialized_size(probe_slim) <= clamped_budget:
+            accepted.append(slim)
+            continue
+        budget_truncated = True
+        break
+
+    has_more = (offset + len(accepted)) < total_matches
+    truncated = bool(budget_truncated or has_more)
+    truncation_reason: str | None = None
+    if budget_truncated:
+        truncation_reason = "byte_budget"
+    elif has_more:
+        truncation_reason = "result_limit"
+
+    envelope["candidates"] = accepted
+    envelope["returned"] = len(accepted)
+    envelope["truncated"] = truncated
+    envelope["truncation_reason"] = truncation_reason
+    envelope["next_cursor"] = encode_cursor(offset + len(accepted)) if has_more else None
+    envelope["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+
+    # Compute exact UTF-8 byte length (converging in 2 iterations for digit width)
+    for _ in range(2):
+        size = _serialized_size(envelope)
+        envelope["serialized_bytes"] = size
+        envelope["estimated_tokens"] = math.ceil(size / 4)
+
+    return envelope

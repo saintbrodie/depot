@@ -23,6 +23,7 @@ from app.api.deps import get_client_ip, require_admin, require_search, serialize
 from app.config import get_settings
 from app.core.security import log_audit
 from app.database import get_db
+from app.models.ai import AiSuggestion
 from app.models.asset import Asset, AssetLink, AssetPreview
 from app.models.catalog import CatalogItem, CatalogOccurrence, CatalogRelationship
 from app.models.job import AppSetting, BackgroundJob, DownloadHistory
@@ -33,12 +34,195 @@ from app.services.archives import clear_archive_cache, get_archive_cache_stats
 from app.services.catalog import deduplicated_storage_bytes
 from app.services.descriptors import slugify
 from app.services.catalog_access import Operation, asset_access, library_access
+from app.services.inference import find_exact_duplicates
 from app.services.jobs import enqueue_job
 from app.services.search import sync_asset_fts
 from app.services.zip_exports import ZIP_EXPORT_JOB
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 jobs_router = APIRouter(prefix="/api/jobs", tags=["jobs"])
+health_router = APIRouter(prefix="/api/health", tags=["health"])
+
+
+@health_router.get("/catalog")
+def get_catalog_health(
+    request: Request,
+    library_id: str | None = Query(default=None),
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    """Viewer-scoped catalog health view with denominators, duplicates, missing previews, and review counts."""
+    visible_libs_stmt = select(Library).where(library_access(Library.id, user.id, Operation.SEARCH))
+    if library_id:
+        target_lib = db.scalar(visible_libs_stmt.where(Library.id == library_id))
+        if target_lib is None:
+            raise HTTPException(status_code=404, detail="Library not found")
+        visible_libs = [target_lib]
+    else:
+        visible_libs = list(db.scalars(visible_libs_stmt.order_by(Library.name)).all())
+
+    lib_ids = [lib.id for lib in visible_libs]
+    excluded_rules_count = 0
+    for lib in visible_libs:
+        try:
+            cfg = json.loads(lib.discovery_config_json or "{}")
+            ex = cfg.get("exclude_paths") if isinstance(cfg, dict) else None
+            if isinstance(ex, list):
+                excluded_rules_count += len([e for e in ex if isinstance(e, str) and e.strip()])
+        except (TypeError, ValueError):
+            pass
+
+    conds = [asset_access(user.id, Operation.SEARCH)]
+    if library_id:
+        conds.append(Asset.library_id == library_id)
+    visible_assets = list(db.scalars(select(Asset).where(*conds).order_by(Asset.title)).all())
+    visible_asset_ids = [a.id for a in visible_assets]
+
+    items_by_id: dict[str, CatalogItem] = {}
+    if visible_asset_ids:
+        for item in db.scalars(select(CatalogItem).where(CatalogItem.asset_id.in_(visible_asset_ids))).all():
+            if item.asset_id:
+                items_by_id[item.asset_id] = item
+
+    preview_asset_ids: set[str] = set()
+    if visible_asset_ids:
+        preview_asset_ids = set(
+            db.scalars(
+                select(AssetPreview.asset_id).where(AssetPreview.asset_id.in_(visible_asset_ids)).distinct()
+            ).all()
+        )
+
+    uncategorized_items: list[dict[str, Any]] = []
+    missing_preview_items: list[dict[str, Any]] = []
+    unknown_format_count = 0
+    stale_previews_count = 0
+    offline_or_missing_count = 0
+
+    for a in visible_assets:
+        cat_slug = a.category.slug if a.category else None
+        ci = items_by_id.get(a.id)
+        kind = ci.kind if ci is not None else "unknown"
+        is_unknown_fmt = (a.package_format == "unknown") or (kind == "unknown")
+        if is_unknown_fmt:
+            unknown_format_count += 1
+        if a.category_id is None or cat_slug == "uncategorized" or kind == "unknown":
+            uncategorized_items.append({
+                "id": a.id,
+                "title": a.title,
+                "relative_path": a.relative_path,
+                "package_format": a.package_format,
+                "kind": kind,
+            })
+        if a.id not in preview_asset_ids:
+            missing_preview_items.append({
+                "id": a.id,
+                "title": a.title,
+                "relative_path": a.relative_path,
+                "package_format": a.package_format,
+            })
+        try:
+            tech = json.loads(a.technical_metadata_json or "{}")
+            media = tech.get("media") if isinstance(tech, dict) and isinstance(tech.get("media"), dict) else {}
+            if media.get("status") == "error" or media.get("stale") is True:
+                stale_previews_count += 1
+        except (TypeError, ValueError):
+            pass
+        if a.availability_status != "available":
+            offline_or_missing_count += 1
+
+    exact_dups = find_exact_duplicates(db, user.id, library_id=library_id)
+
+    failed_jobs_stmt = select(func.count(BackgroundJob.id)).where(
+        BackgroundJob.status == "failed",
+        BackgroundJob.job_type != ZIP_EXPORT_JOB,
+        or_(
+            BackgroundJob.library_id.is_(None),
+            BackgroundJob.library_id.in_(lib_ids or ["__none__"]),
+        ),
+        or_(
+            BackgroundJob.asset_id.is_(None),
+            BackgroundJob.asset_id.in_(visible_asset_ids or ["__none__"]),
+        ),
+    )
+    failed_jobs_count = int(db.scalar(failed_jobs_stmt) or 0)
+
+    pending_reviews: dict[str, int] | None = None
+    if user.role == "admin" and token_allows(request, Operation.ADMIN):
+        visible_ids_subq = select(Asset.id).where(*conds).correlate(None)
+        parent_asset = aliased(Asset)
+        child_asset = aliased(Asset)
+        rel_pending = int(
+            db.scalar(
+                select(func.count(CatalogRelationship.id))
+                .join(CatalogItem, CatalogItem.id == CatalogRelationship.parent_id)
+                .join(parent_asset, parent_asset.id == CatalogItem.asset_id)
+                .join(CatalogOccurrence, CatalogOccurrence.id == CatalogRelationship.occurrence_id)
+                .join(child_asset, child_asset.id == CatalogOccurrence.container_asset_id)
+                .where(
+                    CatalogRelationship.decision == "suggested",
+                    CatalogRelationship.method == "automatic",
+                    parent_asset.id.in_(visible_ids_subq),
+                    child_asset.id.in_(visible_ids_subq),
+                )
+            )
+            or 0
+        )
+        photo_pending = int(
+            db.scalar(
+                select(func.count(CatalogRelationship.id))
+                .join(CatalogItem, CatalogItem.id == CatalogRelationship.parent_id)
+                .join(CatalogOccurrence, CatalogOccurrence.id == CatalogRelationship.occurrence_id)
+                .join(child_asset, child_asset.id == CatalogOccurrence.container_asset_id)
+                .where(
+                    CatalogRelationship.decision == "suggested",
+                    CatalogRelationship.method != "automatic",
+                    child_asset.id.in_(visible_ids_subq),
+                )
+            )
+            or 0
+        )
+        ai_pending = int(
+            db.scalar(
+                select(func.count(AiSuggestion.id)).where(
+                    AiSuggestion.decision == "pending",
+                    AiSuggestion.asset_id.in_(visible_ids_subq),
+                )
+            )
+            or 0
+        )
+        pending_reviews = {
+            "photo_reviews": photo_pending,
+            "relationship_reviews": rel_pending,
+            "ai_suggestions": ai_pending,
+        }
+
+    return {
+        "library_id": library_id,
+        "denominators": {
+            "total_assets": len(visible_assets),
+            "total_libraries": len(visible_libs),
+            "online_libraries": sum(1 for lib in visible_libs if lib.health_status in ("online", "degraded")),
+            "offline_libraries": sum(1 for lib in visible_libs if lib.health_status == "offline"),
+            "excluded_rules_count": excluded_rules_count,
+        },
+        "uncategorized": {
+            "count": len(uncategorized_items),
+            "items": uncategorized_items[:50],
+        },
+        "unknown_format_count": unknown_format_count,
+        "missing_previews": {
+            "count": len(missing_preview_items),
+            "items": missing_preview_items[:50],
+        },
+        "stale_previews_count": stale_previews_count,
+        "offline_or_missing_count": offline_or_missing_count,
+        "exact_duplicates": {
+            "group_count": len(exact_dups),
+            "groups": exact_dups[:20],
+        },
+        "failed_jobs_count": failed_jobs_count,
+        "pending_reviews": pending_reviews,
+    }
 
 
 def _serialize_job(j: BackgroundJob, lib_names: dict[str, str]) -> dict[str, Any]:

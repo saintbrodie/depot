@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+import json
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import require_admin, require_asset, require_non_guest, require_search, serialize_visible_assets
+from app.api.deps import (
+    get_client_ip,
+    require_admin,
+    require_asset,
+    require_non_guest,
+    require_search,
+    serialize_visible_assets,
+    token_allows,
+)
 from app.api.photos import photo_group_detail
+from app.core.path_guard import PathSecurityError, normalize_relative_path
+from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
-from app.models.photography import PhotoCollection
+from app.models.photography import PhotoCollection, PhotoFavorite
 from app.models.taxonomy import (
     AssetNote,
     AssetTag,
@@ -21,11 +36,12 @@ from app.models.taxonomy import (
     Favorite,
     Tag,
 )
+from app.models.universal import SmartCollection
 from app.models.user import User
-from app.services.catalog_access import asset_access
+from app.services.catalog_access import Operation, asset_access
 from app.services.descriptors import slugify
 from app.services.photo_groups import photo_membership
-from app.services.search import sync_asset_fts
+from app.services.search import search_assets, sync_asset_fts
 
 router = APIRouter(prefix="/api", tags=["organization"])
 
@@ -493,5 +509,271 @@ def delete_note(
     db.delete(note)
     db.commit()
     sync_asset_fts(db, aid)
+    db.commit()
+    return {"status": "deleted"}
+
+
+# ---- Smart Collections (saved dynamic queries, re-evaluated per viewer) ----
+
+class SmartCollectionDefinition(BaseModel):
+    query_version: Literal["1"] = "1"
+    q: str | None = Field(default=None, max_length=500)
+    library_id: str | None = None
+    category: str | None = None
+    kind: str | None = Field(default=None, max_length=48)
+    application: str | None = Field(default=None, max_length=96)
+    package_format: str | None = None
+    folder: str | None = Field(default=None, max_length=1024)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+    availability: str | None = None
+    has_preview: bool | None = None
+    mode: Literal["keyword", "semantic", "hybrid"] = "keyword"
+    sort: str = "recent"
+
+
+class SmartCollectionCreateRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=140)
+    description: str = ""
+    scope: Literal["personal", "team", "project"] = "team"
+    project_code: str | None = None
+    color: str = "#38bdf8"
+    definition: SmartCollectionDefinition = Field(default_factory=SmartCollectionDefinition)
+
+
+class SmartCollectionUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=140)
+    description: str | None = None
+    scope: Literal["personal", "team", "project"] | None = None
+    project_code: str | None = None
+    color: str | None = None
+    definition: SmartCollectionDefinition | None = None
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_definition(raw: str | None) -> dict:
+    try:
+        parsed = json.loads(raw or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _run_smart_query(db: Session, definition: dict, user: User, request: Request, *, page: int = 1, page_size: int = 36, group_photos: bool = True) -> dict:
+    folder = definition.get("folder")
+    if folder:
+        try:
+            folder = normalize_relative_path(folder)
+        except PathSecurityError:
+            return {"items": [], "total": 0, "page": page, "page_size": page_size, "total_pages": 0, "search_mode_actual": "keyword", "fallback_reason": "invalid_folder"}
+    tags = definition.get("tags") or None
+    if isinstance(tags, list):
+        tags = [str(t).strip() for t in tags if str(t).strip()] or None
+    else:
+        tags = None
+    q = definition.get("q") or None
+    sort = definition.get("sort") or "recent"
+    if q and sort == "recent":
+        sort = "relevance"
+    return search_assets(
+        db,
+        q=q,
+        library_id=definition.get("library_id") or None,
+        category_slug=definition.get("category") or None,
+        kind=definition.get("kind") or None,
+        application=definition.get("application") or None,
+        package_format=definition.get("package_format") or None,
+        folder=folder or None,
+        tag_slugs=tags,
+        availability=definition.get("availability") or None,
+        has_preview=definition.get("has_preview"),
+        mode=definition.get("mode") if definition.get("mode") in ("keyword", "semantic", "hybrid") else "keyword",
+        sort=sort,
+        page=page,
+        page_size=page_size,
+        include_facets=False,
+        viewer_id=user.id,
+        previews_allowed=token_allows(request, Operation.PREVIEW),
+        group_photos=group_photos,
+    )
+
+
+def _serialize_smart_collection(sc: SmartCollection, asset_count: int) -> dict:
+    return {
+        "id": sc.id,
+        "name": sc.name,
+        "slug": sc.slug,
+        "description": sc.description,
+        "scope": sc.scope,
+        "project_code": sc.project_code,
+        "color": sc.color,
+        "owner_id": sc.owner_id,
+        "query_version": sc.query_version,
+        "definition": _parse_definition(sc.definition_json),
+        "asset_count": asset_count,
+        "created_at": sc.created_at,
+        "updated_at": sc.updated_at,
+    }
+
+
+@router.get("/smart-collections")
+def list_smart_collections(
+    request: Request,
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    stmt = select(SmartCollection).order_by(SmartCollection.scope, SmartCollection.name)
+    if user.role != "admin":
+        stmt = stmt.where(
+            or_(SmartCollection.scope.in_(["team", "project"]), SmartCollection.owner_id == user.id)
+        )
+    rows = db.scalars(stmt).all()
+    items = []
+    for sc in rows:
+        defn = _parse_definition(sc.definition_json)
+        res = _run_smart_query(db, defn, user, request, page=1, page_size=1, group_photos=False)
+        items.append(_serialize_smart_collection(sc, int(res["total"])))
+    return {"items": items}
+
+
+@router.post("/smart-collections", status_code=201)
+def create_smart_collection(
+    body: SmartCollectionCreateRequest,
+    request: Request,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    defn = body.definition.model_dump()
+    if defn.get("folder"):
+        try:
+            defn["folder"] = normalize_relative_path(defn["folder"])
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=422, detail="Folder filter must be source-relative") from exc
+    now = _iso_now()
+    sc = SmartCollection(
+        id=str(uuid4()),
+        name=body.name.strip(),
+        slug=slugify(body.name),
+        description=body.description,
+        scope=body.scope,
+        project_code=(body.project_code or "").strip() or None,
+        color=body.color,
+        owner_id=user.id,
+        query_version=body.definition.query_version,
+        definition_json=json.dumps(defn),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(sc)
+    db.commit()
+    db.refresh(sc)
+    log_audit(
+        db,
+        "smart_collection_create",
+        "smart_collection",
+        sc.id,
+        user=user,
+        details={"name": sc.name, "scope": sc.scope},
+        ip_address=get_client_ip(request),
+    )
+    res = _run_smart_query(db, defn, user, request, page=1, page_size=1, group_photos=False)
+    return _serialize_smart_collection(sc, int(res["total"]))
+
+
+@router.get("/smart-collections/{smart_id}")
+def get_smart_collection(
+    smart_id: str,
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=36, ge=1, le=120),
+    group_photos: bool = Query(default=True),
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    sc = db.get(SmartCollection, smart_id)
+    if sc is None:
+        raise HTTPException(status_code=404, detail="Smart collection not found")
+    if sc.scope == "personal" and sc.owner_id != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Access denied")
+    defn = _parse_definition(sc.definition_json)
+    res = _run_smart_query(db, defn, user, request, page=page, page_size=page_size, group_photos=group_photos)
+    favs = set(db.scalars(select(Favorite.asset_id).where(Favorite.user_id == user.id)).all())
+    items = serialize_visible_assets(db, res["items"], user, request, favorite_ids=favs)
+    payload = _serialize_smart_collection(sc, int(res["total"]))
+    payload.update({
+        "items": items,
+        "total": res["total"],
+        "page": res["page"],
+        "page_size": res["page_size"],
+        "total_pages": res["total_pages"],
+        "search_mode_actual": res.get("search_mode_actual", "keyword"),
+        "fallback_reason": res.get("fallback_reason"),
+    })
+    return payload
+
+
+@router.patch("/smart-collections/{smart_id}")
+def update_smart_collection(
+    smart_id: str,
+    body: SmartCollectionUpdateRequest,
+    request: Request,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    sc = db.get(SmartCollection, smart_id)
+    if sc is None:
+        raise HTTPException(status_code=404, detail="Smart collection not found")
+    if sc.owner_id != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Permission denied")
+    if body.name is not None:
+        sc.name = body.name.strip()
+        sc.slug = slugify(sc.name)
+    if body.description is not None:
+        sc.description = body.description
+    if body.scope is not None:
+        sc.scope = body.scope
+    if body.project_code is not None:
+        sc.project_code = body.project_code.strip() or None
+    if body.color is not None:
+        sc.color = body.color
+    if body.definition is not None:
+        defn = body.definition.model_dump()
+        if defn.get("folder"):
+            try:
+                defn["folder"] = normalize_relative_path(defn["folder"])
+            except PathSecurityError as exc:
+                raise HTTPException(status_code=422, detail="Folder filter must be source-relative") from exc
+        sc.query_version = body.definition.query_version
+        sc.definition_json = json.dumps(defn)
+    sc.updated_at = _iso_now()
+    db.commit()
+    db.refresh(sc)
+    log_audit(
+        db,
+        "smart_collection_update",
+        "smart_collection",
+        sc.id,
+        user=user,
+        details={"name": sc.name, "scope": sc.scope},
+        ip_address=get_client_ip(request),
+    )
+    res = _run_smart_query(db, _parse_definition(sc.definition_json), user, request, page=1, page_size=1, group_photos=False)
+    return _serialize_smart_collection(sc, int(res["total"]))
+
+
+@router.delete("/smart-collections/{smart_id}")
+def delete_smart_collection(
+    smart_id: str,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    sc = db.get(SmartCollection, smart_id)
+    if sc is None:
+        raise HTTPException(status_code=404, detail="Smart collection not found")
+    if sc.owner_id != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Permission denied")
+    db.delete(sc)
     db.commit()
     return {"status": "deleted"}

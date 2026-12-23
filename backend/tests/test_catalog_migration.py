@@ -115,7 +115,7 @@ def test_legacy_upgrade_is_repeatable_and_recovers_offline_catalog(catalog, vers
         saved.backup(copy)
     assert _protected_rows(restored) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.LOCAL_AI,)]
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.UNIVERSAL_UI,)]
         assert db.execute("SELECT id, asset_id, handler_id FROM catalog_items").fetchall() == [
             ("asset-1", "asset-1", "unreal"),
         ]
@@ -156,7 +156,7 @@ def test_photography_upgrade_keeps_foundation_policy_records(catalog):
     _migrate()
     assert _protected_rows(catalog) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.LOCAL_AI,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.UNIVERSAL_UI,)
         assert db.execute("SELECT owner, allowed_operations_json FROM catalog_occurrences").fetchone() == (
             "Fixture owner", '["search","preview"]',
         )
@@ -199,10 +199,37 @@ def test_local_ai_upgrade_preserves_zip_exports_and_legacy_embeddings(catalog):
     _migrate()
     assert _protected_rows(catalog) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.LOCAL_AI,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.UNIVERSAL_UI,)
         assert db.execute("SELECT id, vector_json FROM asset_embeddings").fetchall() == [("embedding-1", "[0.2,0.3]")]
         assert db.execute("SELECT job_id, request_key FROM zip_export_requests").fetchall() == [("job-1", "req-key-1")]
         assert db.execute("SELECT * FROM inference_hosts").fetchall() == []
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_universal_ui_upgrade_preserves_local_ai_state(catalog):
+    _legacy(catalog, True)
+    with closing(sqlite3.connect(catalog)) as db, db:
+        for filename in (
+            "catalog_0002.sql", "photography_0003.sql", "delivery_0004.sql",
+            "zip_exports_0005.sql", "local_ai_0006.sql",
+        ):
+            db.executescript((schema.MIGRATIONS / filename).read_text(encoding="utf-8"))
+        _insert(
+            db, "inference_hosts", id="host-1", name="LAN Host", provider="ollama",
+            endpoint_url="http://127.0.0.1:11434", schedule_mode="immediate",
+            created_at="2026-01-01T00:00:00+00:00", updated_at="2026-01-01T00:00:00+00:00",
+        )
+        db.execute("UPDATE alembic_version SET version_num = ?", (schema.LOCAL_AI,))
+    before = _protected_rows(catalog)
+    _migrate()
+    _migrate()
+    assert _protected_rows(catalog) == before
+    with closing(sqlite3.connect(catalog)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.UNIVERSAL_UI,)
+        assert db.execute("SELECT id, name FROM inference_hosts").fetchall() == [("host-1", "LAN Host")]
+        assert db.execute("SELECT * FROM smart_collections").fetchall() == []
+        assert db.execute("SELECT * FROM bulk_change_batches").fetchall() == []
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
@@ -231,7 +258,7 @@ def test_interrupted_upgrade_rolls_back_before_successful_retry(catalog, monkeyp
 
     def fail_after_migration(connection, revision):
         real_verify(connection, revision)
-        if phase == "backfill" and revision == schema.LOCAL_AI:
+        if phase == "backfill" and revision == schema.UNIVERSAL_UI:
             raise InterruptedError("before committing the backfill")
 
     from sqlalchemy import event
