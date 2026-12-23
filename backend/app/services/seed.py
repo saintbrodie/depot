@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import logging
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.core.security import hash_password
-from app.database import Base
 from app.models import AppSetting, Category, Library, User
+from app.services.schema import ensure_catalog_schema
 
 logger = logging.getLogger(__name__)
 
@@ -49,30 +49,9 @@ DEFAULT_APP_SETTINGS = {
     "server_port": (8000, "TCP port Depot listens on (1-65535; recommended 1024-65535)"),
 }
 
-FTS5_SQL = """
-CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
-    asset_id UNINDEXED,
-    title,
-    original_name,
-    description,
-    publisher,
-    category_name,
-    subcategory,
-    tags_text,
-    filenames_text,
-    technical_text,
-    notes_text,
-    tokenize='unicode61 remove_diacritics 2'
-);
-"""
-
-
-def ensure_schema(engine) -> None:
-    """Create missing tables and FTS5 table safely (in addition to Alembic)."""
-    Base.metadata.create_all(bind=engine)
-    if engine.dialect.name == "sqlite":
-        with engine.begin() as conn:
-            conn.execute(text(FTS5_SQL))
+def ensure_schema(engine, *, locked: bool = False) -> None:
+    """Initialize an empty catalog or verify that an existing catalog is current."""
+    ensure_catalog_schema(engine, locked=locked)
 
 
 def seed_defaults(db: Session) -> None:

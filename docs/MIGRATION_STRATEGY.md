@@ -32,6 +32,12 @@ Preflight schema state before seeding, importing a mutating startup path or star
 
 Keep published revision history intact. For later revisions, create missing objects explicitly and accept an existing object only after exact compatibility checks. A simple existence guard can hide drift. Route fresh installs and legacy upgrades through one tested bootstrap path. Keep runtime startup from creating a mixed schema or writing to an unupgraded store. Preserve test fixture initialization with equivalent validation.
 
+## Foundation implementation
+
+The new catalog tables use separate ORM metadata. This keeps the frozen initial revision's live `create_all` call from creating newer catalog tables prematurely. `baseline_0001.sql` describes the existing SQLite schema and `catalog_0002.sql` defines the additive foundation. The upgrade path validates these snapshots and checks data integrity before modifying an existing catalog. The service can initialize an empty store. It requires an explicit offline `alembic upgrade head` for an existing store at an earlier revision.
+
+The server holds an advisory lock for the lifetime of the catalog. The offline upgrade uses the same lock and a SQLite write transaction. Stop other SQLite writers independently if they do not use Depot's lock. The upgrade puts a verified backup beside the catalog in `backups/` before stamping or changing an existing store. Use a backup as the rollback source. Keep backup and lock locations within private application storage.
+
 ## Staged additions
 
 The names below identify responsibilities. The integration owner freezes concrete table names and revision IDs with each implementation slice. Use explicit SQLAlchemy or Alembic definitions, indexed foreign keys and uniqueness checks. Prefer side tables over rebuilding populated SQLite tables.

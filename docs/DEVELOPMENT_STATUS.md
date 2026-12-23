@@ -1,6 +1,6 @@
 # Depot development status
 
-**Resume with M0.3 and the M1 migration foundation.** The development branch is `feature/universal-catalog` from `a3827a1`. The clean baseline build and backend tests passed. Visual acceptance is being checked separately. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**Resume with the M1 migration and catalog foundation.** M0 passed on a synthetic baseline. The development branch is `feature/universal-catalog` from `a3827a1`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -25,8 +25,8 @@
 
 | ID | State | Evidence or next gate |
 | --- | --- | --- |
-| M0 | In verification | Git, isolated build and tests passed. Visual acceptance pending. Development branch created. |
-| M1 | Pending | Migration matrix and rights contracts |
+| M0 | Verified | Git, isolated build, backend tests and synthetic desktop and narrow workflows passed. Development branch and handover commit created. |
+| M1 | In progress | Additive schema and synthetic migration checks passed. Rights enforcement and handler contracts remain. |
 | M2 | Pending | Unreal parity, read-only checks and partial scans |
 | M3 | Pending | Finished photos, RAW, XMP, reviews and file controls |
 | M4 | Pending | Exact folder and archive membership, rights, export and cache behavior |
@@ -66,6 +66,13 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 
 - **M0.1.** Compared local branches, worktrees, stashes, status and both diffs. Only the six handover documents were untracked. No changes were stashed or reset. The local tracking ref matched the baseline. Remote freshness was not checked.
 - **M0.2.** Ran from an archive of the baseline with no project environment files. Used an isolated Node 20.20.2 binary, npm 10, `npm ci` and `npm run build` (exit 0). Installed `requirements.txt` in a disposable Python 3.12.13 environment via `uv pip install -r requirements.txt`. Ran `pytest tests -v -ra` with a disposable base directory, guarded HTTP transports and synthetic source fixtures. Result was 13 passed and zero skipped, including the built SPA route. One dependency deprecation warning remains. The first sandboxed run could not list its temp directory. The isolated rerun passed with approval.
-- **M0.3.** Started the built baseline on loopback with a separate synthetic Unreal library and app state. Visual evidence is pending.
-- **M0.4.** Confirmed the original working state before creating `feature/universal-catalog` with `git switch -c`. The handover files stayed in place.
+- **M0.3.** Inspected the synthetic loopback app with Node 20.20.2, Playwright 1.58.2 and Chromium headless build 1208 at 1440×900 and 390×844. The Unreal 5.4 filter and favorite survived reload. The details rendered a 640-pixel WebP. The scan preview found one asset, one version and one local preview. The full scan completed and appeared in Admin Background Jobs. The authorized download matched the fixture ZIP byte for byte and the unauthenticated request returned 401. No page errors or horizontal page overflow. The narrow navigation clipped the Admin label and the details tabs clipped Internal Notes. Six screenshots numbered 01–06 in the private baseline evidence folder record these screens.
+- **M0.4.** Confirmed the original working state before creating `feature/universal-catalog` with `git switch -c`. Committed the handover as `14651a9`.
 - **M1 preparation.** Captured 70 SQLite schema objects, excluding generated FTS shadow tables and the Alembic ledger, from a disposable instance running the baseline models. The production database and original libraries were outside this rehearsal.
+
+### Catalog schema and migration rehearsal
+
+- **M1.1.** Added frozen SQLite schema definitions, the additive `0002_catalog_foundation` revision and shared Alembic validation for startup and offline maintenance. Existing user and asset tables retain their keys and rows. Backfill registers each previous asset and occurrence under its original UUID. The schema is present for source policies, application links, relationships and scan coverage. Application enforcement and discovery integration are still pending.
+- **Verification.** The isolated Python 3.12.13 suite ran `pytest tests -v -ra` with the baseline's built frontend and blocked outbound HTTP. It reported 21 passed and zero skipped, including eight migration scenarios. The tests verify exact protected rows, versioned and unversioned recovery, WAL-aware backup and restore, drift and active-process rejection, interruption during DDL and after backfill, retry, FTS visibility, integrity and foreign keys.
+- **CLI.** On a separate empty disposable database, ran `python -m alembic upgrade head` twice and `python -m alembic current`. The reported head was `0002_catalog_foundation`. Production has no migration or verification evidence.
+- **Next.** Implement M1.2 source-rights intersection across the existing entry points and M1.3 typed handlers. Then route the scan paths through the registry and reconcile only with complete coverage for M2. M3 remains pending.

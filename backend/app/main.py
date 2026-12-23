@@ -15,23 +15,25 @@ from app.config import PROJECT_ROOT, get_settings
 from app.core.logging import setup_logging
 from app.database import get_engine, get_session_factory
 from app.services.jobs import job_worker
+from app.services.schema import catalog_lock, catalog_path
 from app.services.seed import ensure_schema, seed_defaults
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
-    setup_logging(settings.logs_dir, debug=settings.debug)
     engine = get_engine()
-    ensure_schema(engine)
-    factory = get_session_factory()
-    with factory() as db:
-        seed_defaults(db)
-    await job_worker.start()
-    try:
-        yield
-    finally:
-        await job_worker.stop()
+    with catalog_lock(catalog_path(engine)):
+        ensure_schema(engine, locked=True)
+        setup_logging(settings.logs_dir, debug=settings.debug)
+        factory = get_session_factory()
+        with factory() as db:
+            seed_defaults(db)
+        await job_worker.start()
+        try:
+            yield
+        finally:
+            await job_worker.stop()
 
 
 def create_app() -> FastAPI:

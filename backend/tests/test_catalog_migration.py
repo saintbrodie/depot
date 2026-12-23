@@ -1,0 +1,188 @@
+"""Rehearse catalog upgrades using a frozen 0.1.0 schema and disposable databases."""
+
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine
+
+from app.config import get_settings
+from app.services import schema
+
+
+@pytest.fixture
+def catalog(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    path = state / "depot.db"
+    for key, value in {
+        "DEPOT_DATA_DIR": str(state),
+        "DEPOT_DATABASE_URL": f"sqlite:///{path.as_posix()}",
+        "DEPOT_DEFAULT_UNREAL_PATH": str(tmp_path / "offline-library"),
+        "DEPOT_DEFAULT_UNREAL_UNC": "",
+    }.items():
+        monkeypatch.setenv(key, value)
+    get_settings.cache_clear()
+    yield path
+    get_settings.cache_clear()
+
+
+def _insert(db, table, **values):
+    """Populate frozen required columns with fixture defaults, then specific values."""
+    defaults = {}
+    for _, column, kind, required, _default, _primary in db.execute(f"PRAGMA table_info({table})"):
+        if required:
+            defaults[column] = 0 if kind in {"INTEGER", "BIGINT", "BOOLEAN", "FLOAT"} else "fixture"
+    defaults.update(values)
+    columns = ", ".join(defaults)
+    placeholders = ", ".join("?" for _ in defaults)
+    db.execute(f"INSERT INTO {table} ({columns}) VALUES ({placeholders})", tuple(defaults.values()))
+
+
+def _legacy(path: Path, versioned: bool) -> None:
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript((schema.MIGRATIONS / "baseline_0001.sql").read_text(encoding="utf-8"))
+        _insert(db, "libraries", id="library-1", name="Unreal", library_type="unreal",
+                root_path=str(path.parent.parent / "offline-library"))
+        _insert(db, "libraries", id="library-2", name="Other", library_type="other",
+                root_path=str(path.parent.parent / "other-offline-library"))
+        for id_ in ("artist", "producer"):
+            _insert(db, "users", id=id_, username=id_, email=f"{id_}@example.invalid")
+        _insert(db, "assets", id="asset-1", library_id="library-1", relative_path="Forest",
+                title="Artist edited title", package_format="zip", content_fingerprint="original-revision")
+        _insert(db, "asset_versions", id="version-1", asset_id="asset-1", relative_path="Forest/Forest.zip")
+        _insert(db, "asset_previews", id="preview-1", asset_id="asset-1", source_relative_path="Forest/Cover.png")
+        _insert(db, "asset_links", id="link-1", asset_id="asset-1")
+        _insert(db, "tags", id="tag-1", slug="woods", name="Woods")
+        _insert(db, "asset_tags", id="asset-tag-1", asset_id="asset-1", tag_id="tag-1", added_by="artist")
+        _insert(db, "collections", id="collection-1", name="Shots", owner_id="producer")
+        _insert(db, "collection_assets", id="collection-item-1", collection_id="collection-1",
+                asset_id="asset-1", added_by="producer")
+        for id_, visibility in (("artist", "personal"), ("producer", "team")):
+            _insert(db, "favorites", id=f"favorite-{id_}", user_id=id_, asset_id="asset-1")
+            _insert(db, "asset_notes", id=f"note-{id_}", user_id=id_, asset_id="asset-1",
+                    content=f"{visibility} note", visibility=visibility)
+        _insert(db, "download_history", id="download-1", asset_id="asset-1", version_id="version-1", user_id="artist")
+        _insert(db, "background_jobs", id="job-1", job_type="scan_library", library_id="library-1", status="completed")
+        _insert(db, "asset_embeddings", id="embedding-1", asset_id="asset-1", dimensions=2, vector_json="[0.2,0.3]")
+        db.execute("INSERT INTO assets_fts (asset_id, title, notes_text) VALUES (?, ?, ?)",
+                   ("asset-1", "Artist edited title", "team note"))
+        if versioned:
+            db.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
+            db.execute("INSERT INTO alembic_version VALUES (?)", (schema.BASELINE,))
+
+
+def _protected_rows(path: Path):
+    with closing(sqlite3.connect(path)) as db:
+        return {
+            table: db.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+            for table in (
+                "libraries", "users", "assets", "asset_versions", "asset_links", "asset_previews", "tags",
+                "asset_tags", "collections", "collection_assets", "favorites", "asset_notes",
+                "download_history", "background_jobs", "asset_embeddings",
+            )
+        }
+
+
+def _migrate():
+    config = Config()
+    config.set_main_option("script_location", str(schema.MIGRATIONS))
+    command.upgrade(config, "head")
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+def test_legacy_upgrade_is_repeatable_and_recovers_offline_catalog(catalog, versioned):
+    _legacy(catalog, versioned)
+    before = _protected_rows(catalog)
+    engine = create_engine(f"sqlite:///{catalog.as_posix()}")
+    with pytest.raises(schema.CatalogSchemaError, match="offline upgrade"):
+        schema.ensure_catalog_schema(engine)
+    assert _protected_rows(catalog) == before
+    for _ in range(2):
+        _migrate()
+    schema.ensure_catalog_schema(engine)
+    engine.dispose()
+    assert _protected_rows(catalog) == before
+    backups = list((catalog.parent / "backups").glob("*.db"))
+    assert len(backups) == 1
+    restored = catalog.parent / "restored.db"
+    with closing(sqlite3.connect(backups[0])) as saved, closing(sqlite3.connect(restored)) as copy:
+        saved.backup(copy)
+    assert _protected_rows(restored) == before
+    with closing(sqlite3.connect(catalog)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.CATALOG_FOUNDATION,)]
+        assert db.execute("SELECT id, asset_id, handler_id FROM catalog_items").fetchall() == [
+            ("asset-1", "asset-1", "unreal"),
+        ]
+        assert db.execute("SELECT id, source_revision, license_status FROM catalog_occurrences").fetchall() == [
+            ("asset-1", "original-revision", "unknown"),
+        ]
+        assert db.execute("SELECT asset_id FROM assets_fts WHERE assets_fts MATCH 'edited'").fetchall() == [("asset-1",)]
+        assert db.execute("SELECT asset_id FROM assets_fts WHERE assets_fts MATCH 'personal'").fetchall() == []
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_empty_catalog_schema_and_concurrent_service_lock(catalog):
+    engine = create_engine(f"sqlite:///{catalog.as_posix()}")
+    schema.ensure_catalog_schema(engine)
+    schema.ensure_catalog_schema(engine)
+    with schema.catalog_lock(catalog):
+        with pytest.raises(schema.CatalogSchemaError, match="holds the catalog lock"):
+            _migrate()
+    assert not (catalog.parent / "backups").exists()
+    engine.dispose()
+
+
+@pytest.mark.parametrize("problem", ["drift", "newer", "partial"])
+def test_unknown_schema_is_rejected(catalog, problem):
+    if problem != "partial":
+        _legacy(catalog, True)
+    with closing(sqlite3.connect(catalog)) as db, db:
+        if problem == "partial":
+            db.execute("CREATE TABLE assets (id TEXT)")
+        elif problem == "newer":
+            db.execute("UPDATE alembic_version SET version_num = 'future'")
+        else:
+            db.execute("ALTER TABLE assets ADD COLUMN unknown TEXT")
+    with pytest.raises(schema.CatalogSchemaError):
+        _migrate()
+    assert not (catalog.parent / "backups").exists()
+
+
+@pytest.mark.parametrize("phase", ["ddl", "backfill"])
+def test_interrupted_upgrade_rolls_back_before_successful_retry(catalog, monkeypatch, phase):
+    _legacy(catalog, False)
+    before = _protected_rows(catalog)
+    real_verify = schema._validate_schema
+
+    def fail_after_migration(connection, revision):
+        real_verify(connection, revision)
+        if phase == "backfill" and revision == schema.CATALOG_FOUNDATION:
+            raise InterruptedError("before committing the backfill")
+
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    def fail_during_ddl(_connection, _cursor, statement, *_args):
+        if phase == "ddl" and statement.lstrip().startswith("CREATE TABLE catalog_occurrences"):
+            raise InterruptedError("during the additive DDL")
+
+    with monkeypatch.context() as injected:
+        injected.setattr(schema, "_validate_schema", fail_after_migration)
+        event.listen(Engine, "before_cursor_execute", fail_during_ddl)
+        try:
+            with pytest.raises(InterruptedError):
+                _migrate()
+        finally:
+            event.remove(Engine, "before_cursor_execute", fail_during_ddl)
+    assert _protected_rows(catalog) == before
+    with closing(sqlite3.connect(catalog)) as db:
+        assert db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'catalog_%' OR name='alembic_version'").fetchall() == []
+    _migrate()
+    assert _protected_rows(catalog) == before
