@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import mimetypes
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import request_token, require_preview
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, safe_resolve_under_root
 from app.database import get_db
-from app.models.asset import Asset, AssetPreview
+from app.models.asset import AssetPreview
 from app.models.library import Library
 from app.models.user import User
+from app.services.catalog_access import Operation, visible_asset
 
 router = APIRouter(prefix="/api/media", tags=["media"])
 
@@ -22,11 +23,15 @@ router = APIRouter(prefix="/api/media", tags=["media"])
 @router.get("/thumbnails/{preview_id}")
 def serve_preview(
     preview_id: str,
-    _user: User = Depends(get_current_user),
+    request: Request,
+    user: User = Depends(require_preview),
     db: Session = Depends(get_db),
 ):
     preview = db.get(AssetPreview, preview_id)
     if preview is None:
+        raise HTTPException(status_code=404, detail="Preview not found")
+    asset = visible_asset(db, preview.asset_id, user.id, Operation.PREVIEW)
+    if asset is None:
         raise HTTPException(status_code=404, detail="Preview not found")
 
     settings = get_settings()
@@ -39,28 +44,26 @@ def serve_preview(
                 return FileResponse(
                     cached,
                     media_type=preview.mime_type or "image/webp",
-                    headers={"Cache-Control": "private, max-age=86400"},
+                    headers={"Cache-Control": "private, no-store"},
                 )
         except PathSecurityError:
             raise HTTPException(status_code=403, detail="Invalid preview path")
 
+    # Only the legacy browser workflow retains companion-file fallback.
+    if request_token(request) is not None or visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is None:
+        raise HTTPException(status_code=404, detail="Preview file unavailable")
+
     # 2. Local preview image or video read directly from read-only library root
     if preview.source_relative_path:
-        asset = db.get(Asset, preview.asset_id)
-        if asset:
-            lib = db.get(Library, asset.library_id)
-            if lib:
-                try:
-                    local_file = safe_resolve_under_root(lib.root_path, preview.source_relative_path)
-                    if local_file.is_file():
-                        mt = mimetypes.guess_type(local_file.name)[0] or preview.mime_type or "application/octet-stream"
-                        return FileResponse(
-                            local_file,
-                            media_type=mt,
-                            headers={"Cache-Control": "private, max-age=3600"},
-                        )
-                except PathSecurityError:
-                    raise HTTPException(status_code=403, detail="Invalid preview source path")
+        lib = db.get(Library, asset.library_id)
+        if lib:
+            try:
+                local_file = safe_resolve_under_root(lib.root_path, preview.source_relative_path)
+                if local_file.is_file():
+                    mt = mimetypes.guess_type(local_file.name)[0] or preview.mime_type or "application/octet-stream"
+                    return FileResponse(local_file, media_type=mt, headers={"Cache-Control": "private, no-store"})
+            except PathSecurityError:
+                raise HTTPException(status_code=403, detail="Invalid preview source path")
 
     # 3. Fallback redirect to allowed remote URL (e.g., marketplace video)
     if preview.remote_url and preview.remote_url.startswith(("http://", "https://")):

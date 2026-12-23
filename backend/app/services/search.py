@@ -6,12 +6,13 @@ import json
 import re
 from typing import Any, Protocol
 
-from sqlalchemy import and_, asc, desc, func, or_, select, text
+from sqlalchemy import and_, asc, column, desc, func, literal_column, or_, select, table, text, true
 from sqlalchemy.orm import Session
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
 from app.models.library import Library
 from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Tag
+from app.services.catalog_access import Operation, asset_access, library_access
 
 
 class SemanticSearchProvider(Protocol):
@@ -129,6 +130,8 @@ def search_assets(
     page: int = 1,
     page_size: int = 36,
     include_facets: bool = True,
+    viewer_id: str | None = None,
+    previews_allowed: bool = True,
 ) -> dict[str, Any]:
     page = max(1, page)
     page_size = max(1, min(120, page_size))
@@ -136,42 +139,9 @@ def search_assets(
     stmt = select(Asset)
     rank_map: dict[str, float] = {}
 
-    # 1. Full-text search via FTS5 (BM25 ranked)
-    if q and q.strip():
-        fts_expr = _build_fts_match_expr(q)
-        if fts_expr:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT asset_id, bm25(assets_fts, 10.0, 6.0, 3.0, 4.0, 3.0, 2.0, 5.0, 3.0, 2.0, 1.0) AS score
-                    FROM assets_fts
-                    WHERE assets_fts MATCH :expr
-                    ORDER BY score ASC
-                    LIMIT 1000
-                    """
-                ),
-                {"expr": fts_expr},
-            ).all()
-            rank_map = {r[0]: float(r[1]) for r in rows}
-
-        # Optional semantic blend hook for Phase 4
-        if semantic_provider.is_enabled():
-            for aid, sim in semantic_provider.search(db, q, limit=100):
-                rank_map[aid] = min(rank_map.get(aid, 0.0), -sim * 5.0)
-
-        if not rank_map:
-            return {
-                "items": [],
-                "total": 0,
-                "page": page,
-                "page_size": page_size,
-                "total_pages": 0,
-                "facets": _compute_facets(db) if include_facets else {},
-            }
-        stmt = stmt.where(Asset.id.in_(list(rank_map.keys())))
-
-    # 2. Facet filters
     conditions = []
+    if viewer_id is not None:
+        conditions.append(asset_access(viewer_id))
     if library_id:
         conditions.append(Asset.library_id == library_id)
     if category_slug:
@@ -211,12 +181,13 @@ def search_assets(
 
         subq = select(Favorite.asset_id).where(Favorite.user_id == favorites_user_id)
         conditions.append(Asset.id.in_(subq))
-    if has_preview is True:
-        subq = select(AssetPreview.asset_id).where(AssetPreview.media_type == "image")
-        conditions.append(Asset.id.in_(subq))
-    elif has_preview is False:
-        subq = select(AssetPreview.asset_id).where(AssetPreview.media_type == "image")
-        conditions.append(~Asset.id.in_(subq))
+    if has_preview is not None:
+        has_visible_preview = and_(
+            previews_allowed,
+            asset_access(viewer_id, Operation.PREVIEW) if viewer_id is not None else true(),
+            Asset.id.in_(select(AssetPreview.asset_id).where(AssetPreview.media_type == "image")),
+        )
+        conditions.append(has_visible_preview if has_preview else ~has_visible_preview)
     if has_link is True:
         subq = select(AssetLink.asset_id)
         conditions.append(Asset.id.in_(subq))
@@ -227,12 +198,32 @@ def search_assets(
     if conditions:
         stmt = stmt.where(and_(*conditions))
 
+    # Restrict candidates before the FTS limit so hidden or unrelated hits cannot crowd out visible results.
+    if q and q.strip():
+        eligible = stmt.with_only_columns(Asset.id)
+        fts_expr = _build_fts_match_expr(q)
+        if fts_expr:
+            fts = table("assets_fts", column("asset_id"))
+            score = literal_column("bm25(assets_fts, 10.0, 6.0, 3.0, 4.0, 3.0, 2.0, 5.0, 3.0, 2.0, 1.0)")
+            rows = db.execute(
+                select(fts.c.asset_id, score)
+                .where(text("assets_fts MATCH :expr").bindparams(expr=fts_expr), fts.c.asset_id.in_(eligible))
+                .order_by(score, fts.c.asset_id)
+                .limit(1000)
+            ).all()
+            rank_map = {row[0]: float(row[1]) for row in rows}
+        if semantic_provider.is_enabled():
+            candidates = dict(semantic_provider.search(db, q, limit=100))
+            for aid in db.scalars(eligible.where(Asset.id.in_(candidates))):
+                rank_map[aid] = min(rank_map.get(aid, 0.0), -candidates[aid] * 5.0)
+        stmt = stmt.where(Asset.id.in_(rank_map))
+
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
 
     # 3. Sorting
     if sort == "relevance" and rank_map:
         matched_ids = list(db.scalars(stmt.with_only_columns(Asset.id)).all())
-        matched_ids.sort(key=lambda aid: rank_map.get(aid, 0.0))
+        matched_ids.sort(key=lambda aid: (rank_map.get(aid, 0.0), aid))
         start = (page - 1) * page_size
         page_ids = matched_ids[start : start + page_size]
         if page_ids:
@@ -263,27 +254,30 @@ def search_assets(
         "page": page,
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
-        "facets": _compute_facets(db) if include_facets else {},
+        "facets": _compute_facets(db, viewer_id) if include_facets else {},
     }
 
 
-def _compute_facets(db: Session) -> dict[str, Any]:
+def _compute_facets(db: Session, viewer_id: str | None = None) -> dict[str, Any]:
+    visible = asset_access(viewer_id) if viewer_id is not None else true()
+    visible_library = library_access(Library.id, viewer_id) if viewer_id is not None else true()
     cats = db.execute(
         select(Category.slug, Category.name, Category.color, func.count(Asset.id))
-        .outerjoin(Asset, Asset.category_id == Category.id)
+        .outerjoin(Asset, and_(Asset.category_id == Category.id, visible))
         .group_by(Category.id)
         .order_by(Category.sort_order, Category.name)
     ).all()
 
     fmts = db.execute(
         select(Asset.package_format, func.count(Asset.id))
+        .where(visible)
         .group_by(Asset.package_format)
         .order_by(desc(func.count(Asset.id)))
     ).all()
 
     pubs = db.execute(
         select(Asset.publisher, func.count(Asset.id))
-        .where(Asset.publisher.is_not(None), Asset.publisher != "")
+        .where(Asset.publisher.is_not(None), Asset.publisher != "", visible)
         .group_by(Asset.publisher)
         .order_by(desc(func.count(Asset.id)))
         .limit(40)
@@ -291,7 +285,8 @@ def _compute_facets(db: Session) -> dict[str, Any]:
 
     libs = db.execute(
         select(Library.id, Library.name, Library.health_status, func.count(Asset.id))
-        .outerjoin(Asset, Asset.library_id == Library.id)
+        .outerjoin(Asset, and_(Asset.library_id == Library.id, visible))
+        .where(visible_library)
         .group_by(Library.id)
         .order_by(Library.name)
     ).all()
@@ -299,6 +294,8 @@ def _compute_facets(db: Session) -> dict[str, Any]:
     tags = db.execute(
         select(Tag.slug, Tag.name, Tag.color, func.count(AssetTag.id))
         .join(AssetTag, AssetTag.tag_id == Tag.id)
+        .join(Asset, Asset.id == AssetTag.asset_id)
+        .where(visible)
         .group_by(Tag.id)
         .order_by(desc(func.count(AssetTag.id)), Tag.name)
         .limit(50)
@@ -306,7 +303,7 @@ def _compute_facets(db: Session) -> dict[str, Any]:
 
     # Aggregate UE versions from JSON strings
     ver_counts: dict[str, int] = {}
-    for (vjson,) in db.execute(select(Asset.ue_versions_json)).all():
+    for (vjson,) in db.execute(select(Asset.ue_versions_json).where(visible)).all():
         try:
             for v in json.loads(vjson or "[]"):
                 ver_counts[v] = ver_counts.get(v, 0) + 1

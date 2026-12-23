@@ -33,6 +33,7 @@ from app.core.security import (
 from app.database import get_db
 from app.models.job import AppSetting
 from app.models.user import ApiToken, User
+from app.services.catalog_access import Operation
 
 router = APIRouter(prefix="/api", tags=["auth"])
 
@@ -62,7 +63,7 @@ class ChangePasswordRequest(BaseModel):
 
 class CreateTokenRequest(BaseModel):
     name: str = Field(min_length=2, max_length=120)
-    scopes: list[str] = Field(default_factory=lambda: ["read", "download"])
+    scopes: list[str] = Field(default_factory=lambda: ["read", "download"], min_length=1, max_length=6)
     expires_days: int | None = Field(default=90, ge=1, le=3650)
 
 
@@ -297,6 +298,10 @@ def generate_token(
     user: User = Depends(require_non_guest),
     db: Session = Depends(get_db),
 ):
+    if not set(body.scopes) <= {"read", *Operation}:
+        raise HTTPException(status_code=422, detail="Unknown API token scope")
+    if Operation.ADMIN in body.scopes and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Administrator role required for this scope")
     raw, token_obj = create_api_token(
         db,
         user,

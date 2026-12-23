@@ -23,7 +23,8 @@ from app.models.asset import Asset
 from app.models.job import AppSetting
 from app.models.library import Library
 from app.models.taxonomy import Favorite
-from app.models.user import User
+from app.models.user import ApiToken, User
+from app.services.catalog_access import Operation, asset_access, token_operations, visible_asset
 
 
 def get_bool_setting(db: Session, key: str, default: bool) -> bool:
@@ -83,13 +84,14 @@ def get_or_create_guest_user(db: Session) -> User:
 
 def get_optional_user(request: Request, db: Session = Depends(get_db)) -> User | None:
     # 1. Authorization: Bearer <api_token>
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.lower().startswith("bearer "):
-        raw_token = auth_header[7:].strip()
+    authorization = request.headers.get("Authorization", "").split(maxsplit=1)
+    if authorization and authorization[0].lower() == "bearer":
+        raw_token = authorization[1].strip() if len(authorization) == 2 else ""
         resolved = resolve_api_token(db, raw_token)
         if resolved:
+            request.state.api_token = resolved[1]
             return resolved[0]
-        return None
+        raise HTTPException(status_code=401, detail="Invalid API token")
 
     # 2. Session cookie
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
@@ -118,22 +120,61 @@ def get_current_user(
     )
 
 
-def require_non_guest(user: User = Depends(get_current_user)) -> User:
+def request_token(request: Request) -> ApiToken | None:
+    return getattr(request.state, "api_token", None)
+
+
+def require_operation(request: Request, operation: Operation) -> None:
+    if not token_allows(request, operation):
+        raise HTTPException(status_code=403, detail="API token scope does not allow this operation")
+
+
+def token_allows(request: Request, operation: Operation) -> bool:
+    token = request_token(request)
+    return token is None or operation in token_operations(token.scopes_json)
+
+
+def require_search(request: Request, user: User = Depends(get_current_user)) -> User:
+    require_operation(request, Operation.SEARCH)
+    return user
+
+
+def require_preview(request: Request, user: User = Depends(get_current_user)) -> User:
+    require_operation(request, Operation.PREVIEW)
+    return user
+
+
+def require_download(request: Request, user: User = Depends(get_current_user)) -> User:
+    require_operation(request, Operation.DOWNLOAD)
+    return user
+
+
+def require_non_guest(request: Request, user: User = Depends(get_current_user)) -> User:
     if user.auth_provider == "guest":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Sign in as an administrator or user account to make changes.",
         )
+    if request_token(request) is not None:
+        raise HTTPException(status_code=403, detail="A browser session is required for this operation")
     return user
 
 
-def require_admin(user: User = Depends(get_current_user)) -> User:
+def require_admin(request: Request, user: User = Depends(get_current_user)) -> User:
     if user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Administrator privileges required",
         )
+    require_operation(request, Operation.ADMIN)
     return user
+
+
+def require_asset(db: Session, asset_id: str, user: User, operation: Operation = Operation.SEARCH) -> Asset:
+    asset = visible_asset(db, asset_id, user.id, operation)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return asset
 
 
 def get_client_ip(request: Request) -> str | None:
@@ -183,6 +224,8 @@ def serialize_asset_summary(
     asset: Asset,
     *,
     favorite_ids: set[str] | None = None,
+    show_previews: bool = True,
+    show_path: bool = True,
 ) -> dict[str, Any]:
     primary_img = next(
         (p for p in asset.previews if p.media_type == "image" and p.is_primary),
@@ -215,13 +258,13 @@ def serialize_asset_summary(
         "enrichment_status": asset.enrichment_status,
         "is_demo": asset.is_demo,
         "is_favorite": (asset.id in favorite_ids) if favorite_ids is not None else False,
-        "primary_preview_url": f"/api/media/thumbnails/{primary_img.id}" if primary_img else None,
-        "has_video": has_video,
+        "primary_preview_url": f"/api/media/thumbnails/{primary_img.id}" if show_previews and primary_img else None,
+        "has_video": show_previews and has_video,
         "tags": [{"id": at.tag.id, "name": at.tag.name, "slug": at.tag.slug, "color": at.tag.color} for at in asset.asset_tags if at.tag],
         "view_count": asset.view_count,
         "download_count": asset.download_count,
         "source_mtime": asset.source_mtime,
-        "display_path": resolve_display_path(lib, asset.relative_path) if lib else asset.relative_path,
+        "display_path": (resolve_display_path(lib, asset.relative_path) if lib else asset.relative_path) if show_path else None,
         "indexed_at": asset.indexed_at.isoformat() if asset.indexed_at else None,
     }
 
@@ -230,11 +273,17 @@ def serialize_asset_detail(
     db: Session,
     asset: Asset,
     user: User,
+    *,
+    show_previews: bool = True,
+    show_path: bool = True,
+    show_download: bool = True,
 ) -> dict[str, Any]:
     fav = db.scalar(
         select(Favorite.id).where(Favorite.user_id == user.id, Favorite.asset_id == asset.id)
     )
-    summary = serialize_asset_summary(asset, favorite_ids={asset.id} if fav else set())
+    summary = serialize_asset_summary(
+        asset, favorite_ids={asset.id} if fav else set(), show_previews=show_previews, show_path=show_path,
+    )
     lib = asset.library
 
     # Visible notes based on role/ownership
@@ -280,9 +329,8 @@ def serialize_asset_detail(
     summary.update(
         {
             "description": asset.description,
-            "relative_path": asset.relative_path,
-            "display_path": resolve_display_path(lib, asset.relative_path, prefer_unc=True) if lib else asset.relative_path,
-            "local_root_path": resolve_display_path(lib, asset.relative_path, prefer_unc=False) if lib else asset.relative_path,
+            "relative_path": asset.relative_path if show_path else None,
+            "local_root_path": (resolve_display_path(lib, asset.relative_path, prefer_unc=False) if lib else asset.relative_path) if show_path else None,
             "file_count": asset.file_count,
             "technical_metadata": json.loads(asset.technical_metadata_json or "{}"),
             "manual_override_fields": json.loads(asset.manual_override_fields_json or "[]"),
@@ -292,13 +340,13 @@ def serialize_asset_detail(
                     "label": v.label,
                     "ue_version": v.ue_version,
                     "package_format": v.package_format,
-                    "relative_path": v.relative_path,
+                    "relative_path": v.relative_path if show_path else None,
                     "part_count": len(json.loads(v.part_paths_json or "[]")),
                     "size_bytes": v.size_bytes,
                     "is_primary": v.is_primary,
                     "availability_status": v.availability_status,
                     "requires_zip_build": v.package_format in ("extracted_folder", "uproject", "uplugin", "vaultcache"),
-                    "download_url": f"/api/downloads/assets/{asset.id}?version_id={v.id}",
+                    "download_url": f"/api/downloads/assets/{asset.id}?version_id={v.id}" if show_download else None,
                 }
                 for v in sorted(asset.versions, key=lambda x: (not x.is_primary, -(x.size_bytes or 0)))
             ],
@@ -323,13 +371,13 @@ def serialize_asset_detail(
                     "media_type": p.media_type,
                     "origin": p.origin,
                     "url": f"/api/media/thumbnails/{p.id}",
-                    "remote_url": p.remote_url,
+                    "remote_url": p.remote_url if show_path else None,
                     "width": p.width,
                     "height": p.height,
                     "is_primary": p.is_primary,
                 }
                 for p in sorted(asset.previews, key=lambda x: (not x.is_primary, x.media_type != "image", x.sort_order))
-            ],
+            ] if show_previews else [],
             "collections": collections,
             "notes": visible_notes,
             "manifest_entry_count": asset.manifest.entry_count if asset.manifest else None,
@@ -338,3 +386,25 @@ def serialize_asset_detail(
         }
     )
     return summary
+
+
+def serialize_visible_assets(
+    db: Session, assets: list[Asset], user: User, request: Request, *, favorite_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    if not assets:
+        return []
+    ids = [asset.id for asset in assets]
+
+    def permitted(operation: Operation) -> set[str]:
+        if not token_allows(request, operation):
+            return set()
+        return set(db.scalars(select(Asset.id).where(Asset.id.in_(ids), asset_access(user.id, operation))))
+
+    previews = permitted(Operation.PREVIEW)
+    paths = permitted(Operation.DOWNLOAD) if request_token(request) is None else set()
+    return [
+        serialize_asset_summary(
+            asset, favorite_ids=favorite_ids, show_previews=asset.id in previews, show_path=asset.id in paths,
+        )
+        for asset in assets
+    ]

@@ -16,7 +16,8 @@ from app.database import get_session_factory
 from app.models.asset import Asset
 from app.models.library import Library
 from app.models.taxonomy import Category, Collection, CollectionAsset
-from app.models.user import User
+from app.models.user import ApiToken, User
+from app.services.catalog_access import Operation, asset_access, token_operations, visible_asset
 from app.services.search import search_assets
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -90,13 +91,13 @@ class McpAuthError(PermissionError):
     """Raised when an MCP tool call lacks a valid Depot API token."""
 
 
-def _authenticate(db: Session, api_token: str | None) -> User:
+def _authenticate(db: Session, api_token: str | None) -> tuple[User, ApiToken]:
     if not api_token:
         raise McpAuthError("Missing DEPOT_API_TOKEN; MCP access requires a valid Depot API token.")
     resolved = resolve_api_token(db, api_token)
     if resolved is None:
         raise McpAuthError("Invalid, expired, or revoked Depot API token.")
-    return resolved[0]
+    return resolved
 
 
 def invoke_tool(
@@ -108,8 +109,21 @@ def invoke_tool(
     base_url: str = "http://127.0.0.1:8000",
 ) -> dict[str, Any]:
     """Execute an MCP tool enforcing the same token authentication and read-only boundaries as the API."""
-    user = _authenticate(db, api_token)
+    user, token = _authenticate(db, api_token)
     args = arguments or {}
+    operation = {
+        "search_assets": Operation.SEARCH,
+        "get_asset_details": Operation.SEARCH,
+        "list_categories": Operation.SEARCH,
+        "list_collections": Operation.SEARCH,
+        "get_asset_preview": Operation.PREVIEW,
+        "get_asset_download_url": Operation.DOWNLOAD,
+        "get_asset_source_path": Operation.DOWNLOAD,
+    }.get(tool_name)
+    if operation is None:
+        raise ValueError(f"Unknown MCP tool: {tool_name}")
+    if operation not in token_operations(token.scopes_json):
+        raise McpAuthError("API token scope does not allow this operation.")
 
     if tool_name == "search_assets":
         res = search_assets(
@@ -121,6 +135,7 @@ def invoke_tool(
             page=1,
             page_size=min(50, max(1, int(args.get("limit", 12)))),
             include_facets=False,
+            viewer_id=user.id,
         )
         return {
             "total": res["total"],
@@ -139,7 +154,7 @@ def invoke_tool(
         }
 
     if tool_name == "get_asset_details":
-        asset = db.get(Asset, str(args.get("asset_id", "")))
+        asset = visible_asset(db, str(args.get("asset_id", "")), user.id)
         if asset is None:
             raise ValueError("Asset not found")
         return {
@@ -170,7 +185,7 @@ def invoke_tool(
     if tool_name == "list_categories":
         rows = db.execute(
             select(Category.slug, Category.name, func.count(Asset.id))
-            .outerjoin(Asset, Asset.category_id == Category.id)
+            .outerjoin(Asset, (Asset.category_id == Category.id) & asset_access(user.id))
             .group_by(Category.id)
             .order_by(Category.sort_order)
         ).all()
@@ -189,7 +204,9 @@ def invoke_tool(
                     "scope": c.scope,
                     "project_code": c.project_code,
                     "asset_count": db.scalar(
-                        select(func.count(CollectionAsset.id)).where(CollectionAsset.collection_id == c.id)
+                        select(func.count(CollectionAsset.id))
+                        .join(Asset, Asset.id == CollectionAsset.asset_id)
+                        .where(CollectionAsset.collection_id == c.id, asset_access(user.id))
                     ) or 0,
                 }
                 for c in cols
@@ -197,7 +214,7 @@ def invoke_tool(
         }
 
     if tool_name == "get_asset_preview":
-        asset = db.get(Asset, str(args.get("asset_id", "")))
+        asset = visible_asset(db, str(args.get("asset_id", "")), user.id, operation)
         if asset is None:
             raise ValueError("Asset not found")
         return {
@@ -214,11 +231,13 @@ def invoke_tool(
         }
 
     if tool_name == "get_asset_download_url":
-        asset = db.get(Asset, str(args.get("asset_id", "")))
+        asset = visible_asset(db, str(args.get("asset_id", "")), user.id, operation)
         if asset is None:
             raise ValueError("Asset not found")
         version_id = args.get("version_id")
         if version_id:
+            if not any(v.id == version_id for v in asset.versions):
+                raise ValueError("Asset version not found")
             url = f"{base_url.rstrip('/')}/api/downloads/assets/{asset.id}?version_id={version_id}"
         else:
             url = f"{base_url.rstrip('/')}/api/downloads/assets/{asset.id}"
@@ -230,8 +249,11 @@ def invoke_tool(
         }
 
     if tool_name == "get_asset_source_path":
-        asset = db.get(Asset, str(args.get("asset_id", "")))
-        if asset is None:
+        if user.role != "admin" or "read" not in json.loads(token.scopes_json):
+            raise McpAuthError("Source paths require trusted legacy local administrator access.")
+        asset_id = str(args.get("asset_id", ""))
+        asset = visible_asset(db, asset_id, user.id, Operation.DOWNLOAD)
+        if asset is None or visible_asset(db, asset_id, user.id) is None:
             raise ValueError("Asset not found")
         lib = db.get(Library, asset.library_id)
         if lib is None:

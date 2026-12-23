@@ -12,11 +12,14 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import (
     get_client_ip,
-    get_current_user,
     require_admin,
+    require_asset,
     require_non_guest,
+    require_search,
+    request_token,
     serialize_asset_detail,
-    serialize_asset_summary,
+    serialize_visible_assets,
+    token_allows,
 )
 from app.core.security import log_audit
 from app.database import get_db
@@ -25,6 +28,7 @@ from app.models.library import Library
 from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
 from app.models.user import User
 from app.services.archives import get_or_build_manifest
+from app.services.catalog_access import Operation, asset_access, visible_asset
 from app.services.descriptors import slugify
 from app.services.jobs import enqueue_job
 from app.services.search import search_assets, sync_asset_fts
@@ -58,6 +62,7 @@ def _favorite_set(db: Session, user_id: str) -> set[str]:
 
 @router.get("")
 def list_assets(
+    request: Request,
     q: str | None = Query(default=None),
     library_id: str | None = Query(default=None),
     category: str | None = Query(default=None),
@@ -76,10 +81,16 @@ def list_assets(
     sort: str = Query(default="recent"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=36, ge=1, le=120),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
     tag_slugs = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
+    if collection_id:
+        collection = db.get(Collection, collection_id)
+        if collection is None or (
+            collection.scope == "personal" and collection.owner_id != user.id and user.role != "admin"
+        ):
+            raise HTTPException(status_code=404, detail="Collection not found")
     result = search_assets(
         db,
         q=q,
@@ -100,10 +111,12 @@ def list_assets(
         sort="relevance" if (q and sort == "recent") else sort,
         page=page,
         page_size=page_size,
+        viewer_id=user.id,
+        previews_allowed=token_allows(request, Operation.PREVIEW),
     )
     favs = _favorite_set(db, user.id)
     return {
-        "items": [serialize_asset_summary(a, favorite_ids=favs) for a in result["items"]],
+        "items": serialize_visible_assets(db, result["items"], user, request, favorite_ids=favs),
         "total": result["total"],
         "page": result["page"],
         "page_size": result["page_size"],
@@ -113,46 +126,57 @@ def list_assets(
 
 
 @router.get("/shelves")
-def get_shelves(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_shelves(request: Request, user: User = Depends(require_search), db: Session = Depends(get_db)):
     favs = _favorite_set(db, user.id)
-    recent_added = db.scalars(select(Asset).order_by(desc(Asset.indexed_at)).limit(8)).all()
+    visible = select(Asset).where(asset_access(user.id))
+    recent_added = db.scalars(visible.order_by(desc(Asset.indexed_at)).limit(8)).all()
     recent_viewed = db.scalars(
-        select(Asset).where(Asset.last_viewed_at.is_not(None)).order_by(desc(Asset.last_viewed_at)).limit(8)
+        visible.where(Asset.last_viewed_at.is_not(None)).order_by(desc(Asset.last_viewed_at)).limit(8)
     ).all()
     top_downloaded = db.scalars(
-        select(Asset).where(Asset.download_count > 0).order_by(desc(Asset.download_count)).limit(8)
+        visible.where(Asset.download_count > 0).order_by(desc(Asset.download_count)).limit(8)
     ).all()
     return {
-        "recently_added": [serialize_asset_summary(a, favorite_ids=favs) for a in recent_added],
-        "recently_viewed": [serialize_asset_summary(a, favorite_ids=favs) for a in recent_viewed],
-        "frequently_downloaded": [serialize_asset_summary(a, favorite_ids=favs) for a in top_downloaded],
+        "recently_added": serialize_visible_assets(db, recent_added, user, request, favorite_ids=favs),
+        "recently_viewed": serialize_visible_assets(db, recent_viewed, user, request, favorite_ids=favs),
+        "frequently_downloaded": serialize_visible_assets(db, top_downloaded, user, request, favorite_ids=favs),
     }
 
 
 @router.get("/{asset_id}")
 def get_asset_detail(
     asset_id: str,
-    user: User = Depends(get_current_user),
+    request: Request,
+    user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
-    asset = db.get(Asset, asset_id)
-    if asset is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    asset = require_asset(db, asset_id, user)
 
     asset.view_count = (asset.view_count or 0) + 1
     asset.last_viewed_at = datetime.now(timezone.utc)
     db.commit()
 
-    detail = serialize_asset_detail(db, asset, user)
+    detail = _visible_detail(db, asset, user, request)
 
     # Related assets (same category or subcategory)
-    rel_stmt = select(Asset).where(Asset.id != asset.id)
+    rel_stmt = select(Asset).where(Asset.id != asset.id, asset_access(user.id))
     if asset.category_id:
         rel_stmt = rel_stmt.where(Asset.category_id == asset.category_id)
     related = db.scalars(rel_stmt.order_by(desc(Asset.download_count), desc(Asset.indexed_at)).limit(6)).all()
     favs = _favorite_set(db, user.id)
-    detail["related_assets"] = [serialize_asset_summary(r, favorite_ids=favs) for r in related]
+    detail["related_assets"] = serialize_visible_assets(db, related, user, request, favorite_ids=favs)
     return detail
+
+
+def _visible_detail(db: Session, asset: Asset, user: User, request: Request):
+    def allowed(operation: Operation) -> bool:
+        return token_allows(request, operation) and visible_asset(db, asset.id, user.id, operation) is not None
+
+    download = allowed(Operation.DOWNLOAD)
+    return serialize_asset_detail(
+        db, asset, user, show_download=download, show_path=download and request_token(request) is None,
+        show_previews=allowed(Operation.PREVIEW),
+    )
 
 
 @router.patch("/{asset_id}")
@@ -163,9 +187,7 @@ def update_asset(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    asset = db.get(Asset, asset_id)
-    if asset is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    asset = require_asset(db, asset_id, admin)
 
     overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
     if body.title is not None:
@@ -196,19 +218,17 @@ def update_asset(
     db.commit()
     db.refresh(asset)
     log_audit(db, "asset_edit", "asset", asset.id, user=admin, ip_address=get_client_ip(request))
-    return serialize_asset_detail(db, asset, admin)
+    return _visible_detail(db, asset, admin, request)
 
 
 @router.get("/{asset_id}/manifest")
 def get_asset_manifest(
     asset_id: str,
     refresh: bool = Query(default=False),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
-    asset = db.get(Asset, asset_id)
-    if asset is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    asset = require_asset(db, asset_id, user)
     library = db.get(Library, asset.library_id)
     if library is None:
         raise HTTPException(status_code=404, detail="Library not found")
@@ -224,8 +244,7 @@ def reindex_asset(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    if db.get(Asset, asset_id) is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    require_asset(db, asset_id, admin)
     job = enqueue_job(db, "reindex_asset", asset_id=asset_id, created_by=admin.id)
     return {"job_id": job.id, "status": job.status}
 
@@ -236,8 +255,7 @@ def enrich_asset(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    if db.get(Asset, asset_id) is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    require_asset(db, asset_id, admin)
     job = enqueue_job(db, "enrich_asset", asset_id=asset_id, created_by=admin.id)
     return {"job_id": job.id, "status": job.status}
 
@@ -253,6 +271,9 @@ def bulk_action(
 
     if body.action in ("set_category", "set_publisher", "reindex", "enrich") and user.role != "admin":
         raise HTTPException(status_code=403, detail="Administrator role required for this bulk action")
+    asset_ids = list(db.scalars(select(Asset.id).where(Asset.id.in_(body.asset_ids), asset_access(user.id))))
+    if not asset_ids:
+        return {"status": "ok", "affected": 0, "jobs_queued": 0}
 
     if body.action in ("add_tags", "remove_tags"):
         for tname in body.tag_names:
@@ -267,9 +288,7 @@ def bulk_action(
                 db.flush()
             if tag is None:
                 continue
-            for aid in body.asset_ids:
-                if db.get(Asset, aid) is None:
-                    continue
+            for aid in asset_ids:
                 existing = db.scalar(
                     select(AssetTag).where(AssetTag.asset_id == aid, AssetTag.tag_id == tag.id)
                 )
@@ -280,7 +299,7 @@ def bulk_action(
                     db.delete(existing)
                     affected += 1
         db.commit()
-        for aid in body.asset_ids:
+        for aid in asset_ids:
             sync_asset_fts(db, aid)
         db.commit()
 
@@ -292,9 +311,7 @@ def bulk_action(
             raise HTTPException(status_code=404, detail="Collection not found")
         if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
             raise HTTPException(status_code=403, detail="Cannot modify another user's personal collection")
-        for aid in body.asset_ids:
-            if db.get(Asset, aid) is None:
-                continue
+        for aid in asset_ids:
             exists = db.scalar(
                 select(CollectionAsset).where(
                     CollectionAsset.collection_id == col.id, CollectionAsset.asset_id == aid
@@ -309,7 +326,7 @@ def bulk_action(
         cat = db.scalar(select(Category).where(Category.slug == body.category_slug))
         if cat is None:
             raise HTTPException(status_code=400, detail="Unknown category")
-        for aid in body.asset_ids:
+        for aid in asset_ids:
             asset = db.get(Asset, aid)
             if asset is None:
                 continue
@@ -323,7 +340,7 @@ def bulk_action(
 
     elif body.action == "set_publisher":
         pub_val = (body.publisher or "").strip() or None
-        for aid in body.asset_ids:
+        for aid in asset_ids:
             asset = db.get(Asset, aid)
             if asset is None:
                 continue
@@ -336,15 +353,13 @@ def bulk_action(
         db.commit()
 
     elif body.action == "reindex":
-        for aid in body.asset_ids:
-            if db.get(Asset, aid):
-                enqueue_job(db, "reindex_asset", asset_id=aid, created_by=user.id)
-                jobs_queued += 1
+        for aid in asset_ids:
+            enqueue_job(db, "reindex_asset", asset_id=aid, created_by=user.id)
+            jobs_queued += 1
 
     elif body.action == "enrich":
-        for aid in body.asset_ids:
-            if db.get(Asset, aid):
-                enqueue_job(db, "enrich_asset", asset_id=aid, created_by=user.id)
-                jobs_queued += 1
+        for aid in asset_ids:
+            enqueue_job(db, "enrich_asset", asset_id=aid, created_by=user.id)
+            jobs_queued += 1
 
     return {"status": "ok", "affected": affected, "jobs_queued": jobs_queued}

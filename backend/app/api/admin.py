@@ -16,10 +16,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_client_ip, get_current_user, require_admin, serialize_library
+from app.api.deps import get_client_ip, require_admin, require_search, serialize_library, token_allows
 from app.config import get_settings
 from app.core.security import log_audit
 from app.database import get_db
@@ -30,6 +30,7 @@ from app.models.taxonomy import AssetTag, Category, Tag
 from app.models.user import AuditLog, User
 from app.services.archives import clear_archive_cache, get_archive_cache_stats
 from app.services.descriptors import slugify
+from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.jobs import enqueue_job
 from app.services.search import sync_asset_fts
 
@@ -61,18 +62,32 @@ def _serialize_job(j: BackgroundJob, lib_names: dict[str, str]) -> dict[str, Any
 
 
 @jobs_router.get("/active")
-def get_active_jobs(_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_active_jobs(request: Request, user: User = Depends(require_search), db: Session = Depends(get_db)):
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=15)
-    lib_names = {l.id: l.name for l in db.scalars(select(Library)).all()}
+    libraries = select(Library).where(library_access(Library.id, user.id))
+    lib_names = {lib.id: lib.name for lib in db.scalars(libraries)}
+    visible = select(BackgroundJob).where(
+        or_(BackgroundJob.library_id.is_(None), BackgroundJob.library_id.in_(libraries.with_only_columns(Library.id))),
+        or_(
+            BackgroundJob.asset_id.is_(None),
+            BackgroundJob.asset_id.in_(select(Asset.id).where(asset_access(user.id))),
+        ),
+    )
+
+    def serialize(job: BackgroundJob) -> dict[str, Any]:
+        data = _serialize_job(job, lib_names)
+        if user.role != "admin" or not token_allows(request, Operation.ADMIN):
+            data.update(stage=job.status, result={}, error_message=None)
+        return data
 
     active_rows = db.scalars(
-        select(BackgroundJob)
+        visible
         .where(BackgroundJob.status.in_(["queued", "running"]))
         .order_by(BackgroundJob.created_at.asc())
         .limit(20)
     ).all()
     recent_rows = db.scalars(
-        select(BackgroundJob)
+        visible
         .where(
             BackgroundJob.status.in_(["completed", "failed", "cancelled"]),
             BackgroundJob.finished_at.is_not(None),
@@ -82,8 +97,8 @@ def get_active_jobs(_user: User = Depends(get_current_user), db: Session = Depen
         .limit(5)
     ).all()
     return {
-        "active": [_serialize_job(j, lib_names) for j in active_rows],
-        "recently_finished": [_serialize_job(j, lib_names) for j in recent_rows],
+        "active": [serialize(j) for j in active_rows],
+        "recently_finished": [serialize(j) for j in recent_rows],
     }
 
 

@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_client_ip, get_current_user
+from app.api.deps import get_client_ip, require_asset, require_download
 from app.core.path_guard import PathSecurityError, safe_resolve_under_root
 from app.core.security import log_audit
 from app.database import get_db
@@ -21,6 +21,7 @@ from app.models.job import DownloadHistory
 from app.models.library import Library
 from app.models.user import User
 from app.services.archives import build_cached_zip_for_directory, get_compression_semaphore
+from app.services.catalog_access import Operation, asset_access
 
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
 
@@ -44,12 +45,10 @@ async def download_asset(
     asset_id: str,
     request: Request,
     version_id: str | None = Query(default=None),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_download),
     db: Session = Depends(get_db),
 ):
-    asset = db.get(Asset, asset_id)
-    if asset is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    asset = require_asset(db, asset_id, user, Operation.DOWNLOAD)
     library = db.get(Library, asset.library_id)
     if library is None:
         raise HTTPException(status_code=404, detail="Library not found")
@@ -121,6 +120,7 @@ async def download_asset(
 
     sent_length = (end - start + 1) if file_size > 0 else 0
     headers["Content-Length"] = str(sent_length)
+    headers["Cache-Control"] = "private, no-store"
 
     # Record download history only on full start (start == 0)
     if start == 0:
@@ -158,10 +158,14 @@ async def download_asset(
 @router.get("/history")
 def download_history(
     limit: int = Query(default=50, ge=1, le=200),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_download),
     db: Session = Depends(get_db),
 ):
-    stmt = select(DownloadHistory).order_by(desc(DownloadHistory.created_at)).limit(limit)
+    stmt = (
+        select(DownloadHistory).join(Asset, Asset.id == DownloadHistory.asset_id)
+        .where(asset_access(user.id, Operation.DOWNLOAD))
+        .order_by(desc(DownloadHistory.created_at)).limit(limit)
+    )
     if user.role != "admin":
         stmt = stmt.where(DownloadHistory.user_id == user.id)
     rows = db.scalars(stmt).all()

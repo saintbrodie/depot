@@ -12,6 +12,8 @@ from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.services.catalog import sync_physical_item
+
 from app.config import get_settings
 from app.core.path_guard import check_library_accessibility, safe_resolve_under_root
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
@@ -79,6 +81,7 @@ def _upsert_discovered_asset(
             and existing.availability_status == "available"
         )
         if unchanged:
+            sync_physical_item(db, library, existing)
             return "skipped"
 
         overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
@@ -136,6 +139,8 @@ def _upsert_discovered_asset(
         db.add(asset)
         db.flush()
         outcome = "added"
+
+    sync_physical_item(db, library, asset)
 
     # Sync versions
     existing_vers = {v.relative_path: v for v in asset.versions}

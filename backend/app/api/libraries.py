@@ -8,16 +8,18 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_client_ip, get_current_user, require_admin, serialize_library
+from app.api.deps import get_client_ip, require_admin, require_search, request_token, serialize_library, token_allows
 from app.core.path_guard import check_library_accessibility
 from app.core.security import log_audit
 from app.database import get_db
+from app.models.asset import Asset
 from app.models.job import BackgroundJob
 from app.models.library import Library, LibraryRelocationLog
 from app.models.user import User
+from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.discovery import run_dry_run_discovery
 from app.services.indexer import apply_library_relocation, preview_library_relocation
 from app.services.jobs import enqueue_job
@@ -71,14 +73,32 @@ class EnrichRequest(BaseModel):
 
 
 @router.get("")
-def list_libraries(_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    libs = db.scalars(select(Library).order_by(Library.created_at.asc())).all()
-    return {"items": [serialize_library(l) for l in libs]}
+def list_libraries(request: Request, user: User = Depends(require_search), db: Session = Depends(get_db)):
+    libs = db.scalars(select(Library).where(library_access(Library.id, user.id)).order_by(Library.created_at.asc()))
+    return {"items": [_visible_library(db, lib, user, request) for lib in libs]}
+
+
+def _visible_library(db: Session, library: Library, user: User, request: Request):
+    data = serialize_library(library)
+    count, size = db.execute(
+        select(func.count(Asset.id), func.coalesce(func.sum(Asset.total_size_bytes), 0))
+        .where(Asset.library_id == library.id, asset_access(user.id))
+    ).one()
+    data.update(asset_count=count, total_size_bytes=size)
+    expose = (
+        request_token(request) is None and token_allows(request, Operation.DOWNLOAD)
+        and db.scalar(select(library_access(library.id, user.id, Operation.DOWNLOAD)))
+    )
+    if not expose:
+        data.update(root_path=None, unc_path=None, last_error=None, discovery_config={})
+    return data
 
 
 @router.get("/{library_id}")
-def get_library(library_id: str, _user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    lib = db.get(Library, library_id)
+def get_library(
+    library_id: str, request: Request, user: User = Depends(require_search), db: Session = Depends(get_db),
+):
+    lib = db.scalar(select(Library).where(Library.id == library_id, library_access(Library.id, user.id)))
     if lib is None:
         raise HTTPException(status_code=404, detail="Library not found")
     logs = db.scalars(
@@ -87,7 +107,7 @@ def get_library(library_id: str, _user: User = Depends(get_current_user), db: Se
         .order_by(LibraryRelocationLog.created_at.desc())
         .limit(10)
     ).all()
-    data = serialize_library(lib)
+    data = _visible_library(db, lib, user, request)
     data["relocation_history"] = [
         {
             "id": r.id,
@@ -98,7 +118,7 @@ def get_library(library_id: str, _user: User = Depends(get_current_user), db: Se
             "new_count": r.new_count,
             "created_at": r.created_at.isoformat() if r.created_at else None,
         }
-        for r in logs
+        for r in logs if data["root_path"] and user.role == "admin"
     ]
     return data
 

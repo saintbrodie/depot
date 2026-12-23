@@ -1,6 +1,6 @@
 # Depot development status
 
-**Resume with the M1 migration and catalog foundation.** M0 passed on a synthetic baseline. The development branch is `feature/universal-catalog` from `a3827a1`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**Resume with M2 Unreal parity and scan coverage.** M0 and the M1 foundation have synthetic verification on `feature/universal-catalog` from `a3827a1`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -26,7 +26,7 @@
 | ID | State | Evidence or next gate |
 | --- | --- | --- |
 | M0 | Verified | Git, isolated build, backend tests and synthetic desktop and narrow workflows passed. Development branch and handover commit created. |
-| M1 | In progress | Additive schema and synthetic migration checks passed. Rights enforcement and handler contracts remain. |
+| M1 | Verified on fixtures | Migration and backup rehearsal, source-context permissions, typed handlers and regression suite passed. |
 | M2 | Pending | Unreal parity, read-only checks and partial scans |
 | M3 | Pending | Finished photos, RAW, XMP, reviews and file controls |
 | M4 | Pending | Exact folder and archive membership, rights, export and cache behavior |
@@ -75,4 +75,9 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - **M1.1.** Added frozen SQLite schema definitions, the additive `0002_catalog_foundation` revision and shared Alembic validation for startup and offline maintenance. Existing user and asset tables retain their keys and rows. Backfill registers each previous asset and occurrence under its original UUID. The schema is present for source policies, application links, relationships and scan coverage. Application enforcement and discovery integration are still pending.
 - **Verification.** The isolated Python 3.12.13 suite ran `pytest tests -v -ra` with the baseline's built frontend and blocked outbound HTTP. It reported 21 passed and zero skipped, including eight migration scenarios. The tests verify exact protected rows, versioned and unversioned recovery, WAL-aware backup and restore, drift and active-process rejection, interruption during DDL and after backfill, retry, FTS visibility, integrity and foreign keys.
 - **CLI.** On a separate empty disposable database, ran `python -m alembic upgrade head` twice and `python -m alembic current`. The reported head was `0002_catalog_foundation`. Production has no migration or verification evidence.
-- **Next.** Implement M1.2 source-rights intersection across the existing entry points and M1.3 typed handlers. Then route the scan paths through the registry and reconcile only with complete coverage for M2. M3 remains pending.
+### Rights and handler contracts
+
+- **M1.2.** REST and MCP evaluate search, preview and download grants against the owning library and physical occurrence. Search applies the policy before the FTS result limit. Related results, shelves, collection counts, facets, jobs and cached previews respect the same source boundary. A synthetic shared occurrence and identical copy retain separate owners, licenses, provenance and rights. A cached preview was denied after source permission changed. Legacy read maps to search and preview. Token administration requires a browser session, and an invalid bearer never uses guest fallback.
+- **M1.3.** Added typed read-only handler inputs, capabilities, observations, coverage, rights and artifact requests. Fixtures verify L1 discovery without an optional adapter, L2 metadata without native export, bounded reads and refusal to reconcile partial or excluded paths.
+- **Verification.** The isolated Python 3.12.13 regression suite ran `pytest tests -v -ra` with a built frontend, synthetic sources and guarded outbound HTTP. Result was 36 passed and zero skipped, with the existing Starlette dependency warning. No production scans, access policy changes or migrations ran.
+- **Next.** Route the live scan, dry-run, reindex and relocation paths through these contracts for M2. M3 remains pending behind the shared discovery work.

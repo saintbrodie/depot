@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, require_admin, require_non_guest, serialize_asset_summary
+from app.api.deps import require_admin, require_asset, require_non_guest, require_search, serialize_visible_assets
 from app.database import get_db
 from app.models.asset import Asset
 from app.models.taxonomy import (
@@ -20,6 +20,7 @@ from app.models.taxonomy import (
     Tag,
 )
 from app.models.user import User
+from app.services.catalog_access import asset_access
 from app.services.descriptors import slugify
 from app.services.search import sync_asset_fts
 
@@ -59,10 +60,10 @@ class NoteRequest(BaseModel):
 # ---- Categories ----
 
 @router.get("/categories")
-def list_categories(_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_categories(user: User = Depends(require_search), db: Session = Depends(get_db)):
     rows = db.execute(
         select(Category, func.count(Asset.id))
-        .outerjoin(Asset, Asset.category_id == Category.id)
+        .outerjoin(Asset, and_(Asset.category_id == Category.id, asset_access(user.id)))
         .group_by(Category.id)
         .order_by(Category.sort_order, Category.name)
     ).all()
@@ -127,11 +128,13 @@ def delete_category(
 # ---- Tags ----
 
 @router.get("/tags")
-def list_tags(_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_tags(user: User = Depends(require_search), db: Session = Depends(get_db)):
     rows = db.execute(
-        select(Tag, func.count(AssetTag.id))
+        select(Tag, func.count(Asset.id))
         .outerjoin(AssetTag, AssetTag.tag_id == Tag.id)
+        .outerjoin(Asset, and_(Asset.id == AssetTag.asset_id, asset_access(user.id)))
         .group_by(Tag.id)
+        .having(or_(func.count(Asset.id) > 0, func.count(AssetTag.id) == 0))
         .order_by(Tag.name)
     ).all()
     return {
@@ -168,7 +171,7 @@ def delete_tag(tag_id: str, _admin: User = Depends(require_admin), db: Session =
 # ---- Collections ----
 
 @router.get("/collections")
-def list_collections(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_collections(user: User = Depends(require_search), db: Session = Depends(get_db)):
     stmt = select(Collection).order_by(Collection.scope, Collection.name)
     if user.role != "admin":
         stmt = stmt.where(
@@ -178,7 +181,8 @@ def list_collections(user: User = Depends(get_current_user), db: Session = Depen
     items = []
     for c in cols:
         cnt = db.scalar(
-            select(func.count(CollectionAsset.id)).where(CollectionAsset.collection_id == c.id)
+            select(func.count(CollectionAsset.id)).join(Asset, Asset.id == CollectionAsset.asset_id)
+            .where(CollectionAsset.collection_id == c.id, asset_access(user.id))
         ) or 0
         items.append(
             {
@@ -231,7 +235,8 @@ def create_collection(
 @router.get("/collections/{collection_id}")
 def get_collection(
     collection_id: str,
-    user: User = Depends(get_current_user),
+    request: Request,
+    user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
     col = db.get(Collection, collection_id)
@@ -243,7 +248,7 @@ def get_collection(
     assets = db.scalars(
         select(Asset)
         .join(CollectionAsset, CollectionAsset.asset_id == Asset.id)
-        .where(CollectionAsset.collection_id == col.id)
+        .where(CollectionAsset.collection_id == col.id, asset_access(user.id))
         .order_by(CollectionAsset.created_at.desc())
     ).all()
     return {
@@ -254,7 +259,7 @@ def get_collection(
         "project_code": col.project_code,
         "color": col.color,
         "owner_id": col.owner_id,
-        "items": [serialize_asset_summary(a, favorite_ids=favs) for a in assets],
+        "items": serialize_visible_assets(db, assets, user, request, favorite_ids=favs),
     }
 
 
@@ -286,8 +291,7 @@ def add_asset_to_collection(
         raise HTTPException(status_code=404, detail="Collection not found")
     if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
-    if db.get(Asset, body.asset_id) is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    require_asset(db, body.asset_id, user)
     existing = db.scalar(
         select(CollectionAsset).where(
             CollectionAsset.collection_id == col.id, CollectionAsset.asset_id == body.asset_id
@@ -311,6 +315,7 @@ def remove_asset_from_collection(
         raise HTTPException(status_code=404, detail="Collection not found")
     if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
+    require_asset(db, asset_id, user)
     existing = db.scalar(
         select(CollectionAsset).where(
             CollectionAsset.collection_id == col.id, CollectionAsset.asset_id == asset_id
@@ -325,15 +330,15 @@ def remove_asset_from_collection(
 # ---- Favorites ----
 
 @router.get("/favorites")
-def list_favorites(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_favorites(request: Request, user: User = Depends(require_search), db: Session = Depends(get_db)):
     assets = db.scalars(
         select(Asset)
         .join(Favorite, Favorite.asset_id == Asset.id)
-        .where(Favorite.user_id == user.id)
+        .where(Favorite.user_id == user.id, asset_access(user.id))
         .order_by(Favorite.created_at.desc())
     ).all()
     favs = {a.id for a in assets}
-    return {"items": [serialize_asset_summary(a, favorite_ids=favs) for a in assets]}
+    return {"items": serialize_visible_assets(db, assets, user, request, favorite_ids=favs)}
 
 
 @router.post("/favorites/{asset_id}")
@@ -342,8 +347,7 @@ def toggle_favorite(
     user: User = Depends(require_non_guest),
     db: Session = Depends(get_db),
 ):
-    if db.get(Asset, asset_id) is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    require_asset(db, asset_id, user)
     existing = db.scalar(
         select(Favorite).where(Favorite.user_id == user.id, Favorite.asset_id == asset_id)
     )
@@ -365,8 +369,7 @@ def add_tag_to_asset(
     user: User = Depends(require_non_guest),
     db: Session = Depends(get_db),
 ):
-    if db.get(Asset, asset_id) is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    require_asset(db, asset_id, user)
     slug = slugify(body.name)
     tag = db.scalar(select(Tag).where(Tag.slug == slug))
     if tag is None:
@@ -388,9 +391,10 @@ def add_tag_to_asset(
 def remove_tag_from_asset(
     asset_id: str,
     tag_id: str,
-    _user: User = Depends(require_non_guest),
+    user: User = Depends(require_non_guest),
     db: Session = Depends(get_db),
 ):
+    require_asset(db, asset_id, user)
     existing = db.scalar(
         select(AssetTag).where(AssetTag.asset_id == asset_id, AssetTag.tag_id == tag_id)
     )
@@ -411,8 +415,7 @@ def create_note(
     user: User = Depends(require_non_guest),
     db: Session = Depends(get_db),
 ):
-    if db.get(Asset, asset_id) is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    require_asset(db, asset_id, user)
     if body.visibility == "admin" and user.role != "admin":
         raise HTTPException(status_code=403, detail="Only administrators can create admin-only notes")
     note = AssetNote(
@@ -445,6 +448,7 @@ def delete_note(
     note = db.get(AssetNote, note_id)
     if note is None:
         raise HTTPException(status_code=404, detail="Note not found")
+    require_asset(db, note.asset_id, user)
     if note.user_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
     aid = note.asset_id
