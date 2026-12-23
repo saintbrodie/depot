@@ -39,7 +39,7 @@ export const StorageLibrariesPage: React.FC = () => {
 
   const [addOpen, setAddOpen] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newType, setNewType] = useState('unreal');
+  const [newType, setNewType] = useState('automatic');
   const [newRoot, setNewRoot] = useState('');
   const [newUnc, setNewUnc] = useState('');
   const [newCron, setNewCron] = useState('');
@@ -253,6 +253,7 @@ export const StorageLibrariesPage: React.FC = () => {
       });
       setAddOpen(false);
       setNewName('');
+      setNewType('automatic');
       setNewRoot('');
       setNewUnc('');
       setNewCron('');

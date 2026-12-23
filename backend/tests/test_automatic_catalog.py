@@ -750,3 +750,16 @@ def test_m55_contextual_facets_denied_subtree_and_zip_component_search(app_clien
         assert scan_library(db, library_id, force=True, compute_dir_sizes=False)["status"] == "completed"
         assert db.get(Asset, gfx_id).category.slug == "textures"
         assert db.get(Asset, brd_id).category.slug != "textures"
+
+
+def test_new_connection_defaults_to_automatic_while_legacy_stays_unreal(app_client, tmp_path):
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "Default automatic root"
+    root.mkdir()
+    created = client.post("/api/libraries", json={"name": root.name, "root_path": str(root)})
+    assert created.status_code == 201, created.text
+    assert created.json()["library_type"] == "automatic"
+    with factory() as db:
+        legacy = db.scalar(select(Library).where(Library.name == "Unreal Engine"))
+        assert legacy is not None and legacy.library_type == "unreal"

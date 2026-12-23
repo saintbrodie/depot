@@ -53,8 +53,11 @@ def serve_preview(
     # Only the legacy browser workflow retains companion-file fallback.
     item = db.get(CatalogItem, asset.id)
     if (
-        preview.origin == "photography" or (item and item.handler_id == "photography")
-        or request_token(request) is not None or visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is None
+        preview.origin == "photography"
+        or preview.origin.startswith("derivative_")
+        or (item and item.handler_id in {"photography", "automatic"})
+        or request_token(request) is not None
+        or visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is None
     ):
         raise HTTPException(status_code=404, detail="Preview file unavailable")
 

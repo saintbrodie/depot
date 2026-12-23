@@ -66,6 +66,7 @@ def sync_asset_fts(db: Session, asset_id: str) -> None:
 
     tech = json.loads(asset.technical_metadata_json or "{}")
     creative = tech.get("creative", {})
+    media = tech.get("media", {}) if isinstance(tech.get("media"), dict) else {}
     tech_parts = [
         " ".join(json.loads(asset.ue_versions_json or "[]")),
         asset.package_format,
@@ -75,6 +76,12 @@ def sync_asset_fts(db: Session, asset_id: str) -> None:
         " ".join(tech.get("modules") or []),
         creative.get("kind", ""),
         " ".join(creative.get("applications", [])),
+        str(media.get("video_codec") or ""),
+        str(media.get("audio_codec") or ""),
+        str(media.get("font_family") or ""),
+        str(media.get("map_role") or ""),
+        str(media.get("title") or ""),
+        str(media.get("text_excerpt") or "")[:1000],
     ]
 
     db.execute(

@@ -453,6 +453,28 @@ def reindex_asset(
     return {"job_id": job.id, "status": job.status}
 
 
+class DerivativesRequest(BaseModel):
+    include_video_proxy: bool | None = None
+
+
+@router.post("/{asset_id}/derivatives", status_code=202)
+def generate_asset_derivatives_endpoint(
+    asset_id: str,
+    body: DerivativesRequest = DerivativesRequest(),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    require_asset(db, asset_id, admin)
+    job = enqueue_job(
+        db,
+        "generate_derivatives",
+        asset_id=asset_id,
+        payload={"include_video_proxy": body.include_video_proxy},
+        created_by=admin.id,
+    )
+    return {"job_id": job.id, "status": job.status}
+
+
 @router.post("/{asset_id}/enrich")
 def enrich_asset(
     asset_id: str,

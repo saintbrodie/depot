@@ -26,6 +26,7 @@ import {
 } from '../api';
 import { useAuth } from '../AuthContext';
 import { ConfirmDialog, Modal } from '../components/Modal';
+import { ModelViewer } from '../components/ModelViewer';
 import { PhotoGroupPanel } from '../components/PhotoGroupPanel';
 import ZipExportPanel from '../components/ZipExportPanel';
 import { AssetDetail, CollectionSummary } from '../types';
@@ -161,6 +162,24 @@ export const AssetDetailPage: React.FC = () => {
   }
 
   const activeMedia = asset.previews[activeMediaIdx] || null;
+  const waveformPreview = asset.previews.find((p) => p.origin === 'derivative_waveform' && p.media_type === 'image') || null;
+  const mediaMeta = asset.technical_metadata?.media as Record<string, unknown> | undefined;
+  const previewOriginLabels: Record<string, string> = {
+    derivative_poster: 'Poster',
+    derivative_contact_sheet: 'Contact Sheet',
+    derivative_proxy: 'Video Proxy',
+    derivative_waveform: 'Waveform',
+    derivative_audio: 'Audio Preview',
+    derivative_model_thumb: '3D Thumbnail',
+    derivative_model_mesh: '3D Interactive Mesh',
+    derivative_blender: 'Blender Render',
+    derivative_hdri: 'HDRI Preview',
+    derivative_texture: 'Texture Preview',
+    derivative_font: 'Font Specimen',
+    derivative_design: 'Design Composite',
+    derivative_vector: 'Safe Vector Preview',
+    derivative_document: 'Document Preview',
+  };
   const photo = asset.handler_id === 'photography';
   const photoFields = photo ? asset.technical_metadata.photography as Record<string, unknown> | undefined : undefined;
   const photoPreview = photo && asset.photo_role !== 'finished_edit' && asset.photo_role !== 'sidecar'
@@ -317,6 +336,17 @@ export const AssetDetailPage: React.FC = () => {
     }
   };
 
+  const triggerDerivatives = async () => {
+    setManageOpen(false);
+    try {
+      await api(`/api/assets/${asset.id}/derivatives`, { method: 'POST', body: JSON.stringify({}) });
+      notify('Preview generation queued', 'info');
+      window.dispatchEvent(new Event('depot:jobs-changed'));
+    } catch (err: any) {
+      notify(err.message || 'Failed to queue preview generation', 'error');
+    }
+  };
+
   const filteredEntries = (manifest?.entries || []).filter(
     (e: any) => !manifestFilter.trim() || e.path.toLowerCase().includes(manifestFilter.toLowerCase())
   );
@@ -345,6 +375,15 @@ export const AssetDetailPage: React.FC = () => {
             {activeMedia ? (
               activeMedia.media_type === 'video' ? (
                 <video src={activeMedia.url} controls playsInline />
+              ) : activeMedia.media_type === 'audio' ? (
+                <div style={{ width: '100%', padding: 20, display: 'flex', flexDirection: 'column', gap: 14, alignItems: 'center' }}>
+                  {waveformPreview && (
+                    <img src={waveformPreview.url} alt={`${asset.title} waveform`} style={{ width: '100%', maxHeight: 240, objectFit: 'contain', borderRadius: 'var(--radius-sm)' }} />
+                  )}
+                  <audio src={activeMedia.url} controls style={{ width: '100%' }} />
+                </div>
+              ) : activeMedia.media_type === 'model' ? (
+                <ModelViewer url={activeMedia.url} title={asset.title} />
               ) : (
                 <img src={activeMedia.url} alt={asset.title} />
               )
@@ -356,7 +395,11 @@ export const AssetDetailPage: React.FC = () => {
                 <span className="fallback-cat">{asset.category?.name || 'Asset'}</span>
                 <span style={{ fontSize: 18, fontWeight: 600, maxWidth: 420 }}>{asset.title}</span>
                 <span style={{ fontSize: 12, color: 'var(--text-muted)', zIndex: 1 }}>
-                  {photo ? 'No compatible preview is available for this file.' : 'No preview cached yet — enrich from marketplace or add local preview image'}
+                  {asset.capabilities?.preview && asset.capabilities.preview !== 'available'
+                    ? `Preview status: ${asset.capabilities.preview.replace(/_/g, ' ')}`
+                    : photo
+                      ? 'No compatible preview is available for this file.'
+                      : 'No preview cached yet — enrich from marketplace or add local preview image'}
                 </span>
               </div>
             )}
@@ -365,31 +408,34 @@ export const AssetDetailPage: React.FC = () => {
             <p className="photo-preview-credit">Preview from {photoPreview.original_name}</p>
           )}
 
-          {activeMedia && activeMedia.media_type === 'image' && (
+          {activeMedia && (
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                 Preview {activeMediaIdx + 1} of {asset.previews.length}
+                {previewOriginLabels[activeMedia.origin] ? ` · ${previewOriginLabels[activeMedia.origin]}` : ''}
                 {asset.previews.length > 1 ? ' · Use ← / → keys' : ''}
               </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} role="group" aria-label="Preview backdrop">
-                <span style={{ fontSize: 11, color: 'var(--text-muted)', marginRight: 4 }}>Backdrop:</span>
-                {([
-                  ['dark', 'Dark'],
-                  ['mid', 'Neutral'],
-                  ['checker', 'Grid'],
-                ] as [GalleryBackdrop, string][]).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className={`btn btn-sm ${backdrop === key ? 'btn-primary' : 'btn-ghost'}`}
-                    style={{ minHeight: 26, padding: '2px 8px', fontSize: 11.5 }}
-                    aria-pressed={backdrop === key}
-                    onClick={() => setBackdrop(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              {activeMedia.media_type === 'image' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} role="group" aria-label="Preview backdrop">
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)', marginRight: 4 }}>Backdrop:</span>
+                  {([
+                    ['dark', 'Dark'],
+                    ['mid', 'Neutral'],
+                    ['checker', 'Grid'],
+                  ] as [GalleryBackdrop, string][]).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`btn btn-sm ${backdrop === key ? 'btn-primary' : 'btn-ghost'}`}
+                      style={{ minHeight: 26, padding: '2px 8px', fontSize: 11.5 }}
+                      aria-pressed={backdrop === key}
+                      onClick={() => setBackdrop(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -399,7 +445,7 @@ export const AssetDetailPage: React.FC = () => {
                 <button
                   key={p.id}
                   type="button"
-                  aria-label={`View preview ${idx + 1} of ${asset.previews.length}${p.media_type === 'video' ? ' (video)' : ''}`}
+                  aria-label={`View preview ${idx + 1} of ${asset.previews.length}${p.media_type !== 'image' ? ` (${p.media_type})` : ''}`}
                   aria-pressed={idx === activeMediaIdx}
                   className={`gallery-thumb ${idx === activeMediaIdx ? 'active' : ''}`}
                   onClick={() => setActiveMediaIdx(idx)}
@@ -407,6 +453,14 @@ export const AssetDetailPage: React.FC = () => {
                   {p.media_type === 'video' ? (
                     <div style={{ height: '100%', display: 'grid', placeItems: 'center', fontSize: 11, color: 'var(--accent)' }}>
                       VIDEO
+                    </div>
+                  ) : p.media_type === 'audio' ? (
+                    <div style={{ height: '100%', display: 'grid', placeItems: 'center', fontSize: 11, color: '#22d3ee' }}>
+                      AUDIO
+                    </div>
+                  ) : p.media_type === 'model' ? (
+                    <div style={{ height: '100%', display: 'grid', placeItems: 'center', fontSize: 11, color: '#a78bfa' }}>
+                      3D
                     </div>
                   ) : (
                     <img src={p.url} alt="" />
@@ -483,6 +537,61 @@ export const AssetDetailPage: React.FC = () => {
                         )}
                         {Boolean(asset.technical_metadata?.version_name) && (
                           <tr><td style={{ color: 'var(--text-muted)' }}>Plugin Version</td><td className="mono">{String(asset.technical_metadata.version_name)}</td></tr>
+                        )}
+                        {mediaMeta && (
+                          <>
+                            {mediaMeta.width != null && mediaMeta.height != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Dimensions</td><td className="mono">{String(mediaMeta.width)} × {String(mediaMeta.height)}</td></tr>
+                            )}
+                            {mediaMeta.duration_seconds != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Duration</td><td className="mono">{String(mediaMeta.duration_seconds)}s</td></tr>
+                            )}
+                            {mediaMeta.frame_rate != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Frame Rate</td><td className="mono">{String(mediaMeta.frame_rate)} fps</td></tr>
+                            )}
+                            {mediaMeta.video_codec != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Video Codec</td><td className="mono">{String(mediaMeta.video_codec)}</td></tr>
+                            )}
+                            {mediaMeta.audio_codec != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Audio Codec</td><td className="mono">{String(mediaMeta.audio_codec)}</td></tr>
+                            )}
+                            {mediaMeta.channels != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Channels</td><td className="mono">{String(mediaMeta.channels)}</td></tr>
+                            )}
+                            {mediaMeta.sample_rate != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Sample Rate</td><td className="mono">{String(mediaMeta.sample_rate)} Hz</td></tr>
+                            )}
+                            {mediaMeta.font_family != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Font Family</td><td>{String(mediaMeta.font_family)}{mediaMeta.font_style ? ` (${String(mediaMeta.font_style)})` : ''}</td></tr>
+                            )}
+                            {mediaMeta.map_role != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Map Role</td><td><span className="badge badge-neutral">{String(mediaMeta.map_role)}</span></td></tr>
+                            )}
+                            {mediaMeta.mesh_count != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>3D Structure</td><td className="mono">{String(mediaMeta.mesh_count)} mesh · {String(mediaMeta.node_count ?? 0)} node · {String(mediaMeta.material_count ?? 0)} mat</td></tr>
+                            )}
+                            {mediaMeta.layer_count != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Layers</td><td className="mono">{String(mediaMeta.layer_count)}</td></tr>
+                            )}
+                            {mediaMeta.page_count != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Pages</td><td className="mono">{String(mediaMeta.page_count)}</td></tr>
+                            )}
+                            {mediaMeta.slide_count != null && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Slides</td><td className="mono">{String(mediaMeta.slide_count)}</td></tr>
+                            )}
+                            {Boolean(mediaMeta.has_macros) && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Safety Notice</td><td><span className="badge badge-danger">Macros flagged (not executed)</span></td></tr>
+                            )}
+                            {Boolean(mediaMeta.has_active_content) && (
+                              <tr><td style={{ color: 'var(--text-muted)' }}>Safety Notice</td><td><span className="badge badge-danger">Active content stripped/flagged</span></td></tr>
+                            )}
+                            {Boolean(mediaMeta.text_excerpt) && (
+                              <tr>
+                                <td style={{ color: 'var(--text-muted)', verticalAlign: 'top' }}>Text Excerpt</td>
+                                <td style={{ whiteSpace: 'pre-wrap', fontSize: 12, maxHeight: 160, overflowY: 'auto' }}>{String(mediaMeta.text_excerpt).slice(0, 800)}</td>
+                              </tr>
+                            )}
+                          </>
                         )}
                       </tbody>
                     </table>
@@ -672,6 +781,9 @@ export const AssetDetailPage: React.FC = () => {
                         </button>
                         <button type="button" className="dropdown-item" role="menuitem" onClick={triggerReindex}>
                           <RefreshCw size={14} /> Reindex Asset
+                        </button>
+                        <button type="button" className="dropdown-item" role="menuitem" onClick={triggerDerivatives}>
+                          <Sparkles size={14} /> Generate Previews
                         </button>
                         {asset.links.length > 0 && (
                           <button type="button" className="dropdown-item" role="menuitem" onClick={triggerEnrich}>

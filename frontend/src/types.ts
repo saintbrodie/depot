@@ -107,8 +107,9 @@ export interface AssetLink {
 
 export interface AssetPreview {
   id: string;
-  media_type: 'image' | 'video';
+  media_type: 'image' | 'video' | 'audio' | 'model';
   origin: string;
+  mime_type?: string;
   url: string;
   remote_url: string | null;
   width: number | null;
@@ -160,6 +161,7 @@ export interface AssetDetail extends AssetSummary {
   zip_member_selection?: boolean;
   catalog_kind?: string;
   applications?: string[];
+  capabilities?: Record<string, string>;
 }
 
 export interface Facets {

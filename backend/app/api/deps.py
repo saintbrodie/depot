@@ -377,6 +377,7 @@ def serialize_asset_detail(
                     "id": p.id,
                     "media_type": p.media_type,
                     "origin": p.origin,
+                    "mime_type": p.mime_type,
                     "url": f"/api/media/thumbnails/{p.id}",
                     "remote_url": p.remote_url if show_path else None,
                     "width": p.width,

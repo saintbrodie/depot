@@ -74,6 +74,15 @@ class Settings(BaseSettings):
     # Optional external tools and decoders
     sevenzip_path: str = ""
     optional_decoders_enabled: bool = True
+    ffmpeg_path: str = ""
+    ffprobe_path: str = ""
+    blender_path: str = ""
+    blender_render_enabled: bool = False
+    video_proxy_enabled: bool = False
+    derivative_max_concurrency: int = Field(default=2, ge=1, le=8)
+    derivative_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
+    derivative_cache_max_mib: int = Field(default=512, ge=1, le=16384)
+    derivative_max_input_mib: int = Field(default=512, ge=1, le=8192)
 
     # Future semantic search provider
     semantic_provider: str = "none"
@@ -130,6 +139,24 @@ class Settings(BaseSettings):
             if c.is_file():
                 return str(c)
         return None
+
+    @property
+    def resolved_ffmpeg_path(self) -> str | None:
+        if self.ffmpeg_path and Path(self.ffmpeg_path).is_file():
+            return self.ffmpeg_path
+        return shutil.which("ffmpeg")
+
+    @property
+    def resolved_ffprobe_path(self) -> str | None:
+        if self.ffprobe_path and Path(self.ffprobe_path).is_file():
+            return self.ffprobe_path
+        return shutil.which("ffprobe")
+
+    @property
+    def resolved_blender_path(self) -> str | None:
+        if self.blender_path and Path(self.blender_path).is_file():
+            return self.blender_path
+        return shutil.which("blender")
 
     def ensure_directories(self) -> None:
         for d in (self.data_path, self.thumbnails_dir, self.archive_cache_dir, self.logs_dir):

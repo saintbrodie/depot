@@ -42,7 +42,7 @@ router = APIRouter(prefix="/api/libraries", tags=["libraries"])
 
 class LibraryCreateRequest(BaseModel):
     name: str = Field(min_length=2, max_length=160)
-    library_type: str = Field(default="unreal")
+    library_type: str = Field(default="automatic")
     root_path: str = Field(min_length=1)
     unc_path: str | None = None
     access_mode: str = Field(default="read_only", pattern="^(read_only)$")
@@ -91,6 +91,10 @@ class RelocateRequest(BaseModel):
 
 class EnrichRequest(BaseModel):
     only_pending: bool = True
+
+
+class DerivativesRequest(BaseModel):
+    include_video_proxy: bool | None = None
 
 
 @router.get("")
@@ -465,6 +469,26 @@ def trigger_library_enrich(
         created_by=admin.id,
     )
     return {"job_id": job.id, "status": job.status, "already_running": False}
+
+
+@router.post("/{library_id}/derivatives", status_code=202)
+def trigger_library_derivatives(
+    library_id: str,
+    body: DerivativesRequest = DerivativesRequest(),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    job = enqueue_job(
+        db,
+        "generate_library_derivatives",
+        library_id=lib.id,
+        payload={"include_video_proxy": body.include_video_proxy},
+        created_by=admin.id,
+    )
+    return {"job_id": job.id, "status": job.status}
 
 
 @router.post("/{library_id}/relocate/preview")

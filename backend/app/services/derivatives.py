@@ -1,0 +1,319 @@
+"""Bounded derivative worker service, scratch cleanup, and cache quota enforcement."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import tempfile
+import threading
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.core.path_guard import PathSecurityError, safe_resolve_under_root
+from app.models.asset import Asset, AssetPreview
+from app.models.catalog import CatalogItem
+from app.models.library import Library
+from app.services.folder_delivery import regular_file_revision
+from app.services.handlers import library_reader
+from app.services.media_inspectors import (
+    DerivativeCancelled,
+    DerivativeTimeout,
+    SOFTWARE_FORMATS,
+    inspect_and_render_media,
+)
+from app.services.schema import CatalogSchemaError
+from app.services.search import sync_asset_fts
+
+DERIVATIVE_JOB_TYPES = frozenset({"generate_derivatives", "generate_library_derivatives"})
+_SCRATCH_NAME = ".scratch"
+_cache_lock = threading.Lock()
+_active_paths: set[Path] = set()
+logger = logging.getLogger(__name__)
+
+
+class DerivativeError(ValueError):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _scratch_dir() -> Path:
+    return get_settings().thumbnails_dir / _SCRATCH_NAME
+
+
+def clean_abandoned_derivative_scratch() -> None:
+    scratch = _scratch_dir()
+    if not scratch.is_dir():
+        return
+    for entry in scratch.iterdir():
+        try:
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink(missing_ok=True)
+            elif entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            logger.warning("Could not remove abandoned derivative scratch entry: %s", entry.name)
+
+
+def enforce_derivative_cache_limit(allocation: int, protected: set[Path] | frozenset[Path] = frozenset()) -> None:
+    """Enforce thumbnails_dir disk quota by evicting oldest unprotected derivative files."""
+    settings = get_settings()
+    root = settings.thumbnails_dir
+    ceiling = settings.derivative_cache_max_mib * 1024**2
+    if allocation > ceiling:
+        raise DerivativeError("Derivative exceeds configured cache limit", 413)
+    if not root.is_dir():
+        return
+    protected_resolved = {p.resolve() for p in protected} | {p.resolve() for p in _active_paths}
+    files: list[tuple[float, int, Path]] = []
+    total = 0
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if _SCRATCH_NAME in path.relative_to(root).parts:
+            continue
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        total += info.st_size
+        files.append((info.st_mtime, info.st_size, resolved))
+
+    if total + allocation <= ceiling:
+        return
+    for _, size, resolved in sorted(files, key=lambda item: item[0]):
+        if total + allocation <= ceiling:
+            break
+        if resolved in protected_resolved:
+            continue
+        try:
+            resolved.unlink(missing_ok=True)
+            total -= size
+        except OSError:
+            continue
+    if total + allocation > ceiling:
+        raise DerivativeError("Derivative cache limit exceeded", 413)
+
+
+def generate_asset_derivatives(
+    db: Session,
+    asset_id: str,
+    *,
+    include_video_proxy: bool | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> dict[str, Any]:
+    """Generate bounded, metadata-free derivatives for one cataloged asset."""
+    settings = get_settings()
+    asset = db.get(Asset, asset_id)
+    if asset is None:
+        return {"status": "not_found"}
+    library = db.get(Library, asset.library_id)
+    if library is None:
+        return {"status": "not_found"}
+    if asset.availability_status != "available":
+        return {"status": "unavailable", "availability_status": asset.availability_status}
+    item = db.get(CatalogItem, asset.id)
+    ext = (asset.package_format or Path(asset.relative_path).suffix.removeprefix(".")).casefold()
+    if (item and item.kind == "software") or ext in SOFTWARE_FORMATS:
+        return {"status": "unsupported", "reason": "software_executable"}
+
+    try:
+        reader = library_reader(library.id, library.root_path)
+        source = reader.resolve_path(asset.relative_path)
+        before_rev = regular_file_revision(source)
+    except (OSError, PathSecurityError, CatalogSchemaError, ValueError):
+        return {"status": "offline"}
+
+    source_size = before_rev[2]
+    if source_size > settings.derivative_max_input_mib * 1024**2:
+        return {"status": "input_limit"}
+
+    proxy_enabled = settings.video_proxy_enabled if include_video_proxy is None else bool(include_video_proxy)
+    scratch = _scratch_dir()
+    scratch.mkdir(parents=True, exist_ok=True)
+
+    outputs_to_clean: list[Path] = []
+    try:
+        result = inspect_and_render_media(
+            source,
+            ext,
+            scratch,
+            relative_path=asset.relative_path,
+            reader=reader,
+            include_video_proxy=proxy_enabled,
+            timeout=settings.derivative_timeout_seconds,
+            cancelled=cancelled,
+        )
+        for out in result.outputs:
+            if out.temp_path is not None:
+                outputs_to_clean.append(out.temp_path)
+
+        if cancelled():
+            return {"status": "cancelled"}
+        try:
+            after_rev = regular_file_revision(source)
+        except (OSError, PathSecurityError, ValueError):
+            return {"status": "stale"}
+        if after_rev != before_rev:
+            return {"status": "stale"}
+
+        rev_hash = hashlib.sha256(
+            f"{asset.id}:{before_rev}:{proxy_enabled}".encode("ascii")
+        ).hexdigest()[:16]
+        out_dir = settings.thumbnails_dir / asset.id
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        existing_derivatives = [p for p in asset.previews if p.origin.startswith("derivative_")]
+        published_paths: list[Path] = []
+        new_preview_rows: list[AssetPreview] = []
+
+        with _cache_lock:
+            for out in result.outputs:
+                if out.content_bytes is not None:
+                    size = len(out.content_bytes)
+                elif out.temp_path is not None and out.temp_path.is_file():
+                    size = out.temp_path.stat().st_size
+                else:
+                    continue
+                rel_name = f"{asset.id}/{out.origin}-{rev_hash}{out.file_suffix}"
+                dest = safe_resolve_under_root(str(settings.thumbnails_dir), rel_name)
+                enforce_derivative_cache_limit(size, protected=set(published_paths))
+                fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=".drv-", suffix=".tmp")
+                tmp_path = Path(tmp_name)
+                try:
+                    if out.content_bytes is not None:
+                        with os.fdopen(fd, "wb") as handle:
+                            handle.write(out.content_bytes)
+                    else:
+                        os.close(fd)
+                        assert out.temp_path is not None
+                        shutil.move(str(out.temp_path), str(tmp_path))
+                    tmp_path.replace(dest)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                published_paths.append(dest)
+                new_preview_rows.append(AssetPreview(
+                    asset_id=asset.id,
+                    media_type=out.media_type,
+                    origin=out.origin,
+                    cached_filename=rel_name,
+                    mime_type=out.mime_type,
+                    width=out.width,
+                    height=out.height,
+                    is_primary=out.is_primary,
+                    sort_order=out.sort_order,
+                ))
+
+            published_resolved = {p.resolve() for p in published_paths}
+            for old in existing_derivatives:
+                if old.cached_filename:
+                    try:
+                        old_path = safe_resolve_under_root(str(settings.thumbnails_dir), old.cached_filename)
+                        if old_path.resolve() not in published_resolved and old_path.resolve() not in _active_paths:
+                            old_path.unlink(missing_ok=True)
+                    except (PathSecurityError, OSError):
+                        pass
+                db.delete(old)
+
+        for row in new_preview_rows:
+            db.add(row)
+
+        tech = json.loads(asset.technical_metadata_json or "{}")
+        media_entry = dict(result.metadata)
+        media_entry["provenance"] = {
+            "tool_version": result.tool_version,
+            "extracted_at": datetime.now(timezone.utc).isoformat(),
+            "source_revision": rev_hash,
+        }
+        if result.warnings:
+            media_entry["warnings"] = result.warnings[:20]
+        tech["media"] = media_entry
+        asset.technical_metadata_json = json.dumps(tech)
+
+        if item is not None:
+            caps = json.loads(item.capability_json or "{}")
+            caps.update(result.capabilities)
+            item.capability_json = json.dumps(caps)
+
+        db.flush()
+        sync_asset_fts(db, asset.id)
+        db.commit()
+        return {
+            "status": "completed",
+            "asset_id": asset.id,
+            "outputs": len(new_preview_rows),
+            "preview_status": result.capabilities.get("preview", "unsupported"),
+            "warnings": result.warnings[:10],
+        }
+    except DerivativeCancelled:
+        return {"status": "cancelled", "asset_id": asset.id}
+    except DerivativeTimeout as exc:
+        return {"status": "timeout", "asset_id": asset.id, "error": str(exc)}
+    except DerivativeError as exc:
+        return {"status": "failed", "asset_id": asset.id, "error": str(exc)}
+    except Exception as exc:
+        logger.exception("Derivative generation failed for asset %s", asset.id)
+        return {"status": "failed", "asset_id": asset.id, "error": str(exc)[:300]}
+    finally:
+        for temp in outputs_to_clean:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def generate_library_derivatives(
+    db: Session,
+    library_id: str,
+    *,
+    include_video_proxy: bool | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> dict[str, Any]:
+    """Generate derivatives for eligible available assets in one library."""
+    asset_ids = list(db.scalars(
+        select(Asset.id)
+        .where(Asset.library_id == library_id, Asset.availability_status == "available")
+        .order_by(Asset.relative_path)
+    ).all())
+    total = len(asset_ids)
+    counts = {"status": "completed", "total": total, "completed": 0, "unsupported": 0, "failed": 0, "stale": 0}
+    if total == 0:
+        if progress_cb:
+            progress_cb(0, 0, "No eligible assets")
+        return counts
+    for idx, aid in enumerate(asset_ids, start=1):
+        if cancelled():
+            counts["status"] = "cancelled"
+            return counts
+        res = generate_asset_derivatives(
+            db, aid, include_video_proxy=include_video_proxy, cancelled=cancelled,
+        )
+        st = res.get("status")
+        if st == "cancelled":
+            counts["status"] = "cancelled"
+            return counts
+        if st == "completed":
+            counts["completed"] += 1
+        elif st in {"unsupported", "unavailable", "input_limit"}:
+            counts["unsupported"] += 1
+        elif st == "stale":
+            counts["stale"] += 1
+        else:
+            counts["failed"] += 1
+        if progress_cb:
+            progress_cb(idx, total, f"Processed {idx}/{total} assets")
+    return counts

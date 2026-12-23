@@ -12,11 +12,18 @@ import httpx
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.database import get_session_factory
 from app.models.asset import Asset
 from app.models.catalog import CatalogItem
 from app.models.job import BackgroundJob
 from app.services.archives import enforce_archive_cache_limit
+from app.services.derivatives import (
+    DERIVATIVE_JOB_TYPES,
+    clean_abandoned_derivative_scratch,
+    generate_asset_derivatives,
+    generate_library_derivatives,
+)
 from app.services.enrichment import (
     USER_AGENT,
     enrich_asset_sync,
@@ -81,9 +88,18 @@ class JobWorker:
             clean_abandoned_zip_scratch()
         except (BundleError, OSError):
             logger.warning("ZIP export scratch could not be maintained")
+        try:
+            clean_abandoned_derivative_scratch()
+        except OSError:
+            logger.warning("Derivative scratch could not be maintained")
+        concurrency = max(1, get_settings().derivative_max_concurrency)
         self._tasks = [
-            asyncio.create_task(self._loop(exports=False), name="depot-job-worker"),
-            asyncio.create_task(self._loop(exports=True), name="depot-export-worker"),
+            asyncio.create_task(self._loop(lane="general"), name="depot-job-worker"),
+            asyncio.create_task(self._loop(lane="exports"), name="depot-export-worker"),
+            *[
+                asyncio.create_task(self._loop(lane="derivatives"), name=f"depot-derivative-worker-{idx}")
+                for idx in range(concurrency)
+            ],
         ]
         logger.info("Background job worker started")
 
@@ -98,7 +114,7 @@ class JobWorker:
         self._tasks.clear()
         logger.info("Background job worker stopped")
 
-    async def _loop(self, *, exports: bool) -> None:
+    async def _loop(self, *, lane: str) -> None:
         stop_event = self._stop_event
         if stop_event is None:
             return
@@ -107,9 +123,17 @@ class JobWorker:
             factory = get_session_factory()
             try:
                 with factory() as db:
-                    lane = BackgroundJob.job_type == ZIP_EXPORT_JOB if exports else BackgroundJob.job_type != ZIP_EXPORT_JOB
+                    if lane == "exports":
+                        predicate = BackgroundJob.job_type == ZIP_EXPORT_JOB
+                    elif lane == "derivatives":
+                        predicate = BackgroundJob.job_type.in_(DERIVATIVE_JOB_TYPES)
+                    else:
+                        predicate = (
+                            (BackgroundJob.job_type != ZIP_EXPORT_JOB)
+                            & (~BackgroundJob.job_type.in_(DERIVATIVE_JOB_TYPES))
+                        )
                     next_job = (
-                        select(BackgroundJob.id).where(BackgroundJob.status == "queued", lane)
+                        select(BackgroundJob.id).where(BackgroundJob.status == "queued", predicate)
                         .order_by(BackgroundJob.created_at.asc())
                         .limit(1)
                     )
@@ -123,7 +147,7 @@ class JobWorker:
                 logger.exception("Error polling job queue: %s", exc)
 
             if job_id:
-                if exports:
+                if lane == "exports":
                     await asyncio.to_thread(run_zip_export, job_id, stop_event.is_set)
                 else:
                     await asyncio.to_thread(self._execute_job, job_id)
@@ -245,6 +269,23 @@ class JobWorker:
                                 else:
                                     stats["failed"] += 1
                         result = stats
+                elif job.job_type == "generate_derivatives" and job.asset_id:
+                    _progress(0, 1, "Generating derivatives")
+                    result = generate_asset_derivatives(
+                        db,
+                        job.asset_id,
+                        include_video_proxy=payload.get("include_video_proxy"),
+                        cancelled=_cancelled,
+                    )
+                    _progress(1, 1, f"Derivatives: {result.get('status')}")
+                elif job.job_type == "generate_library_derivatives" and job.library_id:
+                    result = generate_library_derivatives(
+                        db,
+                        job.library_id,
+                        include_video_proxy=payload.get("include_video_proxy"),
+                        progress_cb=_progress,
+                        cancelled=_cancelled,
+                    )
                 elif job.job_type == "cache_cleanup":
                     _progress(0, 1, "Cleaning archive cache")
                     result = enforce_archive_cache_limit()
