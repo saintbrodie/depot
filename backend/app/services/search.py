@@ -344,12 +344,39 @@ def _grouped_page(db, stmt, membership, sort, rank_map, page, page_size):
 def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: bool = False) -> dict[str, Any]:
     visible = asset_access(viewer_id) if viewer_id is not None else true()
     visible_library = library_access(Library.id, viewer_id) if viewer_id is not None else true()
-    cats = db.execute(
+    category_counts = (
         select(Category.slug, Category.name, Category.color, func.count(Asset.id))
         .outerjoin(Asset, and_(Asset.category_id == Category.id, visible))
         .group_by(Category.id)
         .order_by(Category.sort_order, Category.name)
-    ).all()
+    )
+    library_counts = (
+        select(Library.id, Library.name, Library.health_status, func.count(Asset.id))
+        .outerjoin(Asset, and_(Asset.library_id == Library.id, visible))
+        .where(visible_library)
+        .group_by(Library.id)
+        .order_by(Library.name)
+    )
+    if group_photos and viewer_id is not None:
+        membership = photo_membership(viewer_id).subquery()
+        accepted = select(
+            membership.c.asset_id, func.min(membership.c.group_id).label("group_id"),
+        ).group_by(membership.c.asset_id).having(func.count(func.distinct(membership.c.group_id)) == 1).subquery()
+        cards = (
+            select(Asset.id.label("asset_id"), func.coalesce(accepted.c.group_id, Asset.id).label("card_id"))
+            .outerjoin(accepted, accepted.c.asset_id == Asset.id)
+            .where(visible, ~Asset.id.in_(select(CatalogItem.asset_id).where(
+                CatalogItem.kind == "photo_sidecar", CatalogItem.asset_id.is_not(None),
+            )))
+        ).subquery()
+        count = func.count(func.distinct(cards.c.card_id))
+        category_counts = category_counts.outerjoin(cards, cards.c.asset_id == Asset.id).with_only_columns(
+            Category.slug, Category.name, Category.color, count,
+        )
+        library_counts = library_counts.outerjoin(cards, cards.c.asset_id == Asset.id).with_only_columns(
+            Library.id, Library.name, Library.health_status, count,
+        )
+    cats = db.execute(category_counts).all()
 
     fmts = db.execute(
         select(Asset.package_format, func.count(Asset.id))
@@ -366,13 +393,7 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
         .limit(40)
     ).all()
 
-    libs = db.execute(
-        select(Library.id, Library.name, Library.health_status, func.count(Asset.id))
-        .outerjoin(Asset, and_(Asset.library_id == Library.id, visible))
-        .where(visible_library)
-        .group_by(Library.id)
-        .order_by(Library.name)
-    ).all()
+    libs = db.execute(library_counts).all()
 
     tags = db.execute(
         select(Tag.slug, Tag.name, Tag.color, func.count(AssetTag.id))

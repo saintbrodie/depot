@@ -120,6 +120,7 @@ def test_mixed_photography_pilot_preserves_unreal_covers_and_distinct_edits(app_
     result = _grouped(client, library_id=library_id, page_size=100)
     assert result["total"] == 28
     assert len(result["items"]) == 28
+    assert next(item for item in result["facets"]["libraries"] if item["id"] == library_id)["count"] == 28
     rows = {item["id"]: item for item in result["items"]}
     assert sum(item["original_name"].startswith("Still") for item in rows.values()) == 23
     originals = {ids["Garden.DNG"], ids["Garden.JPG"]}
