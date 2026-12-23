@@ -27,6 +27,7 @@ from app.services.handler_contracts import DiscoveryRequest
 from app.services.handlers import library_reader, observe_library
 from app.services.indexer import apply_library_relocation, preview_library_relocation
 from app.services.jobs import enqueue_job
+from app.services.photography import PhotographyHandler
 from app.services.schema import CatalogSchemaError
 
 router = APIRouter(prefix="/api/libraries", tags=["libraries"])
@@ -302,6 +303,9 @@ def dry_run_library(
         "warnings": report.warnings,
         "sample_assets": report.sample_assets,
         "coverage": asdict(result.coverage),
+        "photo_relationships": [
+            asdict(link) for link in PhotographyHandler().group(result.assets).relationships[:100]
+        ],
     }
 
 

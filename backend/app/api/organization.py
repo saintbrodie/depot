@@ -8,8 +8,10 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_admin, require_asset, require_non_guest, require_search, serialize_visible_assets
+from app.api.photos import photo_group_detail
 from app.database import get_db
 from app.models.asset import Asset
+from app.models.photography import PhotoCollection
 from app.models.taxonomy import (
     AssetNote,
     AssetTag,
@@ -22,6 +24,7 @@ from app.models.taxonomy import (
 from app.models.user import User
 from app.services.catalog_access import asset_access
 from app.services.descriptors import slugify
+from app.services.photo_groups import photo_membership
 from app.services.search import sync_asset_fts
 
 router = APIRouter(prefix="/api", tags=["organization"])
@@ -184,6 +187,12 @@ def list_collections(user: User = Depends(require_search), db: Session = Depends
             select(func.count(CollectionAsset.id)).join(Asset, Asset.id == CollectionAsset.asset_id)
             .where(CollectionAsset.collection_id == c.id, asset_access(user.id))
         ) or 0
+        membership = photo_membership(user.id).subquery()
+        cnt += db.scalar(
+            select(func.count(PhotoCollection.group_id)).where(
+                PhotoCollection.collection_id == c.id, PhotoCollection.group_id.in_(select(membership.c.group_id)),
+            )
+        ) or 0
         items.append(
             {
                 "id": c.id,
@@ -251,6 +260,14 @@ def get_collection(
         .where(CollectionAsset.collection_id == col.id, asset_access(user.id))
         .order_by(CollectionAsset.created_at.desc())
     ).all()
+    items = serialize_visible_assets(db, assets, user, request, favorite_ids=favs)
+    membership = photo_membership(user.id).subquery()
+    group_ids = db.scalars(
+        select(PhotoCollection.group_id).where(
+            PhotoCollection.collection_id == col.id, PhotoCollection.group_id.in_(select(membership.c.group_id)),
+        ).order_by(PhotoCollection.group_id),
+    ).all()
+    items.extend(_photo_cards(db, group_ids, user, request))
     return {
         "id": col.id,
         "name": col.name,
@@ -259,7 +276,7 @@ def get_collection(
         "project_code": col.project_code,
         "color": col.color,
         "owner_id": col.owner_id,
-        "items": serialize_visible_assets(db, assets, user, request, favorite_ids=favs),
+        "items": items,
     }
 
 
@@ -329,8 +346,22 @@ def remove_asset_from_collection(
 
 # ---- Favorites ----
 
+def _photo_cards(db: Session, group_ids: list[str], user: User, request: Request) -> list[dict]:
+    cards = []
+    for group_id in group_ids:
+        group = photo_group_detail(db, group_id, user, request)
+        files = [file for file in group["files"] if file["role"] in {"original", "camera_jpeg"}]
+        if files:
+            cards.append({**files[0], "photo_group": group, "primary_preview_url": next(
+                (file["primary_preview_url"] for file in files if file["primary_preview_url"]), None,
+            )})
+    return cards
+
+
 @router.get("/favorites")
-def list_favorites(request: Request, user: User = Depends(require_search), db: Session = Depends(get_db)):
+def list_favorites(
+    request: Request, group_photos: bool = False, user: User = Depends(require_search), db: Session = Depends(get_db),
+):
     assets = db.scalars(
         select(Asset)
         .join(Favorite, Favorite.asset_id == Asset.id)
@@ -338,7 +369,14 @@ def list_favorites(request: Request, user: User = Depends(require_search), db: S
         .order_by(Favorite.created_at.desc())
     ).all()
     favs = {a.id for a in assets}
-    return {"items": serialize_visible_assets(db, assets, user, request, favorite_ids=favs)}
+    items = serialize_visible_assets(db, assets, user, request, favorite_ids=favs)
+    if group_photos:
+        membership = photo_membership(user.id).subquery()
+        ids = list(db.scalars(select(PhotoFavorite.group_id).where(
+            PhotoFavorite.user_id == user.id, PhotoFavorite.group_id.in_(select(membership.c.group_id)),
+        )))
+        items.extend(_photo_cards(db, ids, user, request))
+    return {"items": items}
 
 
 @router.post("/favorites/{asset_id}")

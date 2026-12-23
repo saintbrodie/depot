@@ -6,13 +6,17 @@ import json
 import re
 from typing import Any, Protocol
 
-from sqlalchemy import and_, asc, column, desc, func, literal_column, or_, select, table, text, true
+from sqlalchemy import and_, asc, case, column, desc, func, literal_column, or_, select, table, text, true
 from sqlalchemy.orm import Session
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
+from app.models.catalog import CatalogItem
 from app.models.library import Library
+from app.models.photography import PhotoCollection, PhotoFavorite, PhotoTag
 from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Tag
 from app.services.catalog_access import Operation, asset_access, library_access
+from app.services.photo_groups import photo_membership
+from app.services.photography import CAMERA_JPEGS, RAW_FORMATS
 
 
 class SemanticSearchProvider(Protocol):
@@ -132,6 +136,7 @@ def search_assets(
     include_facets: bool = True,
     viewer_id: str | None = None,
     previews_allowed: bool = True,
+    group_photos: bool = False,
 ) -> dict[str, Any]:
     page = max(1, page)
     page_size = max(1, min(120, page_size))
@@ -142,6 +147,7 @@ def search_assets(
     conditions = []
     if viewer_id is not None:
         conditions.append(asset_access(viewer_id))
+    membership = photo_membership(viewer_id).subquery() if viewer_id is not None and group_photos else None
     if library_id:
         conditions.append(Asset.library_id == library_id)
     if category_slug:
@@ -155,7 +161,12 @@ def search_assets(
     if publisher:
         conditions.append(Asset.publisher == publisher)
     if package_format:
-        conditions.append(Asset.package_format == package_format)
+        family = {"raw": RAW_FORMATS, "jpeg": CAMERA_JPEGS}.get(package_format) if group_photos else None
+        conditions.append(Asset.package_format.in_(family) if family else Asset.package_format == package_format)
+    elif membership is not None:
+        conditions.append(~Asset.id.in_(select(CatalogItem.asset_id).where(
+            CatalogItem.kind == "photo_sidecar", CatalogItem.asset_id.is_not(None),
+        )))
     if availability:
         conditions.append(Asset.availability_status == availability)
     if ue_version:
@@ -172,15 +183,31 @@ def search_assets(
                 .join(Tag, Tag.id == AssetTag.tag_id)
                 .where(Tag.slug == tslug)
             )
-            conditions.append(Asset.id.in_(subq))
+            direct = Asset.id.in_(subq)
+            if membership is not None:
+                shared = (
+                    select(membership.c.asset_id)
+                    .join(PhotoTag, PhotoTag.group_id == membership.c.group_id)
+                    .join(Tag, Tag.id == PhotoTag.tag_id).where(Tag.slug == tslug)
+                )
+                direct = or_(direct, Asset.id.in_(shared))
+            conditions.append(direct)
     if collection_id:
         subq = select(CollectionAsset.asset_id).where(CollectionAsset.collection_id == collection_id)
-        conditions.append(Asset.id.in_(subq))
+        direct = Asset.id.in_(subq)
+        if membership is not None:
+            shared = select(membership.c.asset_id).join(PhotoCollection, PhotoCollection.group_id == membership.c.group_id)
+            direct = or_(direct, Asset.id.in_(shared.where(PhotoCollection.collection_id == collection_id)))
+        conditions.append(direct)
     if favorites_user_id:
         from app.models.taxonomy import Favorite
 
         subq = select(Favorite.asset_id).where(Favorite.user_id == favorites_user_id)
-        conditions.append(Asset.id.in_(subq))
+        direct = Asset.id.in_(subq)
+        if membership is not None:
+            shared = select(membership.c.asset_id).join(PhotoFavorite, PhotoFavorite.group_id == membership.c.group_id)
+            direct = or_(direct, Asset.id.in_(shared.where(PhotoFavorite.user_id == favorites_user_id)))
+        conditions.append(direct)
     if has_preview is not None:
         has_visible_preview = and_(
             previews_allowed,
@@ -217,6 +244,15 @@ def search_assets(
             for aid in db.scalars(eligible.where(Asset.id.in_(candidates))):
                 rank_map[aid] = min(rank_map.get(aid, 0.0), -candidates[aid] * 5.0)
         stmt = stmt.where(Asset.id.in_(rank_map))
+
+    if membership is not None:
+        items, group_ids, matches, total = _grouped_page(db, stmt, membership, sort, rank_map, page, page_size)
+        return {
+            "items": items, "photo_group_ids": group_ids, "photo_group_matches": matches,
+            "total": total, "page": page, "page_size": page_size,
+            "total_pages": (total + page_size - 1) // page_size,
+            "facets": _compute_facets(db, viewer_id, group_photos=True) if include_facets else {},
+        }
 
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
 
@@ -258,7 +294,54 @@ def search_assets(
     }
 
 
-def _compute_facets(db: Session, viewer_id: str | None = None) -> dict[str, Any]:
+def _grouped_page(db, stmt, membership, sort, rank_map, page, page_size):
+    # An ambiguous file cannot collapse results across multiple groups.
+    eligible_members = select(
+        membership.c.asset_id, func.min(membership.c.group_id).label("group_id"),
+    ).group_by(membership.c.asset_id).having(func.count(func.distinct(membership.c.group_id)) == 1).subquery()
+    group = eligible_members.c.group_id
+    title = func.lower(Asset.title)
+    sort_keys = {
+        "name_asc": ((title, False),),
+        "name_desc": ((title, True),),
+        "size_desc": ((Asset.total_size_bytes, True), (title, False)),
+        "size_asc": ((Asset.total_size_bytes, False), (title, False)),
+        "popular": ((Asset.download_count, True), (Asset.view_count, True), (Asset.indexed_at, True)),
+        "modified_desc": ((func.coalesce(Asset.source_mtime, 0), True), (Asset.indexed_at, True)),
+    }
+    keys = ((case(rank_map, value=Asset.id, else_=0), False),) if sort == "relevance" and rank_map else sort_keys.get(
+        sort, ((Asset.indexed_at, True), (title, False)),
+    )
+    keys = (*keys, (Asset.id, False))
+    projected = [field.label(f"sort_{idx}") for idx, (field, _) in enumerate(keys)]
+    ranked = (
+        stmt.outerjoin(eligible_members, eligible_members.c.asset_id == Asset.id)
+        .with_only_columns(
+            Asset.id.label("asset_id"), group, *projected,
+            func.row_number().over(
+                partition_by=func.coalesce(group, Asset.id),
+                order_by=[desc(field) if reverse else asc(field) for field, reverse in keys],
+            ).label("row_number"),
+        )
+    ).subquery()
+    winning = select(ranked).where(ranked.c.row_number == 1)
+    total = db.scalar(select(func.count()).select_from(winning.subquery())) or 0
+    order = [desc(ranked.c[f"sort_{idx}"]) if reverse else asc(ranked.c[f"sort_{idx}"])
+             for idx, (_, reverse) in enumerate(keys)]
+    rows = db.execute(winning.order_by(*order).offset((page - 1) * page_size).limit(page_size)).all()
+    assets = {a.id: a for a in db.scalars(select(Asset).where(Asset.id.in_([row.asset_id for row in rows])))}
+    ids = {row.asset_id: row.group_id for row in rows if row.group_id}
+    matches: dict[str, list[str]] = {}
+    if ids:
+        for member, group_id in db.execute(
+            select(ranked.c.asset_id, ranked.c.group_id).where(ranked.c.group_id.in_(ids.values()))
+            .order_by(ranked.c.asset_id)
+        ):
+            matches.setdefault(group_id, []).append(member)
+    return [assets[row.asset_id] for row in rows], ids, matches, total
+
+
+def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: bool = False) -> dict[str, Any]:
     visible = asset_access(viewer_id) if viewer_id is not None else true()
     visible_library = library_access(Library.id, viewer_id) if viewer_id is not None else true()
     cats = db.execute(
@@ -300,6 +383,18 @@ def _compute_facets(db: Session, viewer_id: str | None = None) -> dict[str, Any]
         .order_by(desc(func.count(AssetTag.id)), Tag.name)
         .limit(50)
     ).all()
+    if group_photos and viewer_id is not None:
+        membership = photo_membership(viewer_id).subquery()
+        shared_tags = db.execute(
+            select(Tag.slug, Tag.name, Tag.color, func.count(func.distinct(PhotoTag.group_id)))
+            .join(PhotoTag, PhotoTag.tag_id == Tag.id)
+            .where(PhotoTag.group_id.in_(select(membership.c.group_id)))
+            .group_by(Tag.id)
+        ).all()
+        merged = {slug: (name, color, count) for slug, name, color, count in tags}
+        for slug, name, color, count in shared_tags:
+            merged[slug] = (name, color, merged.get(slug, (name, color, 0))[2] + count)
+        tags = [(slug, *values) for slug, values in sorted(merged.items(), key=lambda item: (-item[1][2], item[1][0]))[:50]]
 
     # Aggregate UE versions from JSON strings
     ver_counts: dict[str, int] = {}
@@ -322,9 +417,12 @@ def _compute_facets(db: Session, viewer_id: str | None = None) -> dict[str, Any]
         for v, c in sorted(ver_counts.items(), key=_ver_sort, reverse=True)
     ]
 
+    formats = [{"value": f, "count": c} for f, c in fmts]
+    if group_photos and (raw_count := sum(count for fmt, count in fmts if fmt in RAW_FORMATS)):
+        formats.insert(0, {"value": "raw", "count": raw_count})
     return {
         "categories": [{"slug": s, "name": n, "color": col, "count": c} for s, n, col, c in cats],
-        "formats": [{"value": f, "count": c} for f, c in fmts],
+        "formats": formats,
         "publishers": [{"value": p, "count": c} for p, c in pubs],
         "libraries": [{"id": lid, "name": n, "health_status": hs, "count": c} for lid, n, hs, c in libs],
         "tags": [{"slug": s, "name": n, "color": col, "count": c} for s, n, col, c in tags],

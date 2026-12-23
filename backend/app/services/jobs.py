@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_session_factory
 from app.models.asset import Asset
+from app.models.catalog import CatalogItem
 from app.models.job import BackgroundJob
 from app.services.archives import enforce_archive_cache_limit
 from app.services.enrichment import (
@@ -162,7 +163,10 @@ class JobWorker:
                     _progress(1, 1, f"Enrichment: {result.get('status')}")
                 elif job.job_type == "enrich_library" and job.library_id:
                     only_pending = bool(payload.get("only_pending", True))
-                    stmt = select(Asset.id).where(Asset.library_id == job.library_id)
+                    stmt = select(Asset.id).where(
+                        Asset.library_id == job.library_id,
+                        ~Asset.id.in_(select(CatalogItem.id).where(CatalogItem.handler_id == "photography")),
+                    )
                     if only_pending:
                         stmt = stmt.where(
                             Asset.enrichment_status.in_(["pending", "failed", "error", "no_link"])

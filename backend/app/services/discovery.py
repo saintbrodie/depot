@@ -223,6 +223,8 @@ class DiscoveredAsset:
     versions: list[DiscoveredVersion] = field(default_factory=list)
     links: list[ParsedLink] = field(default_factory=list)
     previews: list[DiscoveredPreview] = field(default_factory=list)
+    kind: str = "package"
+    handler_id: str | None = None
 
 
 @dataclass
@@ -433,7 +435,7 @@ def _resolve_category_and_subcat(rel_parts: list[str], cfg: dict[str, Any]) -> t
 
 
 def _unsafe_source_entry(entry: os.DirEntry) -> bool:
-    if entry.is_symlink():
+    if entry.is_symlink() or entry.name != entry.name.strip():
         return True
     if os.name != "nt":
         return "\\" in entry.name

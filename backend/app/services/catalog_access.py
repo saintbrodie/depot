@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from enum import StrEnum
 
 from sqlalchemy import and_, case, exists, func, literal, or_, select
 from sqlalchemy.orm import Session, aliased
 
-from app.models.asset import Asset
+from app.models.asset import Asset, AssetVersion
 from app.models.catalog import CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
 
 
@@ -55,7 +56,37 @@ def _occurrence_access(occurrence, operation: Operation):
     allowed = _operation_in_json(occurrence.allowed_operations_json, operation)
     if operation == Operation.EXPORT:
         return and_(occurrence.license_status == "known", allowed)
-    return or_(occurrence.allowed_operations_json.is_(None), allowed)
+    legacy = occurrence.allowed_operations_json.is_(None)
+    if operation == Operation.DOWNLOAD:
+        legacy = and_(legacy, occurrence.license_status != "restricted")
+    return or_(legacy, allowed)
+
+
+def _no_restricted_aliases(operation: Operation):
+    """Keep rights when the same local path gains a different package boundary."""
+    source = aliased(Asset)
+    occurrence = aliased(CatalogOccurrence)
+    filename, container = source.relative_path, Asset.relative_path
+    if os.name == "nt":
+        filename, container = func.lower(filename), func.lower(container)
+    prefix = container + "/"
+    version = aliased(AssetVersion)
+    version_path = func.lower(version.relative_path) if os.name == "nt" else version.relative_path
+    version_match = exists(select(1).where(version.asset_id == Asset.id, version_path == filename).correlate(Asset, source))
+    return ~exists(
+        select(1).select_from(source).join(
+            occurrence, and_(occurrence.container_asset_id == source.id, occurrence.member_key == ""),
+        ).where(
+            source.id != Asset.id, source.library_id == Asset.library_id,
+            or_(filename == container, func.substr(filename, 1, func.length(prefix)) == prefix, version_match),
+            ~_occurrence_access(occurrence, operation),
+        )
+    )
+
+
+def relationship_allows(operation: Operation):
+    allowed = CatalogRelationship.allowed_operations_json
+    return or_(allowed.is_(None), _operation_in_json(allowed, operation))
 
 
 def asset_access(user_id: str, operation: Operation = Operation.SEARCH):
@@ -65,7 +96,7 @@ def asset_access(user_id: str, operation: Operation = Operation.SEARCH):
     allowed = exists(select(1).where(root, _occurrence_access(occurrence, operation)))
     if operation != Operation.EXPORT:
         allowed = or_(~exists(select(1).where(root)), allowed)
-    return and_(library_access(Asset.library_id, user_id, operation), allowed)
+    return and_(library_access(Asset.library_id, user_id, operation), allowed, _no_restricted_aliases(operation))
 
 
 def visible_asset(db: Session, asset_id: str, user_id: str, operation: Operation = Operation.SEARCH) -> Asset | None:
@@ -91,6 +122,6 @@ def relationship_access(db: Session, relationship_id: str, user_id: str, operati
             library_access(literal(parent.library_id), user_id, operation),
             asset_access(user_id, operation),
             _occurrence_access(occurrence, operation),
-            or_(rel.allowed_operations_json.is_(None), _operation_in_json(rel.allowed_operations_json, operation)),
+            relationship_allows(operation),
         )
     ) is not None

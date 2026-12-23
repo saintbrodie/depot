@@ -21,16 +21,20 @@ from app.api.deps import (
     serialize_visible_assets,
     token_allows,
 )
+from app.api.photos import photo_group_detail
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
+from app.models.catalog import CatalogItem, CatalogOccurrence
 from app.models.library import Library
+from app.models.photography import PhotoCollection, PhotoTag
 from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
 from app.models.user import User
 from app.services.archives import get_or_build_manifest
 from app.services.catalog_access import Operation, asset_access, visible_asset
 from app.services.descriptors import slugify
 from app.services.jobs import enqueue_job
+from app.services.photo_groups import photo_membership
 from app.services.search import search_assets, sync_asset_fts
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
@@ -46,7 +50,8 @@ class AssetUpdateRequest(BaseModel):
 
 
 class BulkActionRequest(BaseModel):
-    asset_ids: list[str] = Field(min_length=1, max_length=500)
+    asset_ids: list[str] = Field(default_factory=list, max_length=500)
+    photo_group_ids: list[str] = Field(default_factory=list, max_length=500)
     action: str = Field(
         pattern="^(add_tags|remove_tags|add_to_collection|set_category|set_publisher|reindex|enrich)$"
     )
@@ -81,6 +86,7 @@ def list_assets(
     sort: str = Query(default="recent"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=36, ge=1, le=120),
+    group_photos: bool = Query(default=False),
     user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
@@ -113,10 +119,28 @@ def list_assets(
         page_size=page_size,
         viewer_id=user.id,
         previews_allowed=token_allows(request, Operation.PREVIEW),
+        group_photos=group_photos,
     )
     favs = _favorite_set(db, user.id)
+    items = serialize_visible_assets(db, result["items"], user, request, favorite_ids=favs)
+    for item in items:
+        group_id = result.get("photo_group_ids", {}).get(item["id"])
+        if group_id is None:
+            continue
+        group = photo_group_detail(db, group_id, user, request)
+        selected = next((file for file in group["files"] if file["id"] == item["id"]), None)
+        group["displayed_member_id"] = item["id"]
+        group["matched_member_ids"] = result["photo_group_matches"][group_id]
+        group["selected_download_id"] = selected["id"] if selected and selected["download_url"] else None
+        item["photo_group"] = group
+        if not item["primary_preview_url"]:
+            item["primary_preview_url"] = next(
+                (file["primary_preview_url"] for file in group["files"]
+                 if file["role"] in {"original", "camera_jpeg"} and file["primary_preview_url"]),
+                None,
+            )
     return {
-        "items": serialize_visible_assets(db, result["items"], user, request, favorite_ids=favs),
+        "items": items,
         "total": result["total"],
         "page": result["page"],
         "page_size": result["page_size"],
@@ -173,10 +197,34 @@ def _visible_detail(db: Session, asset: Asset, user: User, request: Request):
         return token_allows(request, operation) and visible_asset(db, asset.id, user.id, operation) is not None
 
     download = allowed(Operation.DOWNLOAD)
-    return serialize_asset_detail(
+    detail = serialize_asset_detail(
         db, asset, user, show_download=download, show_path=download and request_token(request) is None,
         show_previews=allowed(Operation.PREVIEW),
     )
+    detail["download_url"] = f"/api/downloads/assets/{asset.id}" if download else None
+    item = db.get(CatalogItem, asset.id)
+    if item is not None:
+        detail["catalog_kind"] = item.kind
+        detail["handler_id"] = item.handler_id
+        detail["capabilities"] = json.loads(item.capability_json)
+    occurrence = db.get(CatalogOccurrence, asset.id)
+    if occurrence is not None:
+        detail["source_rights"] = {
+            "owner": occurrence.owner, "license_status": occurrence.license_status,
+            "license_reference": occurrence.license_reference,
+        }
+    if item is not None and item.handler_id == "photography":
+        membership = photo_membership(user.id, ("original", "camera_jpeg", "sidecar", "finished_edit")).subquery()
+        originals = photo_membership(user.id).subquery()
+        related = db.execute(
+            select(membership.c.group_id, membership.c.role)
+            .where(membership.c.asset_id == asset.id, membership.c.group_id.in_(select(originals.c.group_id)))
+            .order_by(membership.c.role, membership.c.group_id)
+        ).first()
+        if related:
+            detail["photo_group"] = photo_group_detail(db, related.group_id, user, request)
+            detail["photo_role"] = related.role
+    return detail
 
 
 @router.patch("/{asset_id}")
@@ -256,6 +304,9 @@ def enrich_asset(
     db: Session = Depends(get_db),
 ):
     require_asset(db, asset_id, admin)
+    item = db.get(CatalogItem, asset_id)
+    if item is not None and item.handler_id == "photography":
+        raise HTTPException(status_code=409, detail="Photograph metadata is inspected locally")
     job = enqueue_job(db, "enrich_asset", asset_id=asset_id, created_by=admin.id)
     return {"job_id": job.id, "status": job.status}
 
@@ -272,7 +323,15 @@ def bulk_action(
     if body.action in ("set_category", "set_publisher", "reindex", "enrich") and user.role != "admin":
         raise HTTPException(status_code=403, detail="Administrator role required for this bulk action")
     asset_ids = list(db.scalars(select(Asset.id).where(Asset.id.in_(body.asset_ids), asset_access(user.id))))
-    if not asset_ids:
+    group_ids: list[str] = []
+    if body.photo_group_ids:
+        if body.action not in ("add_tags", "remove_tags", "add_to_collection"):
+            raise HTTPException(status_code=422, detail="This action requires specific files.")
+        membership = photo_membership(user.id).subquery()
+        group_ids = list(db.scalars(
+            select(membership.c.group_id).where(membership.c.group_id.in_(body.photo_group_ids)).distinct()
+        ))
+    if not asset_ids and not group_ids:
         return {"status": "ok", "affected": 0, "jobs_queued": 0}
 
     if body.action in ("add_tags", "remove_tags"):
@@ -298,6 +357,14 @@ def bulk_action(
                 elif body.action == "remove_tags" and existing is not None:
                     db.delete(existing)
                     affected += 1
+            for group_id in group_ids:
+                shared = db.get(PhotoTag, (group_id, tag.id))
+                if body.action == "add_tags" and shared is None:
+                    db.add(PhotoTag(group_id=group_id, tag_id=tag.id))
+                    affected += 1
+                elif body.action == "remove_tags" and shared is not None:
+                    db.delete(shared)
+                    affected += 1
         db.commit()
         for aid in asset_ids:
             sync_asset_fts(db, aid)
@@ -319,6 +386,10 @@ def bulk_action(
             )
             if exists is None:
                 db.add(CollectionAsset(collection_id=col.id, asset_id=aid, added_by=user.id))
+                affected += 1
+        for group_id in group_ids:
+            if db.get(PhotoCollection, (group_id, col.id)) is None:
+                db.add(PhotoCollection(group_id=group_id, collection_id=col.id))
                 affected += 1
         db.commit()
 

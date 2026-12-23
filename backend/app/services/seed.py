@@ -26,6 +26,7 @@ DEFAULT_CATEGORIES = [
     ("animations", "Animations", "Mocap packs, locomotion, combat, and IK systems", "activity", "#6366f1", 80),
     ("vfx", "VFX", "Niagara effects, smoke, explosions, shaders, and post-process", "sparkles", "#fb923c", 90),
     ("audio", "Audio", "SFX, ambience, foley, and music packs", "volume-2", "#22d3ee", 100),
+    ("photography", "Photography", "Camera originals, edits, and finished images", "image", "#38bdf8", 105),
     ("blueprints", "Blueprints", "Systems, cameras, AI, UI kits, VR, and gameplay templates", "cpu", "#84cc16", 110),
     ("plugins", "Plugins", "C++ and editor plugins, tools, and pipeline utilities", "plug", "#eab308", 120),
     ("complete-projects", "Complete Projects", "Full UE projects, bundles, and studio packs", "folder-archive", "#f43f5e", 130),

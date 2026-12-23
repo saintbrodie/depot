@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.core.path_guard import PathSecurityError, safe_resolve_under_root
 from app.database import get_db
 from app.models.asset import AssetPreview
+from app.models.catalog import CatalogItem
 from app.models.library import Library
 from app.models.user import User
 from app.services.catalog_access import Operation, visible_asset
@@ -50,7 +51,11 @@ def serve_preview(
             raise HTTPException(status_code=403, detail="Invalid preview path")
 
     # Only the legacy browser workflow retains companion-file fallback.
-    if request_token(request) is not None or visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is None:
+    item = db.get(CatalogItem, asset.id)
+    if (
+        preview.origin == "photography" or (item and item.handler_id == "photography")
+        or request_token(request) is not None or visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is None
+    ):
         raise HTTPException(status_code=404, detail="Preview file unavailable")
 
     # 2. Local preview image or video read directly from read-only library root

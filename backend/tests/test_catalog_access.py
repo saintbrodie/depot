@@ -8,7 +8,7 @@ from sqlalchemy import select
 from app.config import get_settings
 from app.core.security import create_api_token
 from app.mcp_server.server import McpAuthError, invoke_tool
-from app.models.asset import Asset, AssetPreview
+from app.models.asset import Asset, AssetPreview, AssetVersion
 from app.models.catalog import CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
 from app.models.job import AppSetting, BackgroundJob
 from app.models.library import Library
@@ -148,3 +148,35 @@ def test_invalid_bearer_does_not_fall_back_and_token_cannot_mint_grants(app_clie
     header = {"Authorization": f"Bearer {token}"}
     assert client.get("/api/admin/dashboard", headers=header).status_code == 403
     assert client.post("/api/auth/tokens", headers=header, json={"name": "test", "scopes": ["admin"]}).status_code == 403
+
+
+def test_new_package_boundary_cannot_borrow_access_from_existing_source(app_client, tmp_path):
+    client, factory, _ = app_client
+    root = tmp_path / "fixture"
+    folder = root / "Archive"
+    folder.mkdir(parents=True)
+    (folder / "source.zip").write_bytes(b"authorized contexts remain separate")
+    with factory() as db:
+        user = db.scalar(select(User).where(User.username == "artist"))
+        library = Library(name="Synthetic Wrapper", root_path=str(root))
+        db.add(library)
+        db.flush()
+        physical = Asset(library_id=library.id, relative_path="Archive/source.zip", title="Old source",
+                         original_name="source.zip", slug="old-source", package_format="zip")
+        wrapper = Asset(library_id=library.id, relative_path="Archive", title="New wrapper", original_name="Archive",
+                        slug="new-wrapper", package_format="zip")
+        db.add_all([physical, wrapper])
+        db.flush()
+        sync_physical_item(db, library, physical)
+        sync_physical_item(db, library, wrapper)
+        db.add(AssetVersion(asset_id=wrapper.id, label="Original", package_format="zip",
+                            relative_path=physical.relative_path, is_primary=True))
+        db.flush()
+        occurrence = db.get(CatalogOccurrence, physical.id)
+        occurrence.allowed_operations_json = '["search"]'
+        token, _ = create_api_token(db, user, name="legacy download grant")
+        source_id, wrapper_id = physical.id, wrapper.id
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get(f"/api/assets/{wrapper_id}", headers=headers).status_code == 200
+    assert client.get(f"/api/downloads/assets/{source_id}", headers=headers).status_code == 404
+    assert client.get(f"/api/downloads/assets/{wrapper_id}", headers=headers).status_code == 404

@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import admin, assets, auth, downloads, libraries, media, organization
+from app.api import admin, assets, auth, downloads, libraries, media, organization, photos
 from app.config import PROJECT_ROOT, get_settings
 from app.core.logging import setup_logging
 from app.database import get_engine, get_session_factory
@@ -68,6 +68,7 @@ def create_app() -> FastAPI:
     app.include_router(downloads.router)
     app.include_router(media.router)
     app.include_router(organization.router)
+    app.include_router(photos.router)
     app.include_router(admin.router)
     app.include_router(admin.jobs_router)
 

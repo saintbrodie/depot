@@ -17,13 +17,15 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, check_library_accessibility, safe_resolve_under_root
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
-from app.models.catalog import CatalogScanCoverage
+from app.models.catalog import CatalogItem, CatalogScanCoverage
 from app.models.library import Library, LibraryRelocationLog
 from app.models.taxonomy import Category
 from app.services.catalog import sync_physical_item
 from app.services.discovery import DiscoveredAsset
 from app.services.handler_contracts import CoverageGap, DiscoveryRequest, ResourceLimits, ScanCoverage, ScanStatus
 from app.services.handlers import library_reader, observe_library
+from app.services.photo_groups import sync_photo_groups
+from app.services.photography import PhotographyHandler, render_photo_preview
 from app.services.search import sync_asset_fts
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,39 @@ def _generate_local_thumbnail(
         return None, None, None
 
 
+def _refresh_photo_preview(db: Session, library: Library, asset: Asset, disc: DiscoveredAsset) -> None:
+    photo_previews = [preview for preview in asset.previews if preview.origin == "photography"]
+    preview = photo_previews[0] if photo_previews else None
+    cached_path = f"{asset.id}/{disc.content_fingerprint}.webp"
+    cache_root = get_settings().thumbnails_dir
+    if (
+        preview and preview.cached_filename == cached_path
+        and safe_resolve_under_root(str(cache_root), cached_path).is_file()
+    ):
+        return
+    dimensions = None
+    if disc.previews:
+        try:
+            source = library_reader(library.id, library.root_path).resolve_path(disc.relative_path)
+            dimensions = render_photo_preview(source, safe_resolve_under_root(str(cache_root), cached_path))
+        except (OSError, ValueError):
+            logger.info("Photo preview unavailable for %s", asset.id)
+    if dimensions is None:
+        for existing in photo_previews:
+            db.delete(existing)
+        if disc.previews:
+            details = json.loads(asset.technical_metadata_json)
+            details["photography"]["preview_status"] = "invalid_or_unsupported"
+            asset.technical_metadata_json = json.dumps(details)
+        return
+    if preview is None:
+        preview = AssetPreview(asset_id=asset.id, media_type="image", origin="photography",
+                               mime_type="image/webp", is_primary=True, sort_order=0)
+        db.add(preview)
+    preview.width, preview.height = dimensions
+    preview.cached_filename = cached_path
+
+
 def _upsert_discovered_asset(
     db: Session,
     library: Library,
@@ -87,7 +122,9 @@ def _upsert_discovered_asset(
             and (coverage is None or coverage.covers(disc.relative_path))
         )
         if unchanged:
-            sync_physical_item(db, library, existing)
+            _sync_item_observation(db, library, existing, disc)
+            if disc.handler_id == "photography":
+                _refresh_photo_preview(db, library, existing, disc)
             return "skipped"
 
         overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
@@ -146,7 +183,7 @@ def _upsert_discovered_asset(
         db.flush()
         outcome = "added"
 
-    sync_physical_item(db, library, asset)
+    _sync_item_observation(db, library, asset, disc)
 
     # Sync versions
     existing_vers = {v.relative_path: v for v in asset.versions}
@@ -200,6 +237,11 @@ def _upsert_discovered_asset(
             existing_urls.add(dl.normalized_url)
 
     # Sync local previews (generate WebP thumbnails into separate Depot cache)
+    if disc.handler_id == "photography":
+        _refresh_photo_preview(db, library, asset, disc)
+        sync_asset_fts(db, asset.id)
+        return outcome
+
     existing_previews = {
         p.source_relative_path: p for p in asset.previews if p.source_relative_path
     }
@@ -234,6 +276,19 @@ def _upsert_discovered_asset(
 
     sync_asset_fts(db, asset.id)
     return outcome
+
+
+def _sync_item_observation(db: Session, library: Library, asset: Asset, disc: DiscoveredAsset) -> None:
+    if disc.handler_id != "photography":
+        sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id)
+        return
+    data = disc.technical_metadata["photography"]
+    sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id, capabilities={
+        "cataloging": "available",
+        "metadata": "available" if data.get("provenance") else "unsupported",
+        "preview": data["preview_status"],
+        "native_export": "unsupported",
+    })
 
 
 def _reconcile_versions(asset: Asset, seen: set[str], coverage: ScanCoverage | None) -> None:
@@ -379,6 +434,10 @@ def scan_library(
         elif a.relative_path in seen_rel_paths:
             _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
 
+    if coverage.can_reconcile and library.library_type in {"photography", "mixed"}:
+        group = PhotographyHandler().group(tuple(discovered))
+        sync_photo_groups(db, library, group.relationships, coverage)
+
     # Recompute rollup stats
     if coverage.can_reconcile:
         library.last_scan_at = _utcnow()
@@ -423,6 +482,9 @@ def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
         return {"status": "offline", "error": access.error}
 
     request = DiscoveryRequest(subtree=asset.relative_path)
+    item = db.get(CatalogItem, asset.id)
+    if item and item.handler_id == "photography":
+        return _reindex_photo_folder(db, library, asset)
     observation = observe_library(library, request, target=asset.relative_path)
     checked = check_library_accessibility(str(reader.configured_root))
     if observation.coverage.can_reconcile and (not checked.accessible or checked.entry_count != access.entry_count):
@@ -449,6 +511,32 @@ def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
     )
     db.commit()
     return {"status": "completed", "outcome": outcome, "warnings": list(observation.warnings)}
+
+
+def _reindex_photo_folder(db: Session, library: Library, asset: Asset) -> dict[str, Any]:
+    subtree = asset.relative_path.rpartition("/")[0]
+    result = observe_library(library, DiscoveryRequest(subtree=subtree))
+    if not result.coverage.covers(asset.relative_path):
+        return {"status": "partial", "coverage": asdict(result.coverage), "warnings": list(result.warnings)}
+    categories = {c.slug: c for c in db.scalars(select(Category)).all()}
+    observed = set()
+    for disc in result.assets:
+        if disc.handler_id == "photography":
+            _upsert_discovered_asset(db, library, categories, disc,
+                                    force=disc.relative_path == asset.relative_path, coverage=result.coverage)
+            observed.add(disc.relative_path)
+    if asset.relative_path not in observed:
+        reader = library_reader(library.id, library.root_path)
+        try:
+            reader.resolve_path(asset.relative_path)
+        except FileNotFoundError:
+            asset.availability_status = "missing"
+        except (OSError, PathSecurityError):
+            db.rollback()
+            return {"status": "partial", "warnings": ["Unable to verify photograph availability."]}
+    sync_photo_groups(db, library, PhotographyHandler().group(result.assets).relationships, result.coverage)
+    db.commit()
+    return {"status": "completed" if asset.relative_path in observed else asset.availability_status}
 
 
 def _inspect_relocation(db: Session, library: Library, new_root_path: str):

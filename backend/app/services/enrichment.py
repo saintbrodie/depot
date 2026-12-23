@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.core.path_guard import safe_resolve_under_root
 from app.models.asset import Asset, AssetLink, AssetPreview
+from app.models.catalog import CatalogItem
 from app.models.library import Library
 from app.models.taxonomy import AssetTag, Tag
 from app.services.descriptors import extract_ue_versions, slugify
@@ -1191,6 +1192,9 @@ def enrich_asset_sync(
     if asset is None:
         return {"status": "not_found"}
 
+    item = db.get(CatalogItem, asset.id)
+    if item is not None and item.handler_id == "photography":
+        return {"status": "local_only", "skipped_remote": True}
     lib = db.get(Library, asset.library_id)
     if lib:
         enrich_from_zip_archive(db, asset, lib)

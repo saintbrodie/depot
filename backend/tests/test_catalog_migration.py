@@ -115,7 +115,7 @@ def test_legacy_upgrade_is_repeatable_and_recovers_offline_catalog(catalog, vers
         saved.backup(copy)
     assert _protected_rows(restored) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.CATALOG_FOUNDATION,)]
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.PHOTOGRAPHY,)]
         assert db.execute("SELECT id, asset_id, handler_id FROM catalog_items").fetchall() == [
             ("asset-1", "asset-1", "unreal"),
         ]
@@ -137,6 +137,33 @@ def test_empty_catalog_schema_and_concurrent_service_lock(catalog):
             _migrate()
     assert not (catalog.parent / "backups").exists()
     engine.dispose()
+
+
+def test_photography_upgrade_keeps_foundation_policy_records(catalog):
+    _legacy(catalog, True)
+    with closing(sqlite3.connect(catalog)) as db, db:
+        db.executescript((schema.MIGRATIONS / "catalog_0002.sql").read_text(encoding="utf-8"))
+        _insert(db, "catalog_items", id="asset-1", library_id="library-1", asset_id="asset-1", kind="package",
+                format="zip", handler_id="unreal", handler_revision="1")
+        _insert(db, "catalog_occurrences", id="asset-1", item_id="asset-1", container_asset_id="asset-1",
+                member_key="", source_revision="original-revision", license_status="restricted",
+                allowed_operations_json='["search","preview"]', owner="Fixture owner")
+        _insert(db, "catalog_library_policies", library_id="library-1", revision="policy-before-photography")
+        _insert(db, "catalog_library_grants", library_id="library-1", user_id="artist", operation="search")
+        db.execute("UPDATE alembic_version SET version_num = ?", (schema.CATALOG_FOUNDATION,))
+    before = _protected_rows(catalog)
+    _migrate()
+    _migrate()
+    assert _protected_rows(catalog) == before
+    with closing(sqlite3.connect(catalog)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.PHOTOGRAPHY,)
+        assert db.execute("SELECT owner, allowed_operations_json FROM catalog_occurrences").fetchone() == (
+            "Fixture owner", '["search","preview"]',
+        )
+        assert db.execute("SELECT library_id, user_id, operation FROM catalog_library_grants").fetchall() == [
+            ("library-1", "artist", "search"),
+        ]
+        assert db.execute("SELECT * FROM photo_groups").fetchall() == []
 
 
 @pytest.mark.parametrize("problem", ["drift", "newer", "partial"])
@@ -163,7 +190,7 @@ def test_interrupted_upgrade_rolls_back_before_successful_retry(catalog, monkeyp
 
     def fail_after_migration(connection, revision):
         real_verify(connection, revision)
-        if phase == "backfill" and revision == schema.CATALOG_FOUNDATION:
+        if phase == "backfill" and revision == schema.PHOTOGRAPHY:
             raise InterruptedError("before committing the backfill")
 
     from sqlalchemy import event
