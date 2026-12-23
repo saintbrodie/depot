@@ -71,8 +71,9 @@ class Settings(BaseSettings):
     enrich_rate_limit_sec: float = Field(default=1.5, ge=0.2)
     enrich_timeout_sec: float = Field(default=12.0, ge=2.0)
 
-    # Optional external tools
+    # Optional external tools and decoders
     sevenzip_path: str = ""
+    optional_decoders_enabled: bool = True
 
     # Future semantic search provider
     semantic_provider: str = "none"

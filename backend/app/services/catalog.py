@@ -3,13 +3,63 @@
 from __future__ import annotations
 
 import json
+import os
+from collections import defaultdict
+from collections.abc import Iterable
+from pathlib import PurePosixPath
+from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.models.asset import Asset
-from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence
+from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence, CatalogRelationship
 from app.models.library import Library
+from app.services.handler_contracts import RelationshipObservation, ScanCoverage
+
+
+def deduplicated_storage_bytes(entries: Iterable[tuple[str, str, int]]) -> int:
+    """Sum physical bytes per library without double-counting nested packages and members."""
+    by_library: dict[str, dict[str, int]] = defaultdict(dict)
+    for library_id, relative_path, size_bytes in entries:
+        try:
+            normalized = normalize_relative_path(relative_path)
+        except PathSecurityError:
+            normalized = relative_path.replace("\\", "/").strip("/")
+        key = normalized.lower() if os.name == "nt" else normalized
+        if not key:
+            continue
+        size = max(0, int(size_bytes or 0))
+        existing = by_library[library_id].get(key, 0)
+        by_library[library_id][key] = max(existing, size)
+
+    total = 0
+    for paths in by_library.values():
+        if not paths:
+            continue
+        children: dict[str, list[str]] = defaultdict(list)
+        roots: list[str] = []
+        for key in paths:
+            parent_key: str | None = None
+            cursor = PurePosixPath(key)
+            for ancestor in cursor.parents:
+                anc = ancestor.as_posix()
+                if anc == ".":
+                    break
+                if anc in paths:
+                    parent_key = anc
+                    break
+            if parent_key is not None:
+                children[parent_key].append(key)
+            else:
+                roots.append(key)
+        computed: dict[str, int] = {}
+        for key in sorted(paths, key=lambda item: (-item.count("/"), -len(item), item)):
+            child_sum = sum(computed[child] for child in children.get(key, ()))
+            computed[key] = max(paths[key], child_sum)
+        total += sum(computed[root] for root in roots)
+    return total
 
 
 def sync_physical_item(
@@ -55,3 +105,169 @@ def sync_physical_item(
         for name in applications:
             if name not in by_application and not (name == "unreal" and handler == "unreal"):
                 db.add(CatalogApplication(item_id=asset.id, application=name, version="", evidence=evidence))
+
+
+def sync_catalog_relationships(
+    db: Session,
+    library: Library,
+    relationships: tuple[RelationshipObservation, ...],
+    coverage: ScanCoverage,
+) -> None:
+    """Persist non-photography mixed-project relationship evidence while preserving review decisions."""
+    if not coverage.can_reconcile:
+        return
+    pending_rels = [obs for obs in relationships if obs.method != "photography"]
+    if not pending_rels:
+        return
+    paths = {path for rel in pending_rels for path in (rel.parent_key, rel.child_key)}
+    assets = {
+        asset.relative_path: asset
+        for asset in db.scalars(select(Asset).where(Asset.library_id == library.id, Asset.relative_path.in_(paths)))
+    }
+    adjacency: dict[str, set[str]] = defaultdict(set)
+    for parent_id, occurrence_id in db.execute(
+        select(CatalogRelationship.parent_id, CatalogRelationship.occurrence_id)
+        .join(CatalogItem, CatalogItem.id == CatalogRelationship.parent_id)
+        .where(CatalogItem.library_id == library.id, CatalogRelationship.decision != "rejected")
+    ):
+        adjacency[parent_id].add(occurrence_id)
+
+    def _creates_cycle(parent_id: str, child_id: str) -> bool:
+        stack = [child_id]
+        visited: set[str] = set()
+        while stack:
+            node = stack.pop()
+            if node == parent_id:
+                return True
+            if node in visited:
+                continue
+            visited.add(node)
+            stack.extend(adjacency.get(node, ()))
+        return False
+
+    for obs in pending_rels:
+        parent = assets.get(obs.parent_key)
+        child = assets.get(obs.child_key)
+        if not parent or not child or parent.id == child.id or not (
+            coverage.covers(parent.relative_path) and coverage.covers(child.relative_path)
+        ):
+            continue
+        if db.get(CatalogItem, parent.id) is None or db.get(CatalogOccurrence, child.id) is None:
+            continue
+        relation_id = str(uuid5(NAMESPACE_URL, f"depot:rel:{parent.id}:{child.id}:{obs.role}:{obs.revision}"))
+        existing = db.get(CatalogRelationship, relation_id)
+        if existing is not None:
+            continue
+        if _creates_cycle(parent.id, child.id):
+            continue
+        decision = obs.decision
+        evidence = obs.evidence
+        reviewed = db.scalar(select(CatalogRelationship.id).where(
+            CatalogRelationship.parent_id == parent.id,
+            CatalogRelationship.occurrence_id == child.id,
+            CatalogRelationship.role == obs.role,
+            CatalogRelationship.reviewed_by.is_not(None),
+        ).limit(1))
+        if reviewed:
+            decision = "suggested"
+            evidence = f"Source evidence changed after review. {evidence}"
+        db.add(CatalogRelationship(
+            id=relation_id,
+            parent_id=parent.id,
+            occurrence_id=child.id,
+            role=obs.role,
+            method=obs.method,
+            evidence=evidence,
+            evidence_revision=obs.revision,
+            confidence=obs.confidence,
+            decision=decision,
+        ))
+        if decision != "rejected":
+            adjacency[parent.id].add(child.id)
+    db.flush()
+
+
+def sync_zip_member_items(
+    db: Session,
+    library: Library,
+    asset: Asset,
+    *,
+    allow_software: bool = False,
+) -> None:
+    """Index bounded standalone ZIP entries as independently searchable L1 components."""
+    if asset.package_format != "zip" or not asset.relative_path.lower().endswith(".zip"):
+        return
+    from app.services.creative_formats import classify_file, software_extension
+    from app.services.folder_delivery import BundleError, readonly_source_opener
+    from app.services.handlers import library_reader
+    from app.services.schema import CatalogSchemaError
+    from app.services.zip_members import inspect_zip
+
+    try:
+        path = library_reader(library.id, library.root_path).resolve_path(asset.relative_path)
+        with open(path, "rb", opener=readonly_source_opener) as source:
+            members = inspect_zip(source, asset.id)
+    except (BundleError, OSError, PathSecurityError, CatalogSchemaError):
+        return
+
+    observed_keys: set[str] = set()
+    capabilities = json.dumps({
+        "cataloging": "available", "metadata": "unsupported",
+        "preview": "unsupported", "native_export": "unsupported",
+    })
+    for member in members:
+        if software_extension(member.name) and not allow_software:
+            continue
+        observed_keys.add(member.name)
+        classification = classify_file(member.name, b"")
+        item = db.get(CatalogItem, member.id)
+        if item is None:
+            item = CatalogItem(id=member.id, library_id=library.id, asset_id=None)
+            db.add(item)
+        item.library_id = library.id
+        item.kind = classification.kind
+        item.format = classification.format
+        item.handler_id = "zip"
+        item.handler_revision = "1"
+        item.capability_json = capabilities
+        item.technical_json = json.dumps({
+            "member_name": member.name, "size_bytes": member.size, "crc": member.crc,
+            "confidence": classification.confidence, "evidence": classification.evidence,
+        })
+        db.flush()
+
+        occurrence = db.get(CatalogOccurrence, member.id)
+        source_revision = f"{asset.content_fingerprint}:{member.crc}:{member.size}"
+        if occurrence is None:
+            occurrence = CatalogOccurrence(
+                id=member.id, item_id=member.id, container_asset_id=asset.id,
+                member_key=member.name, source_revision=source_revision,
+            )
+            db.add(occurrence)
+        else:
+            occurrence.item_id = member.id
+            occurrence.member_key = member.name
+            occurrence.source_revision = source_revision
+
+        existing_apps = db.scalars(select(CatalogApplication).where(
+            CatalogApplication.item_id == member.id, CatalogApplication.version == "",
+        )).all()
+        by_app = {app.application: app for app in existing_apps}
+        evidence = "ZIP member extension classification"
+        for name, link in by_app.items():
+            if name not in classification.applications and link.evidence == evidence:
+                db.delete(link)
+        for name in classification.applications:
+            if name not in by_app:
+                db.add(CatalogApplication(item_id=member.id, application=name, version="", evidence=evidence))
+
+    existing_occurrences = db.scalars(select(CatalogOccurrence).where(
+        CatalogOccurrence.container_asset_id == asset.id, CatalogOccurrence.member_key != "",
+    )).all()
+    for occurrence in existing_occurrences:
+        if occurrence.member_key not in observed_keys:
+            item = db.get(CatalogItem, occurrence.item_id)
+            db.delete(occurrence)
+            if item is not None and item.asset_id is None:
+                db.delete(item)
+    db.flush()

@@ -819,15 +819,21 @@ export const StorageLibrariesPage: React.FC = () => {
                 </tbody>
               </table>
             </div>
-            {dryRunReport.photo_relationships?.length > 0 && (
+            {(dryRunReport.relationships?.length > 0 || dryRunReport.photo_relationships?.length > 0) && (
               <section className="photo-group-panel">
-                <h2>Photo relationships</h2>
+                <h2>Proposed relationships</h2>
                 <ul className="photo-files">
-                  {dryRunReport.photo_relationships.map((link: {
+                  {(dryRunReport.relationships?.length > 0
+                    ? dryRunReport.relationships
+                    : dryRunReport.photo_relationships
+                  ).map((link: {
                     parent_key: string; child_key: string; role: string; decision: string; evidence: string;
                   }) => (
                     <li key={`${link.parent_key}/${link.child_key}/${link.role}`}>
-                      <div>{link.child_key}<span>{link.parent_key} · {link.evidence}</span></div>
+                      <div>
+                        {link.child_key}
+                        <span>{link.parent_key} · {link.role.replace(/_/g, ' ')} · {link.evidence}</span>
+                      </div>
                       <span className="badge badge-neutral">{link.decision === 'accepted' ? 'Automatic' : 'Review'}</span>
                     </li>
                   ))}

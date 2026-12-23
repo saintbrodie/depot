@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -26,18 +26,20 @@ from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
-from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence, FolderDeliveryManifest
+from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence, CatalogRelationship, FolderDeliveryManifest
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoTag
 from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
 from app.models.user import User
 from app.services.archives import get_or_build_manifest
-from app.services.catalog_access import Operation, asset_access, intact_container_allowed, visible_asset
+from app.services.catalog_access import (
+    Operation, asset_access, intact_container_allowed, occurrence_access, relationship_access, visible_asset,
+)
 from app.services.descriptors import slugify
 from app.services.folder_delivery import BundleError, resolve_folder_plan
 from app.services.jobs import enqueue_job
 from app.services.photo_groups import photo_membership
-from app.services.search import search_assets, sync_asset_fts
+from app.services.search import search_assets, search_components, sync_asset_fts
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 
@@ -67,6 +69,53 @@ def _favorite_set(db: Session, user_id: str) -> set[str]:
     return set(db.scalars(select(Favorite.asset_id).where(Favorite.user_id == user_id)).all())
 
 
+def _serialize_components(db: Session, rows, user: User, request: Request) -> list[dict]:
+    if not rows:
+        return []
+    item_ids = [item.id for _, item, _, _ in rows]
+    apps_by_item: dict[str, list[str]] = {}
+    for item_id, app_name in db.execute(
+        select(CatalogApplication.item_id, CatalogApplication.application).where(CatalogApplication.item_id.in_(item_ids))
+    ).all():
+        apps_by_item.setdefault(item_id, []).append(app_name)
+
+    token_can_export = user.auth_provider != "guest" and token_allows(request, Operation.EXPORT)
+    container_export_cache: dict[str, bool] = {}
+    serialized: list[dict] = []
+    for occurrence, item, container, library in rows:
+        if container.id not in container_export_cache:
+            container_export_cache[container.id] = (
+                token_can_export
+                and visible_asset(db, container.id, user.id, Operation.EXPORT) is not None
+            )
+        member_override_ok = (
+            (occurrence.allowed_operations_json is None and occurrence.license_status == "unknown")
+            or db.scalar(select(CatalogOccurrence.id).where(
+                CatalogOccurrence.id == occurrence.id, occurrence_access(CatalogOccurrence, Operation.EXPORT),
+            )) is not None
+        )
+        can_export = container_export_cache[container.id] and member_override_ok
+        technical = json.loads(item.technical_json or "{}")
+        serialized.append({
+            "id": occurrence.id,
+            "member_key": occurrence.member_key,
+            "container_asset_id": container.id,
+            "container_title": container.title,
+            "container_relative_path": container.relative_path,
+            "library_id": library.id,
+            "library_name": library.name,
+            "kind": item.kind,
+            "format": item.format,
+            "size_bytes": technical.get("size_bytes"),
+            "applications": sorted(set(apps_by_item.get(item.id, ()))),
+            "confidence": technical.get("confidence"),
+            "evidence": technical.get("evidence"),
+            "can_request_export": can_export,
+            "export_url": f"/api/assets/{container.id}/exports" if can_export else None,
+        })
+    return serialized
+
+
 @router.get("")
 def list_assets(
     request: Request,
@@ -92,6 +141,7 @@ def list_assets(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=36, ge=1, le=120),
     group_photos: bool = Query(default=False),
+    include_components: bool = Query(default=False),
     user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
@@ -151,13 +201,54 @@ def list_assets(
                  if file["role"] in {"original", "camera_jpeg"} and file["primary_preview_url"]),
                 None,
             )
-    return {
+    payload = {
         "items": items,
         "total": result["total"],
         "page": result["page"],
         "page_size": result["page_size"],
         "total_pages": result["total_pages"],
         "facets": result["facets"],
+    }
+    if include_components:
+        comp_result = search_components(
+            db, q=q, library_id=library_id, folder=folder, kind=kind,
+            package_format=package_format, application=application,
+            page=page, page_size=page_size, viewer_id=user.id,
+        )
+        payload["components"] = _serialize_components(db, comp_result["rows"], user, request)
+        payload["component_total"] = comp_result["total"]
+    return payload
+
+
+@router.get("/components")
+def list_components(
+    request: Request,
+    q: str | None = Query(default=None),
+    library_id: str | None = Query(default=None),
+    folder: str | None = Query(default=None, max_length=1024),
+    kind: str | None = Query(default=None, max_length=48),
+    package_format: str | None = Query(default=None),
+    application: str | None = Query(default=None, max_length=96),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=36, ge=1, le=120),
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    try:
+        folder = normalize_relative_path(folder) if folder is not None else None
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=422, detail="Folder filter must be source-relative") from exc
+    result = search_components(
+        db, q=q, library_id=library_id, folder=folder, kind=kind,
+        package_format=package_format, application=application,
+        page=page, page_size=page_size, viewer_id=user.id,
+    )
+    return {
+        "items": _serialize_components(db, result["rows"], user, request),
+        "total": result["total"],
+        "page": result["page"],
+        "page_size": result["page_size"],
+        "total_pages": result["total_pages"],
     }
 
 
@@ -252,6 +343,41 @@ def _visible_detail(db: Session, asset: Asset, user: User, request: Request):
         if related:
             detail["photo_group"] = photo_group_detail(db, related.group_id, user, request)
             detail["photo_role"] = related.role
+    rels = db.scalars(
+        select(CatalogRelationship).where(
+            CatalogRelationship.decision == "accepted",
+            or_(
+                CatalogRelationship.method == "automatic",
+                CatalogRelationship.role.in_(("shared_texture", "proxy", "screenshot")),
+            ),
+            or_(CatalogRelationship.parent_id == asset.id, CatalogRelationship.occurrence_id == asset.id),
+        ).order_by(CatalogRelationship.role, CatalogRelationship.id)
+    ).all()
+    visible_rels: list[dict] = []
+    for rel in rels:
+        if not relationship_access(db, rel.id, user.id, Operation.SEARCH):
+            continue
+        direction = "outgoing" if rel.parent_id == asset.id else "incoming"
+        other_id = rel.occurrence_id if direction == "outgoing" else rel.parent_id
+        other = visible_asset(db, other_id, user.id, Operation.SEARCH)
+        if other is None:
+            continue
+        visible_rels.append({
+            "id": rel.id,
+            "direction": direction,
+            "role": rel.role,
+            "related_asset_id": other.id,
+            "related_title": other.title,
+            "related_format": other.package_format,
+            "evidence": rel.evidence,
+            "method": rel.method,
+            "confidence": rel.confidence,
+            "can_download": (
+                token_allows(request, Operation.DOWNLOAD)
+                and relationship_access(db, rel.id, user.id, Operation.DOWNLOAD)
+            ),
+        })
+    detail["relationships"] = visible_rels
     return detail
 
 

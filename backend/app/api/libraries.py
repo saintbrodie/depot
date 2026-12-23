@@ -23,7 +23,8 @@ from app.models.asset import Asset
 from app.models.job import BackgroundJob
 from app.models.library import Library, LibraryRelocationLog
 from app.models.user import User
-from app.services.automatic_discovery import AutomaticOptions
+from app.services.automatic_discovery import AutomaticDiscoveryHandler, AutomaticOptions
+from app.services.catalog import deduplicated_storage_bytes
 from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.discovery import describe_discovery
 from app.services.discovery_policy import (
@@ -100,11 +101,11 @@ def list_libraries(request: Request, user: User = Depends(require_search), db: S
 
 def _visible_library(db: Session, library: Library, user: User, request: Request):
     data = serialize_library(library)
-    count, size = db.execute(
-        select(func.count(Asset.id), func.coalesce(func.sum(Asset.total_size_bytes), 0))
+    rows = db.execute(
+        select(Asset.library_id, Asset.relative_path, Asset.total_size_bytes)
         .where(Asset.library_id == library.id, asset_access(user.id))
-    ).one()
-    data.update(asset_count=count, total_size_bytes=size)
+    ).all()
+    data.update(asset_count=len(rows), total_size_bytes=deduplicated_storage_bytes(rows))
     expose = (
         request_token(request) is None and token_allows(request, Operation.DOWNLOAD)
         and db.scalar(select(library_access(library.id, user.id, Operation.DOWNLOAD)))
@@ -309,6 +310,12 @@ def dry_run_library(
     if result.coverage.status in {"offline", "failed"}:
         raise HTTPException(status_code=503, detail="Unable to read the selected library.")
     report = describe_discovery(lib.root_path, result, started)
+    if lib.library_type == "automatic":
+        relationships = AutomaticDiscoveryHandler(override, body.max_items).group(result.assets).relationships
+    elif lib.library_type in {"photography", "mixed"}:
+        relationships = PhotographyHandler().group(result.assets).relationships
+    else:
+        relationships = ()
     return {
         "library_id": lib.id,
         "root_path": report.root_path,
@@ -328,7 +335,10 @@ def dry_run_library(
         "sample_assets": report.sample_assets,
         "coverage": asdict(result.coverage),
         "photo_relationships": [
-            asdict(link) for link in PhotographyHandler().group(result.assets).relationships[:100]
+            asdict(link) for link in relationships if link.method == "photography"
+        ][:100],
+        "relationships": [
+            asdict(link) for link in relationships[:100]
         ],
     }
 

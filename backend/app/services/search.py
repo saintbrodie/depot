@@ -5,17 +5,18 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import PurePosixPath
 from typing import Any, Protocol
 
 from sqlalchemy import and_, asc, case, column, desc, func, literal_column, or_, select, table, text, true
 from sqlalchemy.orm import Session
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
-from app.models.catalog import CatalogApplication, CatalogItem
+from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoFavorite, PhotoTag
 from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Tag
-from app.services.catalog_access import Operation, asset_access, library_access
+from app.services.catalog_access import Operation, asset_access, library_access, occurrence_access
 from app.services.photo_groups import photo_membership
 from app.services.photography import CAMERA_JPEGS, RAW_FORMATS
 
@@ -268,7 +269,7 @@ def search_assets(
             "items": items, "photo_group_ids": group_ids, "photo_group_matches": matches,
             "total": total, "page": page, "page_size": page_size,
             "total_pages": (total + page_size - 1) // page_size,
-            "facets": _compute_facets(db, viewer_id, group_photos=True) if include_facets else {},
+            "facets": _compute_facets(db, viewer_id, group_photos=True, library_id=library_id) if include_facets else {},
         }
 
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
@@ -307,7 +308,7 @@ def search_assets(
         "page": page,
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
-        "facets": _compute_facets(db, viewer_id) if include_facets else {},
+        "facets": _compute_facets(db, viewer_id, library_id=library_id) if include_facets else {},
     }
 
 
@@ -358,12 +359,92 @@ def _grouped_page(db, stmt, membership, sort, rank_map, page, page_size):
     return [assets[row.asset_id] for row in rows], ids, matches, total
 
 
-def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: bool = False) -> dict[str, Any]:
+def search_components(
+    db: Session,
+    *,
+    q: str | None = None,
+    library_id: str | None = None,
+    folder: str | None = None,
+    kind: str | None = None,
+    package_format: str | None = None,
+    application: str | None = None,
+    page: int = 1,
+    page_size: int = 36,
+    viewer_id: str | None = None,
+) -> dict[str, Any]:
+    """Search independently addressable archive components with container and member rights enforced."""
+    page = max(1, page)
+    page_size = max(1, min(120, page_size))
+
+    stmt = (
+        select(CatalogOccurrence, CatalogItem, Asset, Library)
+        .join(CatalogItem, CatalogItem.id == CatalogOccurrence.item_id)
+        .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+        .join(Library, Library.id == Asset.library_id)
+        .where(
+            CatalogOccurrence.member_key != "",
+            Asset.availability_status != "missing",
+        )
+    )
+    if viewer_id is not None:
+        stmt = stmt.where(
+            asset_access(viewer_id, Operation.SEARCH),
+            occurrence_access(CatalogOccurrence, Operation.SEARCH),
+        )
+    if library_id:
+        stmt = stmt.where(Asset.library_id == library_id)
+    if folder:
+        prefix = (folder.lower() if os.name == "nt" else folder) + "/"
+        relative = func.lower(Asset.relative_path) if os.name == "nt" else Asset.relative_path
+        stmt = stmt.where(func.substr(relative, 1, len(prefix)) == prefix)
+    if kind:
+        stmt = stmt.where(CatalogItem.kind == kind)
+    if package_format:
+        stmt = stmt.where(CatalogItem.format == package_format)
+    if application:
+        stmt = stmt.where(CatalogItem.id.in_(select(CatalogApplication.item_id).where(
+            CatalogApplication.application == application,
+        )))
+    if q and q.strip():
+        tokens = re.findall(r"[\w.+-]+", q.strip(), flags=re.UNICODE)[:12]
+        for tok in tokens:
+            pattern = f"%{tok.lower()}%"
+            stmt = stmt.where(or_(
+                func.lower(CatalogOccurrence.member_key).like(pattern),
+                func.lower(Asset.title).like(pattern),
+                func.lower(Asset.relative_path).like(pattern),
+                func.lower(CatalogItem.kind).like(pattern),
+                func.lower(CatalogItem.format).like(pattern),
+            ))
+
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    rows = db.execute(
+        stmt.order_by(asc(Asset.relative_path), asc(CatalogOccurrence.member_key), asc(CatalogOccurrence.id))
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return {
+        "rows": rows,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
+    }
+
+
+def _compute_facets(
+    db: Session,
+    viewer_id: str | None = None,
+    *,
+    group_photos: bool = False,
+    library_id: str | None = None,
+) -> dict[str, Any]:
     visible = asset_access(viewer_id) if viewer_id is not None else true()
+    scoped_visible = and_(visible, Asset.library_id == library_id) if library_id else visible
     visible_library = library_access(Library.id, viewer_id) if viewer_id is not None else true()
     category_counts = (
         select(Category.slug, Category.name, Category.color, func.count(Asset.id))
-        .outerjoin(Asset, and_(Asset.category_id == Category.id, visible))
+        .outerjoin(Asset, and_(Asset.category_id == Category.id, scoped_visible))
         .group_by(Category.id)
         .order_by(Category.sort_order, Category.name)
     )
@@ -374,7 +455,7 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
         .group_by(Library.id)
         .order_by(Library.name)
     )
-    facet_cards = select(Asset.id.label("asset_id"), Asset.id.label("card_id")).where(visible).subquery()
+    facet_cards = select(Asset.id.label("asset_id"), Asset.id.label("card_id")).where(scoped_visible).subquery()
     if group_photos and viewer_id is not None:
         membership = photo_membership(viewer_id).subquery()
         accepted = select(
@@ -383,7 +464,7 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
         cards = (
             select(Asset.id.label("asset_id"), func.coalesce(accepted.c.group_id, Asset.id).label("card_id"))
             .outerjoin(accepted, accepted.c.asset_id == Asset.id)
-            .where(visible, ~Asset.id.in_(select(CatalogItem.asset_id).where(
+            .where(scoped_visible, ~Asset.id.in_(select(CatalogItem.asset_id).where(
                 CatalogItem.kind == "photo_sidecar", CatalogItem.asset_id.is_not(None),
             )))
         ).subquery()
@@ -392,21 +473,28 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
         category_counts = category_counts.outerjoin(cards, cards.c.asset_id == Asset.id).with_only_columns(
             Category.slug, Category.name, Category.color, count,
         )
-        library_counts = library_counts.outerjoin(cards, cards.c.asset_id == Asset.id).with_only_columns(
-            Library.id, Library.name, Library.health_status, count,
+        all_cards = (
+            select(Asset.id.label("asset_id"), func.coalesce(accepted.c.group_id, Asset.id).label("card_id"))
+            .outerjoin(accepted, accepted.c.asset_id == Asset.id)
+            .where(visible, ~Asset.id.in_(select(CatalogItem.asset_id).where(
+                CatalogItem.kind == "photo_sidecar", CatalogItem.asset_id.is_not(None),
+            )))
+        ).subquery()
+        library_counts = library_counts.outerjoin(all_cards, all_cards.c.asset_id == Asset.id).with_only_columns(
+            Library.id, Library.name, Library.health_status, func.count(func.distinct(all_cards.c.card_id)),
         )
     cats = db.execute(category_counts).all()
 
     fmts = db.execute(
         select(Asset.package_format, func.count(Asset.id))
-        .where(visible)
+        .where(scoped_visible)
         .group_by(Asset.package_format)
         .order_by(desc(func.count(Asset.id)))
     ).all()
 
     pubs = db.execute(
         select(Asset.publisher, func.count(Asset.id))
-        .where(Asset.publisher.is_not(None), Asset.publisher != "", visible)
+        .where(Asset.publisher.is_not(None), Asset.publisher != "", scoped_visible)
         .group_by(Asset.publisher)
         .order_by(desc(func.count(Asset.id)))
         .limit(40)
@@ -418,17 +506,22 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
         select(Tag.slug, Tag.name, Tag.color, func.count(AssetTag.id))
         .join(AssetTag, AssetTag.tag_id == Tag.id)
         .join(Asset, Asset.id == AssetTag.asset_id)
-        .where(visible)
+        .where(scoped_visible)
         .group_by(Tag.id)
         .order_by(desc(func.count(AssetTag.id)), Tag.name)
         .limit(50)
     ).all()
     if group_photos and viewer_id is not None:
         membership = photo_membership(viewer_id).subquery()
+        visible_groups = (
+            select(membership.c.group_id)
+            .join(Asset, Asset.id == membership.c.asset_id)
+            .where(scoped_visible)
+        )
         shared_tags = db.execute(
             select(Tag.slug, Tag.name, Tag.color, func.count(func.distinct(PhotoTag.group_id)))
             .join(PhotoTag, PhotoTag.tag_id == Tag.id)
-            .where(PhotoTag.group_id.in_(select(membership.c.group_id)))
+            .where(PhotoTag.group_id.in_(visible_groups))
             .group_by(Tag.id)
         ).all()
         merged = {slug: (name, color, count) for slug, name, color, count in tags}
@@ -438,7 +531,7 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
 
     # Aggregate UE versions from JSON strings
     ver_counts: dict[str, int] = {}
-    for (vjson,) in db.execute(select(Asset.ue_versions_json).where(visible)).all():
+    for (vjson,) in db.execute(select(Asset.ue_versions_json).where(scoped_visible)).all():
         try:
             for v in json.loads(vjson or "[]"):
                 ver_counts[v] = ver_counts.get(v, 0) + 1
@@ -467,11 +560,28 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
     applications = db.execute(select(CatalogApplication.application, unique_cards)
                               .join(facet_cards, facet_cards.c.asset_id == CatalogApplication.item_id)
                               .group_by(CatalogApplication.application).order_by(CatalogApplication.application)).all()
+    folder_cards: dict[str, set[str]] = {}
+    for rel_path, card_id in db.execute(
+        select(Asset.relative_path, facet_cards.c.card_id)
+        .join(facet_cards, facet_cards.c.asset_id == Asset.id)
+    ).all():
+        if not rel_path:
+            continue
+        for parent in PurePosixPath(rel_path).parents:
+            prefix = parent.as_posix()
+            if prefix in ("", "."):
+                continue
+            folder_cards.setdefault(prefix, set()).add(card_id)
+    folders = [
+        {"value": prefix, "count": len(cards)}
+        for prefix, cards in sorted(folder_cards.items(), key=lambda item: item[0].casefold())[:100]
+    ]
     return {
         "categories": [{"slug": s, "name": n, "color": col, "count": c} for s, n, col, c in cats],
         "formats": formats,
         "kinds": [{"value": kind, "count": count} for kind, count in kinds],
         "applications": [{"value": name, "count": count} for name, count in applications],
+        "folders": folders,
         "publishers": [{"value": p, "count": c} for p, c in pubs],
         "libraries": [{"id": lid, "name": n, "health_status": hs, "count": c} for lid, n, hs, c in libs],
         "tags": [{"slug": s, "name": n, "color": col, "count": c} for s, n, col, c in tags],

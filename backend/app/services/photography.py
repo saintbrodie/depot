@@ -22,6 +22,7 @@ from typing import BinaryIO
 from PIL import Image, ImageOps, UnidentifiedImageError
 from PIL import __version__ as PILLOW_VERSION
 
+from app.config import get_settings
 from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.services.descriptors import slugify
 from app.services.discovery import DiscoveryTraversal, DiscoveredAsset, DiscoveredPreview, TraversalStopped
@@ -326,6 +327,8 @@ def _photo_metadata(path: Path, extension: str, size: int, limits: ResourceLimit
     if extension == "xmp":
         fields = _xmp_metadata(path, max_input)
         source, version = "XMP sidecar", "1"
+    elif not get_settings().optional_decoders_enabled:
+        return {"metadata_status": "decoder_unavailable", "preview_status": "decoder_unavailable", "provenance": {}}
     elif size > max_input:
         fields = {"metadata_status": "input_limit", "preview_status": "input_limit"}
     elif extension in RAW_FORMATS:
@@ -411,6 +414,8 @@ def render_photo_preview(
     limits = limits or ResourceLimits()
     extension = _extension(source)
     if extension not in PHOTO_FORMATS or extension == "xmp":
+        return None
+    if not get_settings().optional_decoders_enabled:
         return None
     try:
         source_info = source.lstat()
@@ -531,6 +536,13 @@ class PhotographyHandler(AssetHandler):
         capabilities = self.capabilities
         if extension == "xmp":
             capabilities = replace(capabilities, preview=Capability(CapabilityState.UNSUPPORTED, "XMP stores metadata"))
+        elif not get_settings().optional_decoders_enabled:
+            reason = "Optional image decoders disabled"
+            capabilities = replace(
+                capabilities,
+                metadata=Capability(CapabilityState.TOOL_MISSING, reason),
+                preview=Capability(CapabilityState.TOOL_MISSING, reason),
+            )
         elif extension in RAW_FORMATS:
             capabilities = replace(capabilities, preview=Capability(
                 CapabilityState.TOOL_MISSING, "Check for a supported embedded preview or an authorized companion",

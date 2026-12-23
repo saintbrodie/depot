@@ -1077,12 +1077,14 @@ def describe_discovery(
         for a in assets[:sample_limit]
     ]
 
+    from app.services.catalog import deduplicated_storage_bytes
+
     return DryRunReport(
         root_path=root_path,
         elapsed_ms=elapsed_ms,
         total_assets=len(assets),
         total_versions=sum(len(a.versions) for a in assets),
-        total_size_bytes=sum(a.total_size_bytes for a in assets),
+        total_size_bytes=deduplicated_storage_bytes(("", a.relative_path, a.total_size_bytes) for a in assets),
         category_counts=dict(cat_counts.most_common()),
         format_counts=dict(fmt_counts.most_common()),
         links_found=links_found,

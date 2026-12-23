@@ -11,24 +11,26 @@ import socket
 import threading
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_client_ip, require_admin, require_search, serialize_library, token_allows
 from app.config import get_settings
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset, AssetLink, AssetPreview
+from app.models.catalog import CatalogItem, CatalogOccurrence, CatalogRelationship
 from app.models.job import AppSetting, BackgroundJob, DownloadHistory
 from app.models.library import Library
 from app.models.taxonomy import AssetTag, Category, Tag
 from app.models.user import AuditLog, User
 from app.services.archives import clear_archive_cache, get_archive_cache_stats
+from app.services.catalog import deduplicated_storage_bytes
 from app.services.descriptors import slugify
 from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.jobs import enqueue_job
@@ -492,8 +494,12 @@ def merge_tags(
 
 @router.get("/dashboard")
 def get_dashboard(_admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    total_assets = db.scalar(select(func.count(Asset.id))) or 0
-    total_bytes = db.scalar(select(func.coalesce(func.sum(Asset.total_size_bytes), 0))) or 0
+    all_asset_rows = db.execute(select(Asset.library_id, Asset.relative_path, Asset.total_size_bytes, Asset.category_id)).all()
+    total_assets = len(all_asset_rows)
+    total_bytes = deduplicated_storage_bytes((lid, rel, sz) for lid, rel, sz, _ in all_asset_rows)
+    cat_entries: dict[str | None, list[tuple[str, str, int]]] = defaultdict(list)
+    for lid, rel, sz, cid in all_asset_rows:
+        cat_entries[cid].append((lid, rel, sz))
     with_desc = db.scalar(select(func.count(Asset.id)).where(Asset.description != "")) or 0
     with_pub = db.scalar(select(func.count(Asset.id)).where(Asset.publisher.is_not(None), Asset.publisher != "")) or 0
     with_preview_subq = select(AssetPreview.asset_id).where(AssetPreview.media_type == "image").distinct()
@@ -509,7 +515,7 @@ def get_dashboard(_admin: User = Depends(require_admin), db: Session = Depends(g
     ) or 0
 
     cat_rows = db.execute(
-        select(Category.name, Category.slug, Category.color, func.count(Asset.id), func.coalesce(func.sum(Asset.total_size_bytes), 0))
+        select(Category.id, Category.name, Category.slug, Category.color, func.count(Asset.id))
         .outerjoin(Asset, Asset.category_id == Category.id)
         .group_by(Category.id)
         .order_by(desc(func.count(Asset.id)))
@@ -544,8 +550,8 @@ def get_dashboard(_admin: User = Depends(require_admin), db: Session = Depends(g
         },
         "completeness": completeness,
         "categories": [
-            {"name": n, "slug": s, "color": c, "count": cnt, "size_bytes": sz}
-            for n, s, c, cnt, sz in cat_rows
+            {"name": n, "slug": s, "color": c, "count": cnt, "size_bytes": deduplicated_storage_bytes(cat_entries.get(cid, ()))}
+            for cid, n, s, c, cnt in cat_rows
         ],
         "formats": [{"format": f, "count": cnt} for f, cnt in fmt_rows],
         "libraries": [serialize_library(l) for l in libs],
@@ -804,6 +810,98 @@ def list_audit_logs(
             for r in rows
         ]
     }
+
+
+class RelationshipReviewRequest(BaseModel):
+    decision: Literal["accepted", "rejected"]
+
+
+@router.get("/relationships/review")
+def list_relationship_reviews(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    parent_asset = aliased(Asset)
+    child_asset = aliased(Asset)
+    visible_ids = select(Asset.id).where(asset_access(admin.id)).correlate(None)
+    rows = db.execute(
+        select(CatalogRelationship, parent_asset, child_asset)
+        .join(CatalogItem, CatalogItem.id == CatalogRelationship.parent_id)
+        .join(parent_asset, parent_asset.id == CatalogItem.asset_id)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogRelationship.occurrence_id)
+        .join(child_asset, child_asset.id == CatalogOccurrence.container_asset_id)
+        .where(
+            CatalogRelationship.method == "automatic",
+            CatalogRelationship.decision == "suggested",
+            CatalogOccurrence.member_key == "",
+            parent_asset.availability_status != "missing",
+            child_asset.availability_status != "missing",
+            parent_asset.id.in_(visible_ids),
+            child_asset.id.in_(visible_ids),
+            library_access(parent_asset.library_id, admin.id),
+            library_access(child_asset.library_id, admin.id),
+        )
+        .order_by(CatalogRelationship.id)
+    ).all()
+    return {
+        "items": [
+            {
+                "id": relation.id,
+                "parent_id": parent.id,
+                "parent_filename": parent.original_name,
+                "parent_path": parent.relative_path,
+                "child_id": child.id,
+                "child_filename": child.original_name,
+                "child_path": child.relative_path,
+                "role": relation.role,
+                "method": relation.method,
+                "confidence": relation.confidence,
+                "evidence": relation.evidence,
+            }
+            for relation, parent, child in rows
+        ]
+    }
+
+
+@router.post("/relationships/review/{relationship_id}")
+def review_catalog_relationship(
+    relationship_id: str,
+    body: RelationshipReviewRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    parent_asset = aliased(Asset)
+    child_asset = aliased(Asset)
+    visible_ids = select(Asset.id).where(asset_access(admin.id)).correlate(None)
+    row = db.execute(
+        select(CatalogRelationship, parent_asset, child_asset)
+        .join(CatalogItem, CatalogItem.id == CatalogRelationship.parent_id)
+        .join(parent_asset, parent_asset.id == CatalogItem.asset_id)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogRelationship.occurrence_id)
+        .join(child_asset, child_asset.id == CatalogOccurrence.container_asset_id)
+        .where(
+            CatalogRelationship.id == relationship_id,
+            CatalogRelationship.method == "automatic",
+            CatalogOccurrence.member_key == "",
+            parent_asset.id.in_(visible_ids),
+            child_asset.id.in_(visible_ids),
+        )
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Relationship review item not found")
+    relation, _parent, _child = row
+    if relation.decision != "suggested":
+        raise HTTPException(status_code=409, detail="Review item has already been resolved")
+    relation.decision = body.decision
+    relation.reviewed_by = admin.id
+    log_audit(
+        db,
+        "catalog_relationship_review",
+        "catalog_relationship",
+        relation.id,
+        user=admin,
+        details={"decision": body.decision, "evidence_revision": relation.evidence_revision},
+        ip_address=get_client_ip(request),
+    )
+    return {"id": relation.id, "decision": relation.decision}
 
 
 @router.get("/export")

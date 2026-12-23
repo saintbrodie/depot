@@ -20,7 +20,9 @@ from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
 from app.models.catalog import CatalogItem, CatalogScanCoverage
 from app.models.library import Library, LibraryRelocationLog
 from app.models.taxonomy import Category
-from app.services.catalog import sync_physical_item
+from app.services.catalog import (
+    deduplicated_storage_bytes, sync_catalog_relationships, sync_physical_item, sync_zip_member_items,
+)
 from app.services.discovery import DiscoveredAsset
 from app.services.handler_contracts import CoverageGap, DiscoveryRequest, ResourceLimits, ScanCoverage, ScanStatus
 from app.services.handlers import library_reader, observe_library
@@ -115,8 +117,17 @@ def _upsert_discovered_asset(
     now = _utcnow()
 
     if existing is not None:
+        photo_status_changed = False
+        if disc.handler_id == "photography":
+            prev_photo = json.loads(existing.technical_metadata_json or "{}").get("photography", {})
+            next_photo = disc.technical_metadata.get("photography", {})
+            photo_status_changed = (
+                prev_photo.get("preview_status") != next_photo.get("preview_status")
+                or prev_photo.get("metadata_status") != next_photo.get("metadata_status")
+            )
         unchanged = (
             not force
+            and not photo_status_changed
             and existing.content_fingerprint == disc.content_fingerprint
             and existing.availability_status == "available"
             and (coverage is None or coverage.covers(disc.relative_path))
@@ -125,6 +136,9 @@ def _upsert_discovered_asset(
             _sync_item_observation(db, library, existing, disc)
             if disc.handler_id == "photography":
                 _refresh_photo_preview(db, library, existing, disc)
+            if library.library_type == "automatic" and disc.handler_id == "automatic" and disc.package_format == "zip":
+                cfg = json.loads(library.discovery_config_json or "{}")
+                sync_zip_member_items(db, library, existing, allow_software=bool(cfg.get("allow_software", False)))
             return "skipped"
 
         overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
@@ -184,6 +198,9 @@ def _upsert_discovered_asset(
         outcome = "added"
 
     _sync_item_observation(db, library, asset, disc)
+    if library.library_type == "automatic" and disc.handler_id == "automatic" and disc.package_format == "zip":
+        cfg = json.loads(library.discovery_config_json or "{}")
+        sync_zip_member_items(db, library, asset, allow_software=bool(cfg.get("allow_software", False)))
 
     # Sync versions
     existing_vers = {v.relative_path: v for v in asset.versions}
@@ -293,7 +310,7 @@ def _sync_item_observation(db: Session, library: Library, asset: Asset, disc: Di
     data = disc.technical_metadata["photography"]
     sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id, applications=applications, capabilities={
         "cataloging": "available",
-        "metadata": "available" if data.get("provenance") else "unsupported",
+        "metadata": "available" if data.get("provenance") else data.get("metadata_status", "unsupported"),
         "preview": data["preview_status"],
         "native_export": "unsupported",
     })
@@ -442,18 +459,24 @@ def scan_library(
         elif a.relative_path in seen_rel_paths:
             _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
 
-    if coverage.can_reconcile and library.library_type in {"photography", "mixed", "automatic"}:
+    if coverage.can_reconcile and library.library_type == "automatic":
+        from app.services.automatic_discovery import AutomaticDiscoveryHandler
+
+        group = AutomaticDiscoveryHandler(override, None).group(tuple(discovered))
+        sync_photo_groups(db, library, group.relationships, coverage)
+        sync_catalog_relationships(db, library, group.relationships, coverage)
+    elif coverage.can_reconcile and library.library_type in {"photography", "mixed"}:
         group = PhotographyHandler().group(tuple(discovered))
         sync_photo_groups(db, library, group.relationships, coverage)
 
-    # Recompute rollup stats
+    # Recompute rollup stats without double-counting nested packages and members
     if coverage.can_reconcile:
         library.last_scan_at = _utcnow()
-    library.asset_count = db.scalar(select(func.count(Asset.id)).where(Asset.library_id == library.id)) or 0
-    library.total_size_bytes = (
-        db.scalar(select(func.coalesce(func.sum(Asset.total_size_bytes), 0)).where(Asset.library_id == library.id))
-        or 0
-    )
+    library_rows = db.execute(
+        select(Asset.library_id, Asset.relative_path, Asset.total_size_bytes).where(Asset.library_id == library.id)
+    ).all()
+    library.asset_count = len(library_rows)
+    library.total_size_bytes = deduplicated_storage_bytes(library_rows)
     _record_scan_coverage(db, library, coverage)
     db.commit()
 

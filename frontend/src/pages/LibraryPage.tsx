@@ -32,6 +32,7 @@ type FilterSectionKey =
   | 'formats'
   | 'kinds'
   | 'applications'
+  | 'folders'
   | 'collections'
   | 'publisher'
   | 'status'
@@ -55,6 +56,7 @@ interface LibraryPrefs {
   package_format?: string;
   kind?: string;
   application?: string;
+  folder?: string;
   publisher?: string;
   tags?: string;
   collection_id?: string;
@@ -108,6 +110,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     if (saved.package_format) next.set('package_format', saved.package_format);
     if (saved.kind) next.set('kind', saved.kind);
     if (saved.application) next.set('application', saved.application);
+    if (saved.folder) next.set('folder', saved.folder);
     if (saved.publisher) next.set('publisher', saved.publisher);
     if (saved.tags) next.set('tags', saved.tags);
     if (saved.collection_id) next.set('collection_id', saved.collection_id);
@@ -172,6 +175,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const pkgFormat = searchParams.get('package_format') || '';
   const assetKind = searchParams.get('kind') || '';
   const application = searchParams.get('application') || '';
+  const folder = searchParams.get('folder') || '';
   const publisher = searchParams.get('publisher') || '';
   const tagSlug = searchParams.get('tags') || '';
   const collectionId = searchParams.get('collection_id') || '';
@@ -185,6 +189,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     formats: Boolean(searchParams.get('package_format')),
     kinds: Boolean(searchParams.get('kind')),
     applications: Boolean(searchParams.get('application')),
+    folders: Boolean(searchParams.get('folder')),
     collections: Boolean(searchParams.get('collection_id')),
     publisher: Boolean(searchParams.get('publisher')),
     status: Boolean(searchParams.get('availability') || searchParams.get('has_preview')),
@@ -201,6 +206,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         formats: prev.formats || pendingRestoreParams.has('package_format'),
         kinds: prev.kinds || pendingRestoreParams.has('kind'),
         applications: prev.applications || pendingRestoreParams.has('application'),
+        folders: prev.folders || pendingRestoreParams.has('folder'),
         collections: prev.collections || pendingRestoreParams.has('collection_id'),
         publisher: prev.publisher || pendingRestoreParams.has('publisher'),
         status: prev.status || pendingRestoreParams.has('availability') || pendingRestoreParams.has('has_preview'),
@@ -228,6 +234,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       package_format: pkgFormat || undefined,
       kind: assetKind || undefined,
       application: application || undefined,
+      folder: folder || undefined,
       publisher: publisher || undefined,
       tags: tagSlug || undefined,
       collection_id: collectionId || undefined,
@@ -249,6 +256,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     pkgFormat,
     assetKind,
     application,
+    folder,
     publisher,
     tagSlug,
     collectionId,
@@ -319,6 +327,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       if (pkgFormat) params.set('package_format', pkgFormat);
       if (assetKind) params.set('kind', assetKind);
       if (application) params.set('application', application);
+      if (folder) params.set('folder', folder);
       if (publisher) params.set('publisher', publisher);
       if (tagSlug) params.set('tags', tagSlug);
       if (collectionId) params.set('collection_id', collectionId);
@@ -358,6 +367,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     pkgFormat,
     assetKind,
     application,
+    folder,
     publisher,
     tagSlug,
     collectionId,
@@ -450,6 +460,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     pkgFormat,
     assetKind,
     application,
+    folder,
     publisher,
     tagSlug,
     collectionId,
@@ -697,18 +708,21 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           {([
             { key: 'kinds', label: 'Asset kind', parameter: 'kind', value: assetKind, entries: facets?.kinds },
             { key: 'applications', label: 'Application', parameter: 'application', value: application, entries: facets?.applications },
+            { key: 'folders', label: 'Folders', parameter: 'folder', value: folder, entries: facets?.folders },
           ] as const).map(filter => filter.entries?.length ? (
             <div className="filter-section" key={filter.key}>
               <button type="button" className="filter-accordion-btn" aria-expanded={openSections[filter.key]}
                 onClick={() => toggleSection(filter.key)}>
-                <span>{filter.label}{filter.value ? ` · ${filter.value.replace(/[_-]/g, ' ')}` : ''}</span>
+                <span>{filter.label}{filter.value ? ` · ${filter.key === 'folders' ? filter.value : filter.value.replace(/[_-]/g, ' ')}` : ''}</span>
                 <ChevronDown size={14} style={{ transform: openSections[filter.key] ? 'rotate(0deg)' : 'rotate(-90deg)' }} />
               </button>
               {openSections[filter.key] && filter.entries.map(entry => (
                 <button key={entry.value} type="button" aria-pressed={filter.value === entry.value}
                   className={`filter-item ${filter.value === entry.value ? 'active' : ''}`}
                   onClick={() => updateParams({ shelf: null, [filter.parameter]: filter.value === entry.value ? null : entry.value })}>
-                  <span>{entry.value.replace(/[_-]/g, ' ')}</span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {filter.key === 'folders' ? entry.value : entry.value.replace(/[_-]/g, ' ')}
+                  </span>
                   <span className="filter-count">{entry.count}</span>
                 </button>
               ))}

@@ -167,6 +167,7 @@ export interface Facets {
   formats: { value: string; count: number }[];
   kinds?: { value: string; count: number }[];
   applications?: { value: string; count: number }[];
+  folders?: { value: string; count: number }[];
   publishers: { value: string; count: number }[];
   libraries: { id: string; name: string; health_status: string; count: number }[];
   tags: { slug: string; name: string; color: string; count: number }[];

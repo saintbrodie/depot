@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import posixpath
+import re
 import stat
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -19,12 +24,67 @@ from app.services.discovery import (
 )
 from app.services.folder_delivery import BundleError
 from app.services.handler_contracts import (
-    AssetHandler, DiscoveryRequest, DiscoveryResult, ReadOnlyLibrary, ScanStatus,
+    AssetHandler, DiscoveryRequest, DiscoveryResult, GroupResult, ReadOnlyLibrary, RelationshipObservation,
+    ScanStatus,
 )
-from app.services.photography import _photo_item
+from app.services.photography import PhotographyHandler, _photo_item
 from app.services.zip_members import inspect_zip
 
 _HEADER_LIMIT = 64 * 1024
+_MTL_MAP_DIRECTIVES = frozenset({
+    "map_kd", "map_ka", "map_ks", "map_ns", "map_d", "map_bump", "bump", "norm", "map_pr", "map_pm",
+})
+_PROXY_RE = re.compile(r"[ ._-]proxy(?:[ ._-]?\d+)?$", re.IGNORECASE)
+_SCREENSHOT_RE = re.compile(r"[ ._-](?:screenshot|preview|render|thumb(?:nail)?)(?:[ ._-]?\d+)?$", re.IGNORECASE)
+
+
+def _resolve_relative_ref(base_dir: str, reference: str) -> str | None:
+    cleaned = reference.strip()
+    if not cleaned or len(cleaned) > 1024 or ":" in cleaned or "\\" in cleaned or cleaned.startswith("/"):
+        return None
+    joined = f"{base_dir}/{cleaned}" if base_dir and base_dir != "." else cleaned
+    folded = posixpath.normpath(joined)
+    if folded in ("", ".") or folded.startswith("/") or folded == ".." or folded.startswith("../"):
+        return None
+    try:
+        return normalize_relative_path(folded) or None
+    except PathSecurityError:
+        return None
+
+
+def _extract_referenced_paths(relative: str, extension: str, sample: bytes, *, complete: bool) -> list[str]:
+    base_dir = PurePosixPath(relative).parent.as_posix()
+    candidates: list[str] = []
+    if extension == "gltf" and complete:
+        try:
+            data = json.loads(sample)
+        except (ValueError, UnicodeError, RecursionError):
+            return []
+        images = data.get("images") if isinstance(data, dict) else None
+        if isinstance(images, list):
+            for entry in images[:64]:
+                if isinstance(entry, dict) and isinstance(entry.get("uri"), str):
+                    uri = entry["uri"]
+                    if uri.startswith("data:") or "://" in uri:
+                        continue
+                    candidates.append(uri)
+    elif extension == "mtl":
+        text = sample.decode("utf-8", errors="replace")
+        for line in text.splitlines()[:512]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2 and parts[0].casefold() in _MTL_MAP_DIRECTIVES:
+                candidates.append(parts[-1])
+    resolved: set[str] = set()
+    for candidate in candidates:
+        target = _resolve_relative_ref(base_dir, candidate)
+        if target is not None:
+            resolved.add(target)
+        if len(resolved) >= 32:
+            break
+    return sorted(resolved)
 
 
 def _match_key(value: str) -> str:
@@ -122,15 +182,22 @@ def _classify_loose(
     if not stat.S_ISREG(info.st_mode):
         raise PathSecurityError("Source is no longer a regular file.")
     max_sample = min(_HEADER_LIMIT, request.limits.max_input_bytes or _HEADER_LIMIT)
-    # Only structured JSON needs a longer header. Other probes use signature bytes.
-    sample = reader.read_header(relative, max_sample if file_extension(path.name) == "json" else min(32, max_sample))
-    result = classify_file(path.name, sample, complete=len(sample) == info.st_size)
+    extension = file_extension(path.name)
+    # Only structured text formats need a longer header. Other probes use signature bytes.
+    needs_longer = extension in {"json", "gltf", "mtl"}
+    sample = reader.read_header(relative, max_sample if needs_longer else min(32, max_sample))
+    complete = len(sample) == info.st_size
+    result = classify_file(path.name, sample, complete=complete)
+    creative_info: dict[str, Any] = {
+        "kind": result.kind, "format": result.format, "applications": result.applications,
+        "confidence": result.confidence, "extension": extension[:64], "revision": "1",
+    }
+    referenced = _extract_referenced_paths(relative, extension, sample, complete=complete)
+    if referenced:
+        creative_info["referenced_paths"] = referenced
     classification = {
         "discovery_reason": result.evidence,
-        "creative": {
-            "kind": result.kind, "format": result.format, "applications": result.applications,
-            "confidence": result.confidence, "extension": file_extension(path.name)[:64], "revision": "1",
-        },
+        "creative": creative_info,
     }
     if result.format == file_extension(path.name):
         photo = _photo_item(path, relative, info, request.limits)
@@ -170,6 +237,83 @@ class AutomaticDiscoveryHandler(AssetHandler):
 
     def discover_one(self, reader: ReadOnlyLibrary, request: DiscoveryRequest, relative_path: str) -> DiscoveryResult:
         return self._scan(reader, request, normalize_relative_path(relative_path))
+
+    def group(
+        self, assets: tuple[DiscoveredAsset, ...], prior_links: tuple[RelationshipObservation, ...] = (),
+    ) -> GroupResult:
+        relationships = list(PhotographyHandler().group(assets, prior_links).relationships)
+        by_path = {_match_key(asset.relative_path): asset for asset in assets}
+        by_folder: dict[str, list[DiscoveredAsset]] = defaultdict(list)
+        for asset in assets:
+            by_folder[_match_key(PurePosixPath(asset.relative_path).parent.as_posix())].append(asset)
+
+        def _make_rel(
+            parent: DiscoveredAsset, child: DiscoveredAsset, role: str, evidence: str, confidence: float,
+        ) -> RelationshipObservation:
+            digest = hashlib.sha256("\0".join((
+                parent.relative_path, child.relative_path, role,
+                parent.content_fingerprint, child.content_fingerprint, evidence,
+            )).encode("utf-8")).hexdigest()
+            return RelationshipObservation(
+                parent_key=parent.relative_path, child_key=child.relative_path, role=role,
+                method="automatic", evidence=evidence, revision=digest,
+                confidence=confidence, decision="suggested",
+            )
+
+        for asset in assets:
+            refs = asset.technical_metadata.get("creative", {}).get("referenced_paths") or ()
+            for ref in refs:
+                target = by_path.get(_match_key(ref))
+                if target is None or target.relative_path == asset.relative_path:
+                    continue
+                if target.kind in {"image", "photo", "texture"}:
+                    relationships.append(_make_rel(
+                        asset, target, "shared_texture", f"Referenced by {asset.original_name}", 0.75,
+                    ))
+
+        def _stem_key(asset: DiscoveredAsset) -> str:
+            if asset.package_format in {"uproject", "uplugin", "vaultcache", "extracted_folder"}:
+                return PurePosixPath(asset.relative_path).name.casefold()
+            return PurePosixPath(asset.relative_path).stem.casefold()
+
+        for folder_assets in by_folder.values():
+            by_stem: dict[str, list[DiscoveredAsset]] = defaultdict(list)
+            for candidate in folder_assets:
+                if candidate.kind == "photo_sidecar":
+                    continue
+                stem = _stem_key(candidate)
+                if _PROXY_RE.search(stem) or _SCREENSHOT_RE.search(stem):
+                    continue
+                by_stem[stem].append(candidate)
+
+            for child in folder_assets:
+                stem = _stem_key(child)
+                if _PROXY_RE.search(stem):
+                    base = _PROXY_RE.sub("", stem)
+                    for parent in by_stem.get(base, ()):
+                        if parent.relative_path != child.relative_path:
+                            relationships.append(_make_rel(
+                                parent, child, "proxy",
+                                "Same folder and matching base name with proxy suffix", 0.5,
+                            ))
+                elif child.kind in {"image", "photo"} and _SCREENSHOT_RE.search(stem):
+                    base = _SCREENSHOT_RE.sub("", stem)
+                    for parent in by_stem.get(base, ()):
+                        if (
+                            parent.relative_path != child.relative_path
+                            and parent.kind not in {"photo_sidecar", "camera_original", "photo"}
+                        ):
+                            relationships.append(_make_rel(
+                                parent, child, "screenshot",
+                                "Same folder image with matching base name and preview/screenshot suffix", 0.5,
+                            ))
+
+        deduped = {
+            (rel.parent_key, rel.child_key, rel.role): rel for rel in relationships
+        }
+        return GroupResult(
+            assets, tuple(sorted(deduped.values(), key=lambda rel: (rel.parent_key, rel.child_key, rel.role))),
+        )
 
     def _scan(
         self, reader: ReadOnlyLibrary, request: DiscoveryRequest, target: str | None,

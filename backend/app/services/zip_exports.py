@@ -98,9 +98,23 @@ def _member_policies(db: Session, asset_id: str, operation: Operation):
         CatalogOccurrence.container_asset_id == asset_id, CatalogOccurrence.member_key != "",
     )
     known = {row.member_key: row for row in db.scalars(base)}
-    allowed = set(db.scalars(base.with_only_columns(CatalogOccurrence.member_key).where(
+    if not known:
+        return known, set()
+    if operation == Operation.SEARCH:
+        allowed = set(db.scalars(base.with_only_columns(CatalogOccurrence.member_key).where(
+            occurrence_access(CatalogOccurrence, operation),
+        )))
+        return known, allowed
+    # For EXPORT/DOWNLOAD, un-overridden L1 member rows inherit container rights;
+    # explicit member overrides must independently satisfy occurrence_access.
+    allowed = set()
+    for name, row in known.items():
+        if row.allowed_operations_json is None and row.license_status == "unknown":
+            allowed.add(name)
+    overridden = set(db.scalars(base.with_only_columns(CatalogOccurrence.member_key).where(
         occurrence_access(CatalogOccurrence, operation),
-    ))) if known else set()
+    )))
+    allowed.update(overridden)
     return known, allowed
 
 

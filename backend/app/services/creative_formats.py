@@ -101,13 +101,22 @@ def _signature(sample: bytes) -> str | None:
             b"avif": "avif", b"avis": "avif", b"heic": "heic", b"heix": "heic",
             b"qt  ": "mov", b"isom": "mp4", b"mp42": "mp4", b"M4A ": "m4a",
         }.get(sample[8:12])
+    if sample[:4] == b"FORM" and sample[8:12] in (b"AIFF", b"AIFC"):
+        return "aiff"
+    if sample[:4] == b"II*\x00" or sample[:4] == b"MM\x00*":
+        return "tif"
+    if sample[:2] == b"BM" and len(sample) >= 14 and sample[6:10] == b"\x00\x00\x00\x00":
+        return "bmp"
     signatures = (
         (b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpg"), (b"%PDF-", "pdf"),
         (b"\x37\x7a\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"),
         (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"BLENDER", "blend"),
         (b"glTF", "glb"), (b"#usda ", "usda"), (b"PXR-USDC", "usdc"),
-        (b"OTTO", "otf"), (b"wOFF", "woff"), (b"wOF2", "woff2"),
-        (b"fLaC", "flac"), (b"OggS", "ogg"), (b"DDS ", "dds"), (b"\x76\x2f\x31\x01", "exr"),
+        (b"Kaydara FBX Binary  \x00", "fbx"), (b"#?RADIANCE", "hdr"),
+        (b"OTTO", "otf"), (b"wOFF", "woff"), (b"wOF2", "woff2"), (b"ttcf", "ttc"),
+        (b"fLaC", "flac"), (b"OggS", "ogg"), (b"ID3", "mp3"),
+        (b"\x1a\x45\xdf\xa3", "mkv"), (b"\x1f\x8b", "gz"),
+        (b"DDS ", "dds"), (b"\x76\x2f\x31\x01", "exr"),
     )
     return next((format_name for header, format_name in signatures if sample.startswith(header)), None)
 
@@ -117,12 +126,20 @@ def classify_file(filename: str, sample: bytes, *, complete: bool = False) -> Cl
     if extension == "json" and complete and _workflow_json(sample):
         return Classification("json", "workflow", ("comfyui",), "workflow_structure", "high")
 
-    # A ZIP signature also fronts several document, scene and interchange containers.
+    # A ZIP, TIFF, Matroska or gzip signature also fronts several container formats.
     # Extension evidence keeps them separate until an adapter verifies their internals.
     observed = _signature(sample)
     if observed == "zip" and extension in {"pptx", "potx", "docx", "idml", "usdz", "mogrt", "drfx"}:
         observed = None
-    if observed == "jpg" and extension == "jpeg":
+    elif observed == "tif" and extension in {"tiff", "dng", "cr2", "nef", "arw", "orf", "rw2"}:
+        observed = extension
+    elif observed == "aiff" and extension == "aif":
+        observed = "aif"
+    elif observed == "mkv" and extension == "webm":
+        observed = "webm"
+    elif observed == "gz" and extension in {"tar.gz", "tgz", "unitypackage"}:
+        observed = extension
+    elif observed == "jpg" and extension == "jpeg":
         observed = "jpeg"
     if observed is not None:
         format_info = _FORMATS[observed]
