@@ -25,7 +25,7 @@ from app.api.photos import photo_group_detail
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
-from app.models.catalog import CatalogItem, CatalogOccurrence
+from app.models.catalog import CatalogItem, CatalogOccurrence, FolderDeliveryManifest
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoTag
 from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
@@ -33,6 +33,7 @@ from app.models.user import User
 from app.services.archives import get_or_build_manifest
 from app.services.catalog_access import Operation, asset_access, visible_asset
 from app.services.descriptors import slugify
+from app.services.folder_delivery import BundleError, resolve_folder_plan
 from app.services.jobs import enqueue_job
 from app.services.photo_groups import photo_membership
 from app.services.search import search_assets, sync_asset_fts
@@ -202,6 +203,13 @@ def _visible_detail(db: Session, asset: Asset, user: User, request: Request):
         show_previews=allowed(Operation.PREVIEW),
     )
     detail["download_url"] = f"/api/downloads/assets/{asset.id}" if download else None
+    if download and db.get(FolderDeliveryManifest, asset.id) is not None:
+        try:
+            resolve_folder_plan(db, asset.id, user.id)
+        except BundleError:
+            pass
+        else:
+            detail["component_bundle_url"] = f"/api/downloads/assets/{asset.id}/bundle"
     item = db.get(CatalogItem, asset.id)
     if item is not None:
         detail["catalog_kind"] = item.kind

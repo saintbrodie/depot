@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     compute_dir_sizes: bool = True
     dir_size_timeout_sec: float = Field(default=2.5, ge=0.2)
     max_manifest_entries: int = Field(default=2500, ge=100, le=20000)
+    folder_bundle_max_mib: int = Field(default=128, ge=1, le=1024)
+    folder_bundle_timeout_seconds: float = Field(default=30, gt=0, le=120)
 
     # Metadata enrichment
     enrich_enabled: bool = True

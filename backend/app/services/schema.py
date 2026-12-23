@@ -20,11 +20,13 @@ from app.core.path_guard import detect_windows_unc
 BASELINE = "0001_initial_schema"
 CATALOG_FOUNDATION = "0002_catalog_foundation"
 PHOTOGRAPHY = "0003_photo_groups"
+FOLDER_DELIVERY = "0004_folder_delivery"
 MIGRATIONS = PROJECT_ROOT / "backend" / "alembic"
 _SCHEMA_FILES = {
     BASELINE: "baseline_0001.sql",
     CATALOG_FOUNDATION: "catalog_0002.sql",
     PHOTOGRAPHY: "photography_0003.sql",
+    FOLDER_DELIVERY: "delivery_0004.sql",
 }
 
 

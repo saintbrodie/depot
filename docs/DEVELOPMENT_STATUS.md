@@ -1,6 +1,6 @@
 # Depot development status
 
-**M0–M3 passed the independent foundation review on synthetic fixtures.** Continue with M4 ordinary component delivery on `feature/universal-catalog`. The branch incorporates the discovery-first and local context plan at `e0acf94`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**M0–M3 passed independent review and M4 folder bundles are verified on synthetic fixtures.** Continue M4 with bounded ZIP member selection and private, restart-safe exports on `feature/universal-catalog`. The branch incorporates the discovery-first and local context plan at `e0acf94`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -29,7 +29,7 @@
 | M1 | Verified on fixtures | Migration and backup rehearsal, source-context permissions, typed handlers and regression suite passed. |
 | M2 | Verified on fixtures | Shared discovery paths, Unreal visual replay, interrupted scans and source integrity passed |
 | M3 | Verified on fixtures | Photography, RAW and XMP, group and file organization, reviewed links, desktop and narrow workflows |
-| M4 | Pending | Exact folder and archive membership, rights, export and cache behavior |
+| M4 | In progress | M4.1 and the ordinary folder half of M4.4 verified. ZIP extraction, private jobs and cache acceptance remain. |
 | M5 | Pending | Representative L1 inventory across all target families, automatic mixed discovery, safe unknown fallback and disorganized-library fixtures |
 | M6 | Pending | Operation-specific L2 visual and metadata checks, safe derivatives for diverse creative files |
 | M7 | Pending | Independent host controls, incremental local context, semantic/visual matching, exact duplicate evidence, review and outbound privacy |
@@ -46,6 +46,7 @@ Use one entry per operation and format. Follow the [state definitions](CAPABILIT
 | Unreal | L1 package discovery and existing downloads | Verified | Synthetic M0 and M2 parity | Later real-library checks |
 | Unreal companion images | L2 WebP thumbnail | Verified | Synthetic package cover and browser replay | Later real-library checks |
 | Existing directories | Whole-directory ZIP | Verified | Synthetic byte checks and junction exclusion | M4 selected membership and delivery limits |
+| Cataloged folder and physical members | Explicit payload and attribution ZIP | Verified | M4.1 and ordinary delivery scope in M4.4. Synthetic bytes, rights, required input failures and desktop/narrow download action. | Member cataloging beyond photography uses the M5 registry. Manifest approval is through REST. |
 | JPEG, PNG, WebP, TIFF and BMP | L1 catalog and L2 derivative preview | Verified | Independent format fixtures | Additional codecs and representative real libraries |
 | JPEG and DNG | L2 camera metadata and orientation | Verified | Synthetic EXIF JPEG and generated RGGB Bayer DNG | Additional real cameras and RAW containers |
 | DNG | L2 embedded JPEG preview | Verified | Embedded 8×6 JPEG produces an oriented 6×8 WebP while preserving 16×12 source dimensions | Additional real cameras and RAW containers |
@@ -77,6 +78,14 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - Next safe action and prerequisites. Update [the plan](IMPLEMENTATION_PLAN.md) and linked contracts when decisions change. A documentation update does not certify the application.
 
 ## Execution log
+
+### Approved folder bundles (2026-12-23)
+
+- **M4.1.** Administrators can approve an exact manifest by catalog ID. The manifest stores required relationship IDs and keeps a missing or revoked member from becoming an omitted ZIP entry. The route validates source paths and builds into bounded private scratch, verifies source revisions and repeats authorization before streaming. Only approved payload and attribution files enter the ZIP. Source files retain their original bytes and timestamps. The existing Unreal download route remains available.
+- **M4.4, ordinary folder delivery.** A download-only token retrieves the bundle. An export-only token cannot retrieve it. The details page offers the action only when its required members pass access checks. The acceptance fixture discovers the two map PNGs through the mixed photo pilot. It seeds the folder anchor and attribution record while broad cataloging remains pending.
+- **Migration.** `0004_folder_delivery` adds one manifest table. The isolated upgrade from `0003_photo_groups` ran twice, retained the earlier photo group and left the new table empty. Previous legacy, interrupted upgrade and backup checks ran through the new head. An initial run found that Windows reports different ctime values on a file descriptor and its path. The guarded comparison now uses matching file identity, size and write time on Windows and includes ctime on POSIX.
+- **Verification.** Node 20.20.2 `npm run build` passed. Python 3.12.13 `python -m pytest tests -v -ra` passed with **69 passed, zero skipped** and the existing Starlette warning. The suite checked missing inputs, member deletion and rights revoked after staging. Isolated Playwright 1.58.2 Chromium at 1440×900 and 390×844 rendered and downloaded the bundle from the detail page. Private synthetic captures are in `m4-folder-evidence`. Production was outside the run.
+- **Resume.** Implement the ZIP manifest and selective extraction path with independent export authorization, durable private status and revision-aware cache tests. Folder output currently streams from per-request scratch. Reusable results, reconnectable jobs and cache invalidation are still open under M4.3.
 
 ### Independent foundation review (2026-12-23)
 

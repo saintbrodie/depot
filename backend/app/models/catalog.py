@@ -88,6 +88,15 @@ class CatalogLibraryGrant(CatalogBase):
     operation: Mapped[str] = mapped_column(String(24), primary_key=True)
 
 
+class FolderDeliveryManifest(CatalogBase):
+    __tablename__ = "folder_delivery_manifests"
+
+    asset_id: Mapped[str] = mapped_column(ForeignKey(Asset.id, ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[str] = mapped_column(String(36))
+    # Required IDs remain in the manifest even if a relationship later disappears.
+    relationship_ids_json: Mapped[str] = mapped_column(Text)
+
+
 class CatalogLibraryPolicy(CatalogBase):
     __tablename__ = "catalog_library_policies"
 

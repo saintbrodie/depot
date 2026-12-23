@@ -5,16 +5,25 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
+from threading import BoundedSemaphore
 from urllib.parse import quote
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
+from starlette.types import Receive, Scope, Send
 
-from app.api.deps import get_client_ip, require_asset, require_download
+from app.api.deps import (
+    get_client_ip, get_current_user, get_optional_user, require_admin, require_asset,
+    require_download, require_operation,
+)
 from app.core.path_guard import PathSecurityError
 from app.core.security import log_audit
 from app.database import get_db
@@ -24,12 +33,31 @@ from app.models.library import Library
 from app.models.user import User
 from app.services.archives import build_cached_zip_for_directory, get_compression_semaphore
 from app.services.catalog_access import Operation, asset_access
+from app.services.folder_delivery import (
+    MAX_MEMBERS, BundleError, approve_folder_manifest, resolve_folder_plan, stage_folder_bundle,
+)
 from app.services.handlers import library_reader
 from app.services.schema import CatalogSchemaError
 
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
 
 STREAM_CHUNK = 1024 * 1024  # 1 MiB
+_folder_bundle_slots = BoundedSemaphore(2)
+
+
+class FolderManifestRequest(BaseModel):
+    payload_ids: list[UUID] = Field(min_length=1, max_length=MAX_MEMBERS)
+    attribution_ids: list[UUID] = Field(default_factory=list, max_length=MAX_MEMBERS)
+
+
+class BundleResponse(StreamingResponse):
+    close: Callable[[], None]
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.close()
 
 
 def attachment_header(filename: str) -> str:
@@ -48,6 +76,80 @@ def _stream_file_range(file_path: Path, start: int, end: int):
                 break
             remaining -= len(chunk)
             yield chunk
+
+
+@router.put("/assets/{asset_id}/bundle-manifest")
+def approve_asset_bundle(
+    asset_id: str,
+    body: FolderManifestRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    require_operation(request, Operation.SEARCH)
+    asset = require_asset(db, asset_id, admin)
+    count = len(body.payload_ids) + len(body.attribution_ids)
+    members = {str(member_id): "delivery_payload" for member_id in body.payload_ids}
+    members.update({str(member_id): "delivery_attribution" for member_id in body.attribution_ids})
+    if count > MAX_MEMBERS or count != len(members):
+        raise HTTPException(status_code=422, detail="Bundle requires distinct members within the allowed count")
+    try:
+        manifest = approve_folder_manifest(db, asset, admin.id, members)
+        log_audit(db, "folder_bundle_approved", "asset", asset.id, user=admin,
+                  details={"revision": manifest.revision, "member_count": len(members)}, ip_address=get_client_ip(request))
+    except BundleError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    except (OSError, PathSecurityError, CatalogSchemaError) as exc:
+        raise HTTPException(status_code=409, detail="Bundle source or required input is unavailable") from exc
+    return {"revision": manifest.revision, "member_count": len(members)}
+
+
+@router.get("/assets/{asset_id}/bundle")
+def download_approved_bundle(
+    asset_id: str,
+    request: Request,
+    user: User = Depends(require_download),
+    db: Session = Depends(get_db),
+):
+    if not _folder_bundle_slots.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Folder bundle capacity is in use", headers={"Retry-After": "2"})
+    output = None
+    preserve_stream = False
+
+    def release():
+        if output is not None:
+            output.close()
+        _folder_bundle_slots.release()
+
+    try:
+        user_id = user.id
+        plan = resolve_folder_plan(db, asset_id, user_id)
+        output = stage_folder_bundle(plan)
+        # End the initial snapshot and check current credentials and source policy before serving bytes.
+        db.rollback()
+        refreshed = get_current_user(request, db, get_optional_user(request, db))
+        require_operation(request, Operation.DOWNLOAD)
+        if refreshed.id != user_id or resolve_folder_plan(db, asset_id, user_id) != plan:
+            raise BundleError("Bundle changed during delivery")
+        size = os.fstat(output.fileno()).st_size
+        log_audit(db, "folder_bundle_download", "asset", asset_id, user=refreshed,
+                  details={"revision": plan.revision, "size": size}, ip_address=get_client_ip(request))
+        response = BundleResponse(
+            iter(lambda: output.read(STREAM_CHUNK), b""), media_type="application/zip",
+            headers={
+                "Content-Disposition": attachment_header(f"{Path(plan.directory).name}-components.zip"),
+                "Content-Length": str(size),
+                "Cache-Control": "private, no-store",
+            },
+        )
+        response.close = release
+        preserve_stream = True
+        return response
+    except BundleError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    finally:
+        if not preserve_stream:
+            release()
 
 
 @router.get("/assets/{asset_id}")

@@ -156,6 +156,7 @@ export interface AssetDetail extends AssetSummary {
   handler_id?: string;
   photo_role?: PhotoFile['role'];
   download_url?: string | null;
+  component_bundle_url?: string;
 }
 
 export interface Facets {

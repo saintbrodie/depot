@@ -115,7 +115,7 @@ def test_legacy_upgrade_is_repeatable_and_recovers_offline_catalog(catalog, vers
         saved.backup(copy)
     assert _protected_rows(restored) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.PHOTOGRAPHY,)]
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.FOLDER_DELIVERY,)]
         assert db.execute("SELECT id, asset_id, handler_id FROM catalog_items").fetchall() == [
             ("asset-1", "asset-1", "unreal"),
         ]
@@ -156,7 +156,7 @@ def test_photography_upgrade_keeps_foundation_policy_records(catalog):
     _migrate()
     assert _protected_rows(catalog) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.PHOTOGRAPHY,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.FOLDER_DELIVERY,)
         assert db.execute("SELECT owner, allowed_operations_json FROM catalog_occurrences").fetchone() == (
             "Fixture owner", '["search","preview"]',
         )
@@ -164,6 +164,24 @@ def test_photography_upgrade_keeps_foundation_policy_records(catalog):
             ("library-1", "artist", "search"),
         ]
         assert db.execute("SELECT * FROM photo_groups").fetchall() == []
+
+
+def test_folder_delivery_upgrade_keeps_existing_photo_groups(catalog):
+    _legacy(catalog, True)
+    with closing(sqlite3.connect(catalog)) as db, db:
+        for filename in ("catalog_0002.sql", "photography_0003.sql"):
+            db.executescript((schema.MIGRATIONS / filename).read_text(encoding="utf-8"))
+        _insert(db, "catalog_items", id="photo-group", library_id="library-1", kind="photograph",
+                format="photo_group", handler_id="photography", handler_revision="1")
+        _insert(db, "photo_groups", id="photo-group", library_id="library-1", capture_key="capture", folder="Photos")
+        db.execute("UPDATE alembic_version SET version_num = ?", (schema.PHOTOGRAPHY,))
+    before = _protected_rows(catalog)
+    _migrate()
+    _migrate()
+    assert _protected_rows(catalog) == before
+    with closing(sqlite3.connect(catalog)) as db:
+        assert db.execute("SELECT id, capture_key FROM photo_groups").fetchall() == [("photo-group", "capture")]
+        assert db.execute("SELECT * FROM folder_delivery_manifests").fetchall() == []
 
 
 @pytest.mark.parametrize("problem", ["drift", "newer", "partial"])
@@ -190,7 +208,7 @@ def test_interrupted_upgrade_rolls_back_before_successful_retry(catalog, monkeyp
 
     def fail_after_migration(connection, revision):
         real_verify(connection, revision)
-        if phase == "backfill" and revision == schema.PHOTOGRAPHY:
+        if phase == "backfill" and revision == schema.FOLDER_DELIVERY:
             raise InterruptedError("before committing the backfill")
 
     from sqlalchemy import event

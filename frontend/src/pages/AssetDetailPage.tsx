@@ -671,6 +671,11 @@ export const AssetDetailPage: React.FC = () => {
             {(!photo || !asset.photo_group) && <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }}>
               <h2 style={sectionHeadingStyle}>Downloads</h2>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {asset.component_bundle_url && (
+                  <a href={asset.component_bundle_url} className="btn">
+                    <Download size={14} /> Download approved components
+                  </a>
+                )}
                 {photo && asset.download_url && (
                   <a href={asset.download_url} className="btn btn-primary">
                     <Download size={14} /> Download {asset.original_name}
