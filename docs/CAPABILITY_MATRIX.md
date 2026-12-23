@@ -23,18 +23,41 @@ This table defines planned coverage, not a certification of the current build. E
 | Unreal Engine | Existing packs, versions, VaultCache, .uproject, .uplugin, .uasset and multipart sources | Retain descriptor, store, local and embedded previews and UE version filters | Native object export deferred |
 | Photos and finished images | .jpg, .jpeg, .png, .webp, .bmp, .tif, .tiff, .heic, .avif | Bounded orientation-aware thumbnails, original dimensions and available EXIF, IPTC and color information | No native project operation required |
 | Camera originals and sidecars | .cr2, .cr3, .nef, .arw, .dng, .raf, .orf, .rw2 and .xmp | Available camera, lens, capture and exposure fields, embedded preview or verified companion or optional decoder | Native RAW development deferred |
-| Generic files, mixed folders and archives | Loose files, folders, .zip, .7z, .rar and known split sets | Size, bounded manifest, companion images, availability and explicit truncation | Ordinary delivery via M4 |
+| Generic files, mixed folders and archives | Automatic per-item discovery, loose files, folders, .zip, .7z, .rar, known split sets and unknown regular files | Size, bounded manifest, companion images, availability and explicit truncation; no implicit Unreal assignment | Ordinary delivery via M4 |
 | Unity | .unitypackage, .unity, .prefab and project structure | Readable manifest and companion art | Native extraction deferred |
 | Blender and general 3D | .blend, .fbx, .obj, .mtl, .gltf, .glb, .usd, .usda, .usdc, .usdz, .abc, .stl | Local glTF/GLB interaction, available mesh details, optional isolated Blender rendering | Scene object export deferred |
 | Stock footage and video | .mov, .mp4, .mxf, .mkv, .avi, .webm and image sequences | Codec, duration, frame rate, dimensions, posters, contact sheets and optional proxies | Timeline export deferred |
 | Music, audio and sound effects | .wav, .aif, .aiff, .flac, .mp3, .ogg, .m4a | Channels, sample rate, duration, waveform and playback | No stem separation required |
 | Textures, materials and HDRIs | Map sets, .exr, .hdr, .tga, .dds and ordinary images in material context | Map roles, set previews, dimensions and tone-mapped previews | Native shader export deferred |
 | After Effects, Premiere Pro and motion graphics | .aep, .aepx, .aet, .prproj, .mogrt and .prfpset | Safe readable metadata and companion media | Composition or sequence export deferred |
-| Photoshop, Illustrator and design | .psd, .psb, .ai, .eps, .svg, .indd and .idml | Safe composite, rasterized or companion previews, no active content | Layer or vector export deferred |
+| Photoshop, Illustrator and design | .psd, .psb, .ai, .eps, .svg, .indd and .idml, plus raster logo/graphic variants | Safe composite, rasterized or companion previews, dimensions where available, no active content | Layer or vector export deferred |
 | Substance 3D | .sbs, .sbsar and .spp | Companion renders and available material information | Graph export deferred |
 | DaVinci Resolve and Fusion | .drp, .dra, .drt, .comp, .setting and .drfx | Companion stills, clips and safely readable project details | Timeline or node export deferred |
 | Fonts | .otf, .ttf, .ttc, .woff and .woff2 | Family, style and locally rendered glyph samples where licensing allows | No native export required |
 | LUTs, presets and templates | .cube, .3dl, .look, .ffx, .abr and application-specific presets | Safe text headers, sample transforms and companion media | Native conversion deferred |
+
+Additional target families for disorganized creative drives (M5 inventory, M6 independently verified previews where safe):
+
+| Family and representative files | L1 catalog target | L2 target where supported | L3 initial disposition |
+| --- | --- | --- | --- |
+| Office/reference documents and templates | .ppt, .pptx, .potx, .pdf, .docx, .txt and other explicitly supported document formats | Safely extracted titles, page or slide counts, bounded text/thumbnail when supported; no macros or active content | Editing/export deferred |
+| Creative actions and brushes | .atn, .abr, .asl and other identified preset formats | Safe headers, names and companion artwork | Native install/export deferred |
+| AI workflows | .json with positively identified ComfyUI workflow structure or generic JSON otherwise | Safe bounded node/type metadata, companion image; never execute workflow or custom nodes | Execution out of scope |
+| Creative plugins, tools and installers | Explicitly permitted .dll, .exe, .msi, .app bundles and plugin archives; unknown binaries catalog as inert if permitted | Metadata only, safe manifest where supported; no loading, invoking or installing | Execution out of scope |
+
+## Cross-cutting discovery targets
+
+These are planned capabilities, distinct from claiming a decoder or a supported proprietary operation. Each requires its own fixture and evidence entry.
+
+| Capability | Required milestone and evidence |
+| --- | --- |
+| Automatic mixed discovery and generic fallback | M5.4: one heterogeneous, disorganized root; format evidence, explicit exclusions, safe package boundaries, full visible inventory without inference |
+| Virtual classification and folder context | M5.5: independent facets, weak directory hints, stable IDs, manual corrections, no source changes |
+| Rich previews and context-safe derivatives | M6.4: safe representative visual/document/audio previews and explicit unavailable status |
+| Local retrieval evidence and visual/semantic matching | M7.6–M7.7: local model and modality verification, refresh, provenance, rights, no hidden repeated processing; distinguish exact duplicates from similarities |
+| Smart collections, folder browsing, health, bulk catalog actions | M8.5: authorization, owner visibility, current counts, no source writes |
+| Compact human/agent shared retrieval, progressive detail | M8.6: bounded context API and MCP, compatibility, budget and scope checks |
+| Retrieval quality and context-efficiency | M9.5: measured relevance, bytes/tokens, latency and model/cache work on a representative fixture; no fixed savings assumption |
 
 ## Evidence model
 

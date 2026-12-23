@@ -1,6 +1,6 @@
 # Depot development status
 
-**M0–M3 are verified on synthetic fixtures and ready for foundation review.** The development branch is `feature/universal-catalog` from `a3827a1`. Begin M4 only after that review. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**M0–M3 are verified on synthetic fixtures and ready for foundation review.** The development branch is `feature/universal-catalog` from `a3827a1`. Begin M4 only after that review. The approved discovery-first and local context expansion is now planned in M5–M9; do not interpret this documentation change as implementation or verification. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -30,11 +30,11 @@
 | M2 | Verified on fixtures | Shared discovery paths, Unreal visual replay, interrupted scans and source integrity passed |
 | M3 | Verified on fixtures | Photography, RAW and XMP, group and file organization, reviewed links, desktop and narrow workflows |
 | M4 | Awaiting foundation review | Exact folder and archive membership, rights, export and cache behavior |
-| M5 | Pending | Representative L1 inventory across all target families |
-| M6 | Pending | Operation-specific L2 visual and metadata checks |
-| M7 | Pending | Independent host controls, ranking, review and outbound privacy |
-| M8 | Pending | Universal UI, scopes, seven tools and LAN client evidence |
-| M9 | Pending | Recovery, performance, private real-library verification and final limitations |
+| M5 | Pending | Representative L1 inventory across all target families, automatic mixed discovery, safe unknown fallback and disorganized-library fixtures |
+| M6 | Pending | Operation-specific L2 visual and metadata checks, safe derivatives for diverse creative files |
+| M7 | Pending | Independent host controls, incremental local context, semantic/visual matching, exact duplicate evidence, review and outbound privacy |
+| M8 | Pending | Folder/catalog UI, smart collections, health, bulk corrections, compact agent context, scopes, seven legacy tools and LAN client evidence |
+| M9 | Pending | Recovery, performance, private real-library verification, relevance and context-efficiency measurements, final limitations |
 | S1 | Deferred | Optional native integration per named format after ordinary delivery and broad coverage |
 
 ## Capability and evidence ledger
@@ -54,6 +54,17 @@ Use one entry per operation and format. Follow the [state definitions](CAPABILIT
 | XMP | L1 sidecar association and L2 allowlisted metadata | Verified | Synthetic sidecar, revision refresh, parser rejection and original bytes | Additional representative XMP producers |
 | ZIP | Selective archive extraction | Planned | Manifest listing only observed | M4.2–M4.4 |
 | Proprietary projects | L3 native extraction | Deferred | Outside initial release | S1 per supported adapter |
+| Mixed creative roots | Automatic discovery and generic L1 fallback | Planned | Existing mixed pilot verifies Unreal and photo only | M5.4–M5.5 broad registry, policy, messy-share tests |
+| Design and documents | Safe bounded L2 previews and metadata | Planned | No format-specific evidence yet | M6.4 |
+| Local intelligence | Incremental retrieval evidence, semantic/visual and exact duplicate matching | Planned | Existing photo metadata is not AI evidence | M7.6–M7.7 |
+| Human discovery | Folder view, smart collections, scoped health and bulk corrections | Planned | No recorded acceptance run | M8.5 |
+| Agent discovery | Compact authorized context API/MCP and progressive detail | Planned | Legacy MCP is not context-pack verification | M8.6, M9.5 |
+
+## Product direction amendment (2026-12-23)
+
+The approved goal is discovery across disorganized, heterogeneous creative storage for humans and agents. Libraries represent storage and authorization roots; automatic mixed discovery becomes the new-connection default after M5 verification. Specialized detection stays optional; never silently reclassify existing sources or trigger broad scans. Use synthetic messy-share fixtures, not real organizational names or private assets. Preserve precise ordinary delivery in M4 before expanding coverage.
+
+M5–M9 now include the acceptance IDs M5.4–M5.5, M6.4, M7.6–M7.7, M8.5–M8.6 and M9.5. The local-model pipeline builds reusable retrieval evidence and bounded context for agents while keyword search works independently. Smart collections, health, duplicates, virtual classification and progressive retrieval are planned features. Actual usage reduction and semantic relevance must be measured. The architecture contracts specify permission, provenance, review, scope/budget, local-only inference and migration safeguards. This is a documentation-only change; no implementation, tests, inference, production migration or real library validation occurred in this amendment. Previous execution evidence stays unchanged.
 
 ## Update after every execution slice
 

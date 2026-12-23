@@ -1,8 +1,8 @@
 # Depot implementation plan
 
-**Start here.** This is the approved execution handover for extending the existing Depot application. The first action is M0, an isolated baseline. The review of local commit `a3827a1` was static. No build, migration, live scan or production validation is implied by this plan.
+**Start here.** This is the approved execution handover for extending the existing Depot application. M0 through M3 have recorded synthetic fixture evidence; the current resume point is the foundation review followed by M4. This plan includes the expanded discovery and context-building direction. It is not evidence of implementation or production validation; consult the status ledger.
 
-Artists, production teams and authorized agents such as MisoMaker should be able to find, preview and retrieve assets across creative libraries. Keep the current Unreal integration fully functional. Broaden format coverage before building native project exporters.
+**Product goal:** Turn disorganized shared storage into an intelligent, searchable creative asset library without moving or modifying a single source file. Artists, production teams and authorized agents such as MisoMaker should find, understand, compare and retrieve assets they already have. A useful catalog must tolerate inconsistent directories, obscure filenames, multiple creative applications, loose files and packages in the same root. Keep Unreal fully functional. Broaden format coverage before native project exporters.
 
 ## Reading order and authority
 
@@ -19,12 +19,16 @@ These documents govern the expansion. [Architecture](ARCHITECTURE.md), [API](API
 - Start with synthetic fixtures. Never recursively scan the network asset root automatically. Use only explicitly selected library subdirectories for real checks. A broad parent or inferred sibling is outside the selection. Missing access is not evidence of deletion.
 - Preserve the production database and existing IDs, metadata, user organization and Unreal behavior. Use additive, tested migrations. Do not run development or rehearsal commands against production.
 - No embedded scripts or untrusted plugins during indexing, rendering or export. Limit work and resource use. Missing tools reduce available capabilities without hiding the asset.
-- Default to private processing. A configured LAN inference host may receive approved inputs. Keep public marketplace enrichment separate. Never commit credentials, private paths, host settings, artist files, production records or unsanitized logs and screenshots.
+- Default to private processing. A configured LAN inference host may receive approved inputs. Use low-cost local models to precompute retrieval context; no automatic frontier-model or public inference calls, and no silent external fallback. Keep public marketplace enrichment separate. Never commit credentials, private paths, host settings, artist files, production records or unsanitized logs and screenshots.
 - Preserve current branding, logo, visual system, saved searches and compatible API/MCP clients. Broaden the wording and show Unreal fields only where relevant.
 
 ## Decisions that drive the work
 
 **Model a source separately from its content.** A file, an archive member, a logical group and a version have different jobs. Shared content can relate projects without sharing permissions. A hash or filename never transfers ownership, licensing, provenance, tags or access. Check source rights on every use.
+
+**Make discovery automatic by default.** A library is an explicitly selected physical root and access boundary, not a mandatory content class. New connections default to automatic mixed discovery once verified in M5. Provide an optional specialized hint and administrator subtree overrides to preserve package behavior; never require staff to split a mixed directory. Preserve existing connections and their IDs and do not silently alter their discovery policies. Unknown regular files remain cataloged with a generic kind when eligible; explicitly excluded files and unsafe paths stay out. Folder names inform classification but never establish format, ownership, rights or group membership.
+
+**Organize the catalog instead of the filesystem.** Independently track format, asset kind, compatible applications, descriptive categories, tags, source and relationships. Provide directory browsing alongside facet and natural-language search. Support reusable saved filter collections, duplicate/similar-item discovery, review suggestions, scoped library-health views and bulk catalog-only corrections. Categories are virtual and can span directories and libraries. No change to originals, no automatic merges or source substitution.
 
 **Group confidently and review uncertainty.** Apply clear relationships automatically. Keep uncertain candidates searchable on their own, outside proposed downloads, pending review. Preserve manual decisions across scans. Make independently usable components searchable and individually retrievable.
 
@@ -32,9 +36,9 @@ These documents govern the expansion. [Architecture](ARCHITECTURE.md), [API](API
 
 **Deliver useful coverage early.** Catalog proprietary projects even when parsing or previewing them is unavailable. Deliver complete, authorized downloads of ordinary files, groups, folders and members of supported archives first. Generate derivatives on demand, cache them outside the source and invalidate stale output. Native component extraction from proprietary projects is optional and deferred beyond initial completion.
 
-**Let search work independently of inference.** Keep keyword search available. After provider enablement, automatically update text and visual embeddings for changed eligible inputs. Run vision analysis immediately, on a schedule or manually. Require human approval for suggested tags, descriptions and categories. Track their origins and never overwrite manual work.
+**Build discovery context locally, asynchronously and incrementally.** Make deterministic inventory and keyword search useful before inference finishes. After provider enablement, use local/LAN embeddings, bounded image/video previews, local vision descriptions and local LLM normalization to build revisioned retrieval evidence. Run vision analysis immediately, on a schedule or manually. Keep suggestions separate from confirmed metadata; human approval is required for changes to shared descriptions, tags and categories. An explicit administrator policy may permit labeled, unreviewed machine observations as retrieval-only evidence, not authoritative metadata. Track language/model/provider, input revision, confidence or unavailable reason, and evidence. Never overwrite human decisions; no repeated processing of unchanged eligible inputs.
 
-**Serve clients through Depot.** Extend authenticated REST and MCP over the LAN. MisoMaker needs no database connection or share access. Authorize search, previews, downloads, exports and administration separately. Preserve the existing seven MCP tools and established clients under the compatibility rules in the contracts.
+**Serve humans and agents from the same intelligence.** Extend authenticated REST and MCP over the LAN. MisoMaker needs no database connection or share access. Offer a bounded context search result containing top relevant assets, stable IDs, terse descriptions, match explanations, technical compatibility, rights and available actions, with optional authorized previews and related assets on demand. A frontier model should plan and select from compact evidence instead of rebuilding inventory, scanning shares or describing every thumbnail. Local retrieval is not a guarantee of lower tokens or better quality: measure both in M9. Authorize search, previews, downloads, exports and administration separately. Preserve the existing seven MCP tools and established clients under the compatibility rules in the contracts.
 
 ## Execution order
 
@@ -42,10 +46,10 @@ These documents govern the expansion. [Architecture](ARCHITECTURE.md), [API](API
 | --- | --- | --- |
 | Baseline and architecture | M0 | Reproducible build, tests, visual baseline, safe development branch and audit evidence |
 | Universal foundation | M1, M2 | Rehearsed additive schema, shared contracts, unchanged Unreal behavior and outage-safe discovery |
-| Photography and broad coverage | M3, M4, M5, M6 | Photographic workflow, reliable component delivery, broad catalog coverage and bounded previews |
-| Local AI | M7 | Independent inference hosts, incremental embeddings, hybrid search and reviewed suggestions |
-| Interface and agent integration | M8 | Cross-library UI and authenticated LAN workflows, including compatibility and negative tests |
-| Readiness | M9 | Recovery, performance, real-library and end-to-end evidence with explicit limitations |
+| Photography and broad coverage | M3, M4, M5, M6 | Photographic workflow, reliable component delivery, automatic mixed-library inventory with generic fallback, broad format coverage and bounded previews |
+| Local AI | M7 | Independent inference hosts, incremental evidence and embeddings, local context generation, hybrid/visual search, duplicate and variant suggestions |
+| Interface and agent integration | M8 | Folder and intelligent search, smart collections, health and review UI, compact authorized agent context and authenticated LAN workflows |
+| Readiness | M9 | Recovery, performance, real-library and end-to-end evidence, retrieval quality and context-efficiency benchmarks with explicit limitations |
 | Optional specialists | S1 per format | Native project export only when feasible, separately verified and explicitly scheduled |
 
 Authorization, safety checks and tests ship with each relevant change. M8 validates the complete client experience. Never wait until M8 to protect a new endpoint. Keep S1 outside the initial release gate.
