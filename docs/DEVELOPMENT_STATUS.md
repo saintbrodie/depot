@@ -1,6 +1,6 @@
 # Depot development status
 
-**M0–M4 are verified for the recorded synthetic workflows.** Continue M5 with an explicitly selected Automatic source, broad L1 format evidence and the disorganized-share fixture on `feature/universal-catalog`. The branch incorporates the discovery-first and local context plan at `e0acf94`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**M0–M4 are verified for the recorded synthetic workflows. M5 opt-in Automatic inventory is implemented and fixture-verified.** Continue M5 with the policy preview and confirmation flow, specialized hints, and broader format and relationship acceptance before changing new-connection defaults. The branch incorporates the discovery-first and local context plan at `e0acf94`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -30,7 +30,7 @@
 | M2 | Verified on fixtures | Shared discovery paths, Unreal visual replay, interrupted scans and source integrity passed |
 | M3 | Verified on fixtures | Photography, RAW and XMP, group and file organization, reviewed links, desktop and narrow workflows |
 | M4 | Verified on fixtures | Exact, authorized folder bundles and standalone ZIP selection. Private ZIP job and cache acceptance. |
-| M5 | Pending | Representative L1 inventory across all target families, automatic mixed discovery, safe unknown fallback and disorganized-library fixtures |
+| M5 | In progress | Opt-in Automatic inventory, evidence, unknown fallback, folder constraints, kind/application facets, rescan and relocation verified on the initial fixture. Complete policy changes, specialized hints, relationship cases and remaining format rows. |
 | M6 | Pending | Operation-specific L2 visual and metadata checks, safe derivatives for diverse creative files |
 | M7 | Pending | Independent host controls, incremental local context, semantic/visual matching, exact duplicate evidence, review and outbound privacy |
 | M8 | Pending | Folder/catalog UI, smart collections, health, bulk corrections, compact agent context, scopes, seven legacy tools and LAN client evidence |
@@ -56,7 +56,11 @@ Use one entry per operation and format. Follow the [state definitions](CAPABILIT
 | Standalone ZIP with stored or deflated entries | Selective archive extraction | Verified | M4.2–M4.4 synthetic files and two-width browser replay. Explicit source export grant and known license required. | Representative real archives and M8 LAN/MCP delivery integration |
 | Split, encrypted and ZIP64 central directories, RAR and 7z | Selective archive extraction | Unsupported | Current selected-delivery reader accepts bounded, single-volume classic ZIP. Existing whole-source delivery remains available where authorized. | Verify each additional reader before advertising it |
 | Proprietary projects | L3 native extraction | Deferred | Outside initial release | S1 per supported adapter |
-| Mixed creative roots | Automatic discovery and generic L1 fallback | Planned | Existing mixed pilot verifies Unreal and photo only | M5.4–M5.5 broad registry, policy, messy-share tests |
+| Mixed creative roots | Opt-in Automatic discovery and generic L1 fallback | Verified on fixtures | Stable IDs, excluded paths, independently usable items, authorized classification and keyword filters, and Unreal descriptor/archive evidence on the initial messy share | Policy preview and confirmation, specialized hints, broader operation evidence and default switch |
+| PDF, PSD, PSB, Blender, WAV, DDS and OpenType fixture headers | L1 identification from signatures | Verified on fixtures | Synthetic signatures and evidence. A PDF signature overrode a misleading JPEG extension. | Representative real files and format-specific L2 |
+| SVG, POTX, MOGRT, MXF and MSI/DLL fixtures | L1 tentative extension inventory | Verified on fixtures | Synthetic files, explicit software opt-in, and continued catalog visibility with unsupported previews | Decoder and compatibility evidence, application-specific L2 |
+| Unity, After Effects, Premiere, Substance, Resolve, DNG, LUT and brush fixture names | L1 tentative extension mapping | Implemented | Parameterized classifier assertions for one representative extension per row in `test_automatic_catalog.py` | Per-format representative scans and operation-level verification |
+| JSON and supported workflow structure | L1 local data/workflow distinction | Verified on fixtures | Bounded JSON, matching node/link structure and ordinary JSON in one root | Representative workflow schemas and independently verified L2 |
 | Design and documents | Safe bounded L2 previews and metadata | Planned | No format-specific evidence yet | M6.4 |
 | Local intelligence | Incremental retrieval evidence, semantic/visual and exact duplicate matching | Planned | Existing photo metadata is not AI evidence | M7.6–M7.7 |
 | Human discovery | Folder view, smart collections, scoped health and bulk corrections | Planned | No recorded acceptance run | M8.5 |
@@ -79,6 +83,14 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - Next safe action and prerequisites. Update [the plan](IMPLEMENTATION_PLAN.md) and linked contracts when decisions change. A documentation update does not certify the application.
 
 ## Execution log
+
+### Opt-in Automatic inventory (2026-12-23)
+
+- **M5.1, initial M5.4–M5.5.** Automatic inventories eligible loose files alongside corroborated Unreal packages through the shared observation entry points. A bounded format signature outranks the filename. Extension-only classification stays tentative. Unknown files retain source identity and original download. A generic ZIP with Unreal-style wording stayed generic. A ZIP with a matching project and Content layout and a directory with a corroborated project descriptor were both recognized. No software, embedded workflow or project was executed.
+- **Catalog and scope.** New Automatic connections can set source-relative exclusions and opt into inert software inventory. The fixture checked dry-run isolation, stable rescans, targeted reindex, relocation, unsafe link exclusion, unchanged source bytes and write times, and a preserved manual category. It also checked distinct IDs for the same basename and bytes, independently authorized kind and application facets, and no results or facet values from a denied library. Ordinary keyword search and retrieval ran with AI and outbound HTTP disabled.
+- **Verification.** Python 3.12.13 and pytest 8.4.2 ran `python -m pytest tests -v -ra` with **94 passed, zero skipped** and the existing Starlette dependency warning. The Node 20.20.2 production frontend build passed. The new mode uses existing additive catalog fields and the connection configuration. It requires no schema revision or migration of pre-existing library modes.
+- **Visual.** Chromium and Playwright 1.58.2 exercised new Automatic connection setup, exclusions, dry-run counts, the scan and both gallery filters at 1440×900 and 390×844. The initial narrow run exposed a filter drawer close button obscured by the wrapped navigation. The repaired drawer closed successfully and showed the filtered result. Both final widths passed without page errors or horizontal overflow. Private captures and logs are in `m5-automatic-evidence`.
+- **Resume.** Keep Automatic opt-in. Implement the explicit policy preview, compatibility and confirmation flow before allowing updates to existing Automatic exclusions or conversion of a legacy connection. Then verify specialized hints and subtree overrides, additional real format coverage, proposed variants, accurate nested totals and M5.3 decoder independence. Proceed to M6 only after the remaining M5 checks pass.
 
 ### Selected ZIP components and private jobs (2026-12-23)
 

@@ -43,6 +43,8 @@ export const StorageLibrariesPage: React.FC = () => {
   const [newUnc, setNewUnc] = useState('');
   const [newCron, setNewCron] = useState('');
   const [newConc, setNewConc] = useState(4);
+  const [newExclusions, setNewExclusions] = useState('');
+  const [newAllowSoftware, setNewAllowSoftware] = useState(false);
 
   const [editTarget, setEditTarget] = useState<Library | null>(null);
   const [editName, setEditName] = useState('');
@@ -56,6 +58,8 @@ export const StorageLibrariesPage: React.FC = () => {
 
   const [dryRunReport, setDryRunReport] = useState<any | null>(null);
   const [dryRunBusy, setDryRunBusy] = useState(false);
+  const automaticReport = libraries.some(library =>
+    library.id === dryRunReport?.library_id && library.library_type === 'automatic');
 
   const [relocateTarget, setRelocateTarget] = useState<Library | null>(null);
   const [relocPath, setRelocPath] = useState('');
@@ -239,6 +243,10 @@ export const StorageLibrariesPage: React.FC = () => {
           enabled: true,
           scan_schedule_cron: newCron || null,
           scan_concurrency: newConc,
+          discovery_config: newType === 'automatic' ? {
+            exclude_paths: newExclusions.split(/\r?\n/).map(path => path.trim()).filter(Boolean),
+            allow_software: newAllowSoftware,
+          } : undefined,
         }),
       });
       setAddOpen(false);
@@ -246,6 +254,8 @@ export const StorageLibrariesPage: React.FC = () => {
       setNewRoot('');
       setNewUnc('');
       setNewCron('');
+      setNewExclusions('');
+      setNewAllowSoftware(false);
       load();
       notify('Library connection created (read-only)', 'success');
     } catch (err: any) {
@@ -581,8 +591,9 @@ export const StorageLibrariesPage: React.FC = () => {
             <input id="add-lib-name" className="input" placeholder="e.g. Stock Footage or Textures" value={newName} onChange={(e) => setNewName(e.target.value)} required />
           </div>
           <div className="field">
-            <label htmlFor="add-lib-type">Asset Type</label>
+            <label htmlFor="add-lib-type">Discovery mode</label>
             <select id="add-lib-type" className="select" value={newType} onChange={(e) => setNewType(e.target.value)}>
+              <option value="automatic">Automatic mixed discovery</option>
               <option value="unreal">Unreal Engine</option>
               <option value="photography">Photography &amp; Images</option>
               <option value="mixed">Mixed Assets</option>
@@ -594,6 +605,20 @@ export const StorageLibrariesPage: React.FC = () => {
               <option value="other">Other</option>
             </select>
           </div>
+          {newType === 'automatic' && (
+            <>
+              <div className="field">
+                <label htmlFor="add-lib-exclusions">Excluded paths</label>
+                <textarea id="add-lib-exclusions" className="textarea mono" rows={2}
+                  placeholder="One source-relative path per line" value={newExclusions}
+                  onChange={event => setNewExclusions(event.target.value)} />
+              </div>
+              <label>
+                <input type="checkbox" checked={newAllowSoftware}
+                  onChange={event => setNewAllowSoftware(event.target.checked)} /> Include installers and plugins in inventory
+              </label>
+            </>
+          )}
           <div className="field">
             <label htmlFor="add-lib-root">Root Path (Local drive, mapped drive, or UNC share)</label>
             <input id="add-lib-root" className="input mono" placeholder="e.g. D:\Assets\Textures or \\server\share\Assets\Textures" value={newRoot} onChange={(e) => setNewRoot(e.target.value)} required />
@@ -646,8 +671,10 @@ export const StorageLibrariesPage: React.FC = () => {
             <input id="edit-lib-name" className="input" value={editName} onChange={(e) => setEditName(e.target.value)} required />
           </div>
           <div className="field">
-            <label htmlFor="edit-lib-type">Asset Type</label>
-            <select id="edit-lib-type" className="select" value={editType} onChange={(e) => setEditType(e.target.value)}>
+            <label htmlFor="edit-lib-type">Discovery mode</label>
+            <select id="edit-lib-type" className="select" value={editType} disabled={editTarget?.library_type === 'automatic'}
+              onChange={(e) => setEditType(e.target.value)}>
+              {editType === 'automatic' && <option value="automatic">Automatic mixed discovery</option>}
               <option value="unreal">Unreal Engine</option>
               <option value="photography">Photography &amp; Images</option>
               <option value="mixed">Mixed Assets</option>
@@ -727,11 +754,19 @@ export const StorageLibrariesPage: React.FC = () => {
                 <div className="kpi-label">Versions Detected</div>
                 <div className="kpi-value">{dryRunReport.total_versions}</div>
               </div>
-              <div className="kpi-card">
-                <div className="kpi-label">Marketplace Links</div>
-                <div className="kpi-value">{dryRunReport.links_found}</div>
-                <div className="kpi-sub">{dryRunReport.suspected_dead_links} suspected dead</div>
-              </div>
+              {automaticReport ? (
+                <div className="kpi-card">
+                  <div className="kpi-label">Excluded Paths</div>
+                  <div className="kpi-value">{dryRunReport.coverage?.exclusions?.length ?? 0}</div>
+                  <div className="kpi-sub">{dryRunReport.coverage?.status} coverage</div>
+                </div>
+              ) : (
+                <div className="kpi-card">
+                  <div className="kpi-label">Marketplace Links</div>
+                  <div className="kpi-value">{dryRunReport.links_found}</div>
+                  <div className="kpi-sub">{dryRunReport.suspected_dead_links} suspected dead</div>
+                </div>
+              )}
               <div className="kpi-card">
                 <div className="kpi-label">Local Previews / Descriptors</div>
                 <div className="kpi-value">{dryRunReport.assets_with_local_previews}</div>
@@ -744,7 +779,7 @@ export const StorageLibrariesPage: React.FC = () => {
                 <thead>
                   <tr>
                     <th>Asset</th>
-                    <th>Category</th>
+                    <th>{automaticReport ? 'Asset kind' : 'Category'}</th>
                     <th>Format</th>
                     <th>UE</th>
                     <th>Versions</th>
@@ -757,9 +792,9 @@ export const StorageLibrariesPage: React.FC = () => {
                       <td>
                         <div style={{ fontWeight: 600 }}>{a.title}</div>
                         <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{a.relative_path}</div>
-                        {a.reason && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{a.reason}</div>}
+                        {a.reason && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{a.reason.replace(/_/g, ' ')}</div>}
                       </td>
-                      <td><span className="badge badge-neutral">{a.category}</span></td>
+                      <td><span className="badge badge-neutral">{automaticReport ? a.kind?.replace(/_/g, ' ') : a.category}</span></td>
                       <td>{a.package_format}</td>
                       <td className="mono" style={{ fontSize: 11 }}>{(a.ue_versions || []).join(', ')}</td>
                       <td className="mono">{a.version_count}</td>

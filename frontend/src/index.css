@@ -1449,11 +1449,19 @@ a:focus-visible {
   .filter-sidebar {
     position: fixed;
     left: 0;
-    top: var(--topbar-h);
+    top: 0;
     bottom: 0;
-    z-index: 35;
+    z-index: 50;
     box-shadow: var(--shadow-popover);
     max-width: min(var(--sidebar-w), 85vw);
+    max-height: none;
+  }
+  .filter-sidebar-header {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--bg-surface);
+    padding-block: 8px;
   }
   .brand-sub {
     display: none;

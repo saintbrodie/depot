@@ -279,11 +279,19 @@ def _upsert_discovered_asset(
 
 
 def _sync_item_observation(db: Session, library: Library, asset: Asset, disc: DiscoveredAsset) -> None:
+    applications = disc.applications if library.library_type == "automatic" else None
+    if disc.handler_id == "automatic":
+        sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
+                           applications=applications, capabilities={
+                               "cataloging": "available", "metadata": "unsupported",
+                               "preview": "unsupported", "native_export": "unsupported",
+                           })
+        return
     if disc.handler_id != "photography":
-        sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id)
+        sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id, applications=applications)
         return
     data = disc.technical_metadata["photography"]
-    sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id, capabilities={
+    sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id, applications=applications, capabilities={
         "cataloging": "available",
         "metadata": "available" if data.get("provenance") else "unsupported",
         "preview": data["preview_status"],
@@ -434,7 +442,7 @@ def scan_library(
         elif a.relative_path in seen_rel_paths:
             _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
 
-    if coverage.can_reconcile and library.library_type in {"photography", "mixed"}:
+    if coverage.can_reconcile and library.library_type in {"photography", "mixed", "automatic"}:
         group = PhotographyHandler().group(tuple(discovered))
         sync_photo_groups(db, library, group.relationships, coverage)
 

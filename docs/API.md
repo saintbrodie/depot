@@ -62,6 +62,8 @@ Folder manifest approval accepts `payload_ids` and optional `attribution_ids`. S
 
 ZIP exports accept `member_ids` from the same standalone archive and the optional `zip-members` profile. The ZIP must pass bounded directory and member validation. Recognized license and attribution files in the selected members' directory ancestry are included. Request and job endpoints require `export`, a known source license and explicit source permission. Downloads require both `export` and `download`. A bearer job belongs to the exact token that requested it. Signed-in browser jobs belong to the requesting user. Poll results include `ready`, `failed`, `cancelled` or `expired`. The download revalidates the source, grants and cache lifetime.
 
+To create an opt-in Automatic connection, send `library_type: "automatic"` with optional `discovery_config.exclude_paths` and `discovery_config.allow_software`. Exclusions are source-relative. Software inventory is disabled by default. Dry run shows recognized formats, classified kinds, exclusions and coverage before a full index scan. Changing an existing connection to or from Automatic and changing its exclusions require the planned policy review workflow. Existing connection defaults are preserved. Asset search accepts additional `kind`, `application` and source-relative `folder` constraints. The search response includes authorized kind and application facets, with grouped-card counts when photo grouping is enabled.
+
 | Method and path | Behavior |
 | --- | --- |
 | `GET /api/photos/{id}` | Read a visible photograph group, its authorized files and shared organization |

@@ -21,6 +21,7 @@ from app.models.asset import Asset
 from app.models.job import BackgroundJob
 from app.models.library import Library, LibraryRelocationLog
 from app.models.user import User
+from app.services.automatic_discovery import AutomaticOptions
 from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.discovery import describe_discovery
 from app.services.handler_contracts import DiscoveryRequest
@@ -136,11 +137,13 @@ def create_library(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
+    kind = body.library_type.strip()
+    config = _validated_discovery_config(kind, body.discovery_config)
     _validate_source_root(body.root_path, body.unc_path)
     access = check_library_accessibility(body.root_path)
     lib = Library(
         name=body.name.strip(),
-        library_type=body.library_type.strip(),
+        library_type=kind,
         root_path=body.root_path.strip(),
         unc_path=(body.unc_path or "").strip() or access.resolved_unc,
         access_mode="read_only",
@@ -150,7 +153,7 @@ def create_library(
         last_error=access.error,
         scan_schedule_cron=(body.scan_schedule_cron or "").strip() or None,
         scan_concurrency=body.scan_concurrency,
-        discovery_config_json=json.dumps(body.discovery_config),
+        discovery_config_json=json.dumps(config),
     )
     db.add(lib)
     db.commit()
@@ -178,10 +181,18 @@ def update_library(
     lib = db.get(Library, library_id)
     if lib is None:
         raise HTTPException(status_code=404, detail="Library not found")
+    kind = body.library_type.strip() if body.library_type is not None else lib.library_type
+    if kind != lib.library_type and "automatic" in (kind, lib.library_type):
+        raise HTTPException(status_code=409, detail="Changing an existing connection to or from Automatic requires a policy preview.")
+    if body.discovery_config is not None and kind == "automatic":
+        existing = _validated_discovery_config(kind, json.loads(lib.discovery_config_json or "{}"))
+        candidate = _validated_discovery_config(kind, body.discovery_config)
+        if AutomaticOptions.from_config(existing) != AutomaticOptions.from_config(candidate):
+            raise HTTPException(status_code=409, detail="Changing Automatic exclusions requires a policy preview.")
     if body.name is not None:
         lib.name = body.name.strip()
     if body.library_type is not None:
-        lib.library_type = body.library_type.strip()
+        lib.library_type = kind
     if body.unc_path is not None:
         _validate_source_root(lib.root_path, body.unc_path)
         lib.unc_path = body.unc_path.strip() or None
@@ -192,7 +203,7 @@ def update_library(
     if body.scan_concurrency is not None:
         lib.scan_concurrency = body.scan_concurrency
     if body.discovery_config is not None:
-        lib.discovery_config_json = json.dumps(body.discovery_config)
+        lib.discovery_config_json = json.dumps(_validated_discovery_config(kind, body.discovery_config))
     db.commit()
     db.refresh(lib)
     log_audit(db, "library_update", "library", lib.id, user=admin, ip_address=get_client_ip(request))
@@ -316,6 +327,16 @@ def _validate_source_root(root: str, unc: str | None = None) -> None:
                 library_reader("", source)
     except (OSError, PathSecurityError, CatalogSchemaError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validated_discovery_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
+    if kind != "automatic":
+        return config
+    try:
+        options = AutomaticOptions.from_config(config)
+    except (PathSecurityError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {**config, "exclude_paths": list(options.exclude_paths), "allow_software": options.allow_software}
 
 
 @router.post("/{library_id}/scan")

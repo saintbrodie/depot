@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Protocol
 
@@ -10,7 +11,7 @@ from sqlalchemy import and_, asc, case, column, desc, func, literal_column, or_,
 from sqlalchemy.orm import Session
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
-from app.models.catalog import CatalogItem
+from app.models.catalog import CatalogApplication, CatalogItem
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoFavorite, PhotoTag
 from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Tag
@@ -63,6 +64,7 @@ def sync_asset_fts(db: Session, asset_id: str) -> None:
     ).all()
 
     tech = json.loads(asset.technical_metadata_json or "{}")
+    creative = tech.get("creative", {})
     tech_parts = [
         " ".join(json.loads(asset.ue_versions_json or "[]")),
         asset.package_format,
@@ -70,6 +72,8 @@ def sync_asset_fts(db: Session, asset_id: str) -> None:
         str(tech.get("marketplace_category") or ""),
         " ".join(tech.get("marketplace_tags") or []),
         " ".join(tech.get("modules") or []),
+        creative.get("kind", ""),
+        " ".join(creative.get("applications", [])),
     ]
 
     db.execute(
@@ -123,6 +127,9 @@ def search_assets(
     publisher: str | None = None,
     ue_version: str | None = None,
     package_format: str | None = None,
+    kind: str | None = None,
+    application: str | None = None,
+    folder: str | None = None,
     min_size: int | None = None,
     max_size: int | None = None,
     collection_id: str | None = None,
@@ -150,6 +157,16 @@ def search_assets(
     membership = photo_membership(viewer_id).subquery() if viewer_id is not None and group_photos else None
     if library_id:
         conditions.append(Asset.library_id == library_id)
+    if kind:
+        conditions.append(Asset.id.in_(select(CatalogItem.asset_id).where(CatalogItem.kind == kind)))
+    if application:
+        conditions.append(Asset.id.in_(select(CatalogApplication.item_id).where(
+            CatalogApplication.application == application,
+        )))
+    if folder:
+        prefix = (folder.lower() if os.name == "nt" else folder) + "/"
+        relative = func.lower(Asset.relative_path) if os.name == "nt" else Asset.relative_path
+        conditions.append(func.substr(relative, 1, len(prefix)) == prefix)
     if category_slug:
         cat = db.scalar(select(Category).where(Category.slug == category_slug))
         if cat:
@@ -357,6 +374,7 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
         .group_by(Library.id)
         .order_by(Library.name)
     )
+    facet_cards = select(Asset.id.label("asset_id"), Asset.id.label("card_id")).where(visible).subquery()
     if group_photos and viewer_id is not None:
         membership = photo_membership(viewer_id).subquery()
         accepted = select(
@@ -370,6 +388,7 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
             )))
         ).subquery()
         count = func.count(func.distinct(cards.c.card_id))
+        facet_cards = cards
         category_counts = category_counts.outerjoin(cards, cards.c.asset_id == Asset.id).with_only_columns(
             Category.slug, Category.name, Category.color, count,
         )
@@ -441,9 +460,18 @@ def _compute_facets(db: Session, viewer_id: str | None = None, *, group_photos: 
     formats = [{"value": f, "count": c} for f, c in fmts]
     if group_photos and (raw_count := sum(count for fmt, count in fmts if fmt in RAW_FORMATS)):
         formats.insert(0, {"value": "raw", "count": raw_count})
+    unique_cards = func.count(func.distinct(facet_cards.c.card_id))
+    kinds = db.execute(select(CatalogItem.kind, unique_cards)
+                       .join(facet_cards, facet_cards.c.asset_id == CatalogItem.asset_id)
+                       .group_by(CatalogItem.kind).order_by(CatalogItem.kind)).all()
+    applications = db.execute(select(CatalogApplication.application, unique_cards)
+                              .join(facet_cards, facet_cards.c.asset_id == CatalogApplication.item_id)
+                              .group_by(CatalogApplication.application).order_by(CatalogApplication.application)).all()
     return {
         "categories": [{"slug": s, "name": n, "color": col, "count": c} for s, n, col, c in cats],
         "formats": formats,
+        "kinds": [{"value": kind, "count": count} for kind, count in kinds],
+        "applications": [{"value": name, "count": count} for name, count in applications],
         "publishers": [{"value": p, "count": c} for p, c in pubs],
         "libraries": [{"id": lid, "name": n, "health_status": hs, "count": c} for lid, n, hs, c in libs],
         "tags": [{"slug": s, "name": n, "color": col, "count": c} for s, n, col, c in tags],

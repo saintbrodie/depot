@@ -624,6 +624,15 @@ export const AssetDetailPage: React.FC = () => {
             <div style={{ color: 'var(--text-secondary)', fontSize: 13, marginBottom: 14, overflowWrap: 'anywhere' }}>
               {asset.publisher ? `By ${asset.publisher}` : asset.original_name}
             </div>
+            {asset.handler_id === 'automatic' && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 14 }}>
+                {asset.catalog_kind && <span className="badge badge-neutral">{asset.catalog_kind.replace(/_/g, ' ')}</span>}
+                <span className="badge badge-neutral">{formatFormatLabel(asset.package_format)}</span>
+                {asset.applications?.map(application => (
+                  <span key={application} className="badge badge-neutral">{application.replace(/-/g, ' ')}</span>
+                ))}
+              </div>
+            )}
 
             {asset.ue_versions.length > 0 && (
               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 16 }}>

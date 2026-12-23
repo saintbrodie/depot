@@ -62,13 +62,21 @@ def observe_library(
     target: str | None = None,
 ) -> DiscoveryResult:
     """Use the same package boundary logic for scans, previews, reindex and relocation."""
+    config = options if options is not None else json.loads(library.discovery_config_json or "{}")
     handler = UnrealDiscoveryHandler(
         "unreal" if library.library_type == "unreal" else "legacy",
-        options if options is not None else json.loads(library.discovery_config_json or "{}"),
+        config,
         max_items,
     )
     try:
         reader = library_reader(library.id, root if root is not None else library.root_path, request.subtree)
+        if library.library_type == "automatic":
+            from app.services.automatic_discovery import AutomaticDiscoveryHandler
+
+            automatic = AutomaticDiscoveryHandler(config, max_items)
+            if target is None:
+                return automatic.discover(reader, request)
+            return automatic.discover_one(reader, request, target)
         if library.library_type == "photography":
             photos = PhotographyHandler(max_items)
             if target is None:

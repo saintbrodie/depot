@@ -225,6 +225,7 @@ class DiscoveredAsset:
     previews: list[DiscoveredPreview] = field(default_factory=list)
     kind: str = "package"
     handler_id: str | None = None
+    applications: tuple[str, ...] = ()
 
 
 @dataclass
@@ -457,6 +458,11 @@ def _scan_dir_children(dir_path: Path, cfg: dict[str, Any]) -> tuple[list[os.Dir
                 path = Path(entry.path)
                 if traversal:
                     traversal.check(path, entry=True)
+                excluded = cfg.get("_exclude_source")
+                if excluded is not None and excluded(path):
+                    if traversal:
+                        traversal.exclude(path, "excluded_by_connection")
+                    continue
                 if _is_ignored(entry.name, cfg):
                     if traversal:
                         traversal.exclude(path, "ignored_by_library")
@@ -1064,6 +1070,8 @@ def describe_discovery(
             "link_count": len(a.links),
             "preview_count": len(a.previews),
             "publisher": a.publisher,
+            "kind": a.kind,
+            "applications": a.applications,
             "reason": a.technical_metadata.get("discovery_reason"),
         }
         for a in assets[:sample_limit]

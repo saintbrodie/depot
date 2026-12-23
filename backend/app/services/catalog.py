@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.asset import Asset
@@ -20,6 +21,7 @@ def sync_physical_item(
     handler_id: str | None = None,
     handler_revision: str = "1",
     capabilities: dict[str, str] | None = None,
+    applications: tuple[str, ...] | None = None,
 ) -> None:
     handler = handler_id or ("unreal" if library.library_type == "unreal" else "legacy")
     item = db.get(CatalogItem, asset.id)
@@ -41,3 +43,15 @@ def sync_physical_item(
     occurrence.source_revision = asset.content_fingerprint or ""
     if handler == "unreal" and db.get(CatalogApplication, (asset.id, "unreal", "")) is None:
         db.add(CatalogApplication(item_id=asset.id, application="unreal", version="", evidence="Unreal discovery"))
+    if applications is not None:
+        observed = db.scalars(select(CatalogApplication).where(
+            CatalogApplication.item_id == asset.id, CatalogApplication.version == "",
+        )).all()
+        by_application = {application.application: application for application in observed}
+        evidence = "Automatic format classification"
+        for name, link in by_application.items():
+            if name not in applications and link.evidence == evidence:
+                db.delete(link)
+        for name in applications:
+            if name not in by_application and not (name == "unreal" and handler == "unreal"):
+                db.add(CatalogApplication(item_id=asset.id, application=name, version="", evidence=evidence))

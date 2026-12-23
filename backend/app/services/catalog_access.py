@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.models.asset import Asset, AssetVersion
 from app.models.catalog import CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
+from app.models.library import Library
 
 
 class Operation(StrEnum):
@@ -96,7 +97,25 @@ def asset_access(user_id: str, operation: Operation = Operation.SEARCH):
     allowed = exists(select(1).where(root, occurrence_access(occurrence, operation)))
     if operation != Operation.EXPORT:
         allowed = or_(~exists(select(1).where(root)), allowed)
-    return and_(library_access(Asset.library_id, user_id, operation), allowed, _no_restricted_aliases(operation))
+    return and_(
+        library_access(Asset.library_id, user_id, operation), allowed,
+        _no_restricted_aliases(operation), _automatic_path_access(operation),
+    )
+
+
+def _automatic_path_access(operation: Operation):
+    config = case((func.json_valid(Library.discovery_config_json) == 1, Library.discovery_config_json), else_="{}")
+    excluded = func.json_each(func.json_extract(config, "$.exclude_paths")).table_valued("value")
+    path, blocked = Asset.relative_path, excluded.c.value
+    if os.name == "nt":
+        path, blocked = func.lower(path), func.lower(blocked)
+    rules = [path == blocked, func.substr(path, 1, func.length(blocked) + 1) == blocked + "/"]
+    if operation == Operation.DOWNLOAD:
+        rules.append(func.substr(blocked, 1, func.length(path) + 1) == path + "/")
+    matches = exists(select(1).select_from(excluded).where(or_(*rules)).correlate(Asset, Library))
+    return ~exists(select(1).where(
+        Library.id == Asset.library_id, Library.library_type == "automatic", matches,
+    ).correlate(Asset))
 
 
 def visible_asset(db: Session, asset_id: str, user_id: str, operation: Operation = Operation.SEARCH) -> Asset | None:

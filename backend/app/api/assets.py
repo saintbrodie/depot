@@ -22,10 +22,11 @@ from app.api.deps import (
     token_allows,
 )
 from app.api.photos import photo_group_detail
+from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
-from app.models.catalog import CatalogItem, CatalogOccurrence, FolderDeliveryManifest
+from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence, FolderDeliveryManifest
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoTag
 from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
@@ -77,6 +78,9 @@ def list_assets(
     publisher: str | None = Query(default=None),
     ue_version: str | None = Query(default=None),
     package_format: str | None = Query(default=None),
+    kind: str | None = Query(default=None, max_length=48),
+    application: str | None = Query(default=None, max_length=96),
+    folder: str | None = Query(default=None, max_length=1024),
     min_size: int | None = Query(default=None),
     max_size: int | None = Query(default=None),
     collection_id: str | None = Query(default=None),
@@ -91,6 +95,10 @@ def list_assets(
     user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
+    try:
+        folder = normalize_relative_path(folder) if folder is not None else None
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=422, detail="Folder filter must be source-relative") from exc
     tag_slugs = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
     if collection_id:
         collection = db.get(Collection, collection_id)
@@ -108,6 +116,9 @@ def list_assets(
         publisher=publisher,
         ue_version=ue_version,
         package_format=package_format,
+        kind=kind,
+        application=application,
+        folder=folder,
         min_size=min_size,
         max_size=max_size,
         collection_id=collection_id,
@@ -221,6 +232,9 @@ def _visible_detail(db: Session, asset: Asset, user: User, request: Request):
         detail["catalog_kind"] = item.kind
         detail["handler_id"] = item.handler_id
         detail["capabilities"] = json.loads(item.capability_json)
+        detail["applications"] = sorted(set(db.scalars(select(CatalogApplication.application).where(
+            CatalogApplication.item_id == asset.id,
+        ))))
     occurrence = db.get(CatalogOccurrence, asset.id)
     if occurrence is not None:
         detail["source_rights"] = {
@@ -321,8 +335,8 @@ def enrich_asset(
 ):
     require_asset(db, asset_id, admin)
     item = db.get(CatalogItem, asset_id)
-    if item is not None and item.handler_id == "photography":
-        raise HTTPException(status_code=409, detail="Photograph metadata is inspected locally")
+    if item is not None and item.handler_id in {"photography", "automatic"}:
+        raise HTTPException(status_code=409, detail="This source is cataloged by local inspection")
     job = enqueue_job(db, "enrich_asset", asset_id=asset_id, created_by=admin.id)
     return {"job_id": job.id, "status": job.status}
 

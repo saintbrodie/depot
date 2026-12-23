@@ -1193,7 +1193,7 @@ def enrich_asset_sync(
         return {"status": "not_found"}
 
     item = db.get(CatalogItem, asset.id)
-    if item is not None and item.handler_id == "photography":
+    if item is not None and item.handler_id in {"photography", "automatic"}:
         return {"status": "local_only", "skipped_remote": True}
     lib = db.get(Library, asset.library_id)
     if lib:

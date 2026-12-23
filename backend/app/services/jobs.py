@@ -177,7 +177,9 @@ class JobWorker:
                     only_pending = bool(payload.get("only_pending", True))
                     stmt = select(Asset.id).where(
                         Asset.library_id == job.library_id,
-                        ~Asset.id.in_(select(CatalogItem.id).where(CatalogItem.handler_id == "photography")),
+                        ~Asset.id.in_(select(CatalogItem.id).where(
+                            CatalogItem.handler_id.in_(("photography", "automatic")),
+                        )),
                     )
                     if only_pending:
                         stmt = stmt.where(
