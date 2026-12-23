@@ -1,0 +1,23 @@
+services:
+  depot:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: depot
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DEPOT_DATA_DIR: /data
+      DEPOT_AUTH_ENABLED: "true"
+      DEPOT_SECRET_KEY: "${DEPOT_SECRET_KEY:-change-this-secret-key}"
+      DEPOT_ADMIN_USERNAME: "${DEPOT_ADMIN_USERNAME:-admin}"
+      DEPOT_ADMIN_PASSWORD: "${DEPOT_ADMIN_PASSWORD:-depot-admin-change-me}"
+      DEPOT_DEFAULT_UNREAL_PATH: /assets/unreal
+    volumes:
+      - depot-data:/data
+      # Mount your asset library STRICTLY READ-ONLY (:ro)
+      - "${DEPOT_HOST_ASSET_PATH:-/mnt/assets/Unreal}:/assets/unreal:ro"
+    restart: unless-stopped
+
+volumes:
+  depot-data:

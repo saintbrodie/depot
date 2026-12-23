@@ -1,0 +1,1256 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Filter,
+  FolderPlus,
+  Heart,
+  LayoutGrid,
+  List,
+  RefreshCw,
+  Sparkles,
+  Tag as TagIcon,
+  X,
+} from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { api, formatBytes, formatDate, formatFormatLabel } from '../api';
+import { useAuth } from '../AuthContext';
+import { AssetCard } from '../components/AssetCard';
+import { AssetSummary, CollectionSummary, Facets } from '../types';
+
+interface Props {
+  searchQuery: string;
+}
+
+type Shelf = 'all' | 'recent' | 'viewed' | 'downloaded' | 'favorites';
+type FilterSectionKey =
+  | 'libraries'
+  | 'categories'
+  | 'ue_versions'
+  | 'formats'
+  | 'collections'
+  | 'publisher'
+  | 'status'
+  | 'tags';
+
+const LIBRARY_PREFS_KEY = 'depot:library-prefs:v1';
+const VALID_SHELVES: Shelf[] = ['all', 'recent', 'viewed', 'downloaded', 'favorites'];
+const VALID_PAGE_SIZES = [24, 36, 72];
+const VALID_THUMB_SIZES = ['sm', 'md', 'lg'] as const;
+
+interface LibraryPrefs {
+  thumbSize?: 'sm' | 'md' | 'lg';
+  view?: 'grid' | 'list';
+  sort?: string;
+  pageSize?: number;
+  sidebarOpen?: boolean;
+  shelf?: Shelf;
+  library_id?: string;
+  category?: string;
+  ue_version?: string;
+  package_format?: string;
+  publisher?: string;
+  tags?: string;
+  collection_id?: string;
+  availability?: string;
+  has_preview?: string;
+}
+
+function loadLibraryPrefs(): LibraryPrefs {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(LIBRARY_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as LibraryPrefs;
+  } catch {
+    return {};
+  }
+}
+
+function saveLibraryPrefs(prefs: LibraryPrefs): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LIBRARY_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore quota / privacy mode storage errors
+  }
+}
+
+export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
+  const { user, isGuest, notify } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialPrefsRef = useRef<LibraryPrefs | null>(null);
+  if (initialPrefsRef.current === null) {
+    initialPrefsRef.current = loadLibraryPrefs();
+  }
+  const initialPrefs = initialPrefsRef.current;
+  const restoredRef = useRef(false);
+  const pendingRestoreParams = useMemo(() => {
+    if (searchParams.toString() !== '') return null;
+    const saved = initialPrefs;
+    const next = new URLSearchParams();
+    if (saved.shelf && saved.shelf !== 'all' && VALID_SHELVES.includes(saved.shelf)) {
+      if (!(isGuest && saved.shelf === 'favorites')) {
+        next.set('shelf', saved.shelf);
+      }
+    }
+    if (saved.library_id) next.set('library_id', saved.library_id);
+    if (saved.category) next.set('category', saved.category);
+    if (saved.ue_version) next.set('ue_version', saved.ue_version);
+    if (saved.package_format) next.set('package_format', saved.package_format);
+    if (saved.publisher) next.set('publisher', saved.publisher);
+    if (saved.tags) next.set('tags', saved.tags);
+    if (saved.collection_id) next.set('collection_id', saved.collection_id);
+    if (saved.availability) next.set('availability', saved.availability);
+    if (saved.has_preview) next.set('has_preview', saved.has_preview);
+    if (saved.sort && saved.sort !== 'recent') next.set('sort', saved.sort);
+    if (saved.view === 'list') next.set('view', 'list');
+    if (saved.pageSize && saved.pageSize !== 36 && VALID_PAGE_SIZES.includes(saved.pageSize)) {
+      next.set('page_size', String(saved.pageSize));
+    }
+    return next.toString() !== '' ? next : null;
+    // Only compute once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const [items, setItems] = useState<AssetSummary[]>([]);
+  const [facets, setFacets] = useState<Facets | null>(null);
+  const facetsLoadedRef = useRef(false);
+  const lastSelectedIdRef = useRef<string | null>(null);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(0);
+  const [loading, setLoading] = useState(true);
+
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    if (window.innerWidth <= 980) return false;
+    return typeof initialPrefs.sidebarOpen === 'boolean' ? initialPrefs.sidebarOpen : true;
+  });
+  const [thumbSize, setThumbSize] = useState<'sm' | 'md' | 'lg'>(() =>
+    initialPrefs.thumbSize && (VALID_THUMB_SIZES as readonly string[]).includes(initialPrefs.thumbSize)
+      ? initialPrefs.thumbSize
+      : 'md'
+  );
+  const [tagFilterInput, setTagFilterInput] = useState('');
+
+  // URL-synced state (falling back to remembered browser prefs only before initial restore completes)
+  const fallbackPrefs = restoredRef.current ? {} : initialPrefs;
+  const shelfParam = searchParams.get('shelf') as Shelf | null;
+  const shelf: Shelf =
+    shelfParam && VALID_SHELVES.includes(shelfParam)
+      ? shelfParam
+      : 'all';
+  const viewParam = searchParams.get('view');
+  const viewMode: 'grid' | 'list' =
+    viewParam === 'list' || viewParam === 'grid'
+      ? viewParam
+      : fallbackPrefs.view === 'list'
+        ? 'list'
+        : 'grid';
+  const sort = searchParams.get('sort') || fallbackPrefs.sort || 'recent';
+  const page = Math.max(1, Number(searchParams.get('page') || 1) || 1);
+  const pageSizeUrl = searchParams.get('page_size');
+  const pageSizeRaw = pageSizeUrl
+    ? Number(pageSizeUrl)
+    : fallbackPrefs.pageSize ?? 36;
+  const pageSize = VALID_PAGE_SIZES.includes(pageSizeRaw) ? pageSizeRaw : 36;
+
+  const libraryId = searchParams.get('library_id') || '';
+  const category = searchParams.get('category') || '';
+  const ueVersion = searchParams.get('ue_version') || '';
+  const pkgFormat = searchParams.get('package_format') || '';
+  const publisher = searchParams.get('publisher') || '';
+  const tagSlug = searchParams.get('tags') || '';
+  const collectionId = searchParams.get('collection_id') || '';
+  const availability = searchParams.get('availability') || '';
+  const hasPreview = searchParams.get('has_preview') || '';
+
+  const [openSections, setOpenSections] = useState<Record<FilterSectionKey, boolean>>(() => ({
+    libraries: true,
+    categories: true,
+    ue_versions: true,
+    formats: Boolean(searchParams.get('package_format')),
+    collections: Boolean(searchParams.get('collection_id')),
+    publisher: Boolean(searchParams.get('publisher')),
+    status: Boolean(searchParams.get('availability') || searchParams.get('has_preview')),
+    tags: Boolean(searchParams.get('tags')),
+  }));
+
+  // Restore saved filters, shelf, sort, view, and page size when opening bare '/'
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    if (pendingRestoreParams) {
+      setOpenSections((prev) => ({
+        ...prev,
+        formats: prev.formats || pendingRestoreParams.has('package_format'),
+        collections: prev.collections || pendingRestoreParams.has('collection_id'),
+        publisher: prev.publisher || pendingRestoreParams.has('publisher'),
+        status: prev.status || pendingRestoreParams.has('availability') || pendingRestoreParams.has('has_preview'),
+        tags: prev.tags || pendingRestoreParams.has('tags'),
+      }));
+      setSearchParams(pendingRestoreParams, { replace: true });
+    }
+  }, [pendingRestoreParams, setSearchParams]);
+
+  // Persist current display, sorting, and filter preferences to localStorage
+  useEffect(() => {
+    if (!restoredRef.current) return;
+    const isDesktop = typeof window === 'undefined' || window.innerWidth > 980;
+    const prev = loadLibraryPrefs();
+    const payload: LibraryPrefs = {
+      thumbSize,
+      view: viewMode,
+      sort,
+      pageSize,
+      sidebarOpen: isDesktop ? sidebarOpen : prev.sidebarOpen,
+      shelf: shelf !== 'all' ? shelf : undefined,
+      library_id: libraryId || undefined,
+      category: category || undefined,
+      ue_version: ueVersion || undefined,
+      package_format: pkgFormat || undefined,
+      publisher: publisher || undefined,
+      tags: tagSlug || undefined,
+      collection_id: collectionId || undefined,
+      availability: availability || undefined,
+      has_preview: hasPreview || undefined,
+    };
+    saveLibraryPrefs(payload);
+    initialPrefsRef.current = payload;
+  }, [
+    thumbSize,
+    viewMode,
+    sort,
+    pageSize,
+    sidebarOpen,
+    shelf,
+    libraryId,
+    category,
+    ueVersion,
+    pkgFormat,
+    publisher,
+    tagSlug,
+    collectionId,
+    availability,
+    hasPreview,
+  ]);
+
+  const updateParams = useCallback(
+    (patch: Record<string, string | null>, resetPage = true) => {
+      const next = new URLSearchParams(searchParams);
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null || v === '') next.delete(k);
+        else next.set(k, v);
+      }
+      if (resetPage) next.delete('page');
+      setSearchParams(next, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  // Selection & bulk actions
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [collections, setCollections] = useState<CollectionSummary[]>([]);
+  const [bulkTagInput, setBulkTagInput] = useState('');
+  const [bulkCollectionId, setBulkCollectionId] = useState('');
+  const [bulkPublisherInput, setBulkPublisherInput] = useState('');
+  const [bulkCategorySlug, setBulkCategorySlug] = useState('');
+
+  useEffect(() => {
+    api<{ items: CollectionSummary[] }>('/api/collections')
+      .then((res) => setCollections(res.items))
+      .catch(() => {});
+  }, []);
+
+  const loadAssets = useCallback(async () => {
+    if (!restoredRef.current && pendingRestoreParams) return;
+    setLoading(true);
+    try {
+      if (shelf === 'viewed' || shelf === 'downloaded' || shelf === 'recent') {
+        const shelves = await api<{
+          recently_added: AssetSummary[];
+          recently_viewed: AssetSummary[];
+          frequently_downloaded: AssetSummary[];
+        }>('/api/assets/shelves');
+        const map = {
+          recent: shelves.recently_added,
+          viewed: shelves.recently_viewed,
+          downloaded: shelves.frequently_downloaded,
+        };
+        setItems(map[shelf]);
+        setTotal(map[shelf].length);
+        setTotalPages(1);
+        if (!facetsLoadedRef.current) {
+          const fRes = await api<{ facets: Facets }>('/api/assets?page_size=1');
+          setFacets(fRes.facets);
+          facetsLoadedRef.current = true;
+        }
+        setLoading(false);
+        return;
+      }
+
+      const params = new URLSearchParams();
+      if (searchQuery.trim()) params.set('q', searchQuery.trim());
+      if (libraryId) params.set('library_id', libraryId);
+      if (category) params.set('category', category);
+      if (ueVersion) params.set('ue_version', ueVersion);
+      if (pkgFormat) params.set('package_format', pkgFormat);
+      if (publisher) params.set('publisher', publisher);
+      if (tagSlug) params.set('tags', tagSlug);
+      if (collectionId) params.set('collection_id', collectionId);
+      if (availability) params.set('availability', availability);
+      if (hasPreview === 'true' || hasPreview === 'false') params.set('has_preview', hasPreview);
+      if (shelf === 'favorites') params.set('favorites_only', 'true');
+      params.set('sort', sort);
+      params.set('page', String(page));
+      params.set('page_size', String(pageSize));
+
+      const res = await api<{
+        items: AssetSummary[];
+        total: number;
+        total_pages: number;
+        facets: Facets;
+      }>(`/api/assets?${params.toString()}`);
+
+      setItems(res.items);
+      setTotal(res.total);
+      setTotalPages(res.total_pages);
+      setFacets(res.facets);
+      facetsLoadedRef.current = true;
+    } catch (err: any) {
+      notify(err.message || 'Failed loading assets', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    searchQuery,
+    libraryId,
+    category,
+    ueVersion,
+    pkgFormat,
+    publisher,
+    tagSlug,
+    collectionId,
+    availability,
+    hasPreview,
+    shelf,
+    sort,
+    page,
+    pageSize,
+    notify,
+  ]);
+
+  useEffect(() => {
+    const t = setTimeout(loadAssets, searchQuery ? 200 : 0);
+    return () => clearTimeout(t);
+  }, [loadAssets, searchQuery]);
+
+  const toggleSelect = (id: string, shiftKey = false) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastSelectedIdRef.current) {
+        const ids = items.map((a) => a.id);
+        const start = ids.indexOf(lastSelectedIdRef.current);
+        const end = ids.indexOf(id);
+        if (start !== -1 && end !== -1) {
+          const [lo, hi] = start < end ? [start, end] : [end, start];
+          for (let i = lo; i <= hi; i++) next.add(ids[i]);
+          lastSelectedIdRef.current = id;
+          return next;
+        }
+      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      lastSelectedIdRef.current = id;
+      return next;
+    });
+  };
+
+  const toggleFavorite = async (id: string) => {
+    try {
+      const res = await api<{ is_favorite: boolean }>(`/api/favorites/${id}`, { method: 'POST' });
+      setItems((prev) => prev.map((a) => (a.id === id ? { ...a, is_favorite: res.is_favorite } : a)));
+      notify(res.is_favorite ? 'Added to favorites' : 'Removed from favorites', 'success');
+    } catch (err: any) {
+      notify(err.message || 'Failed to update favorite', 'error');
+    }
+  };
+
+  const copyPath = async (p: string) => {
+    try {
+      await navigator.clipboard.writeText(p);
+      notify('Copied network path to clipboard', 'success');
+    } catch {
+      notify('Could not copy path to clipboard', 'error');
+    }
+  };
+
+  const clearFilters = () => {
+    const next = new URLSearchParams();
+    if (searchQuery.trim()) next.set('q', searchQuery.trim());
+    if (viewMode !== 'grid') next.set('view', viewMode);
+    if (sort !== 'recent') next.set('sort', sort);
+    if (pageSize !== 36) next.set('page_size', String(pageSize));
+    const isDesktop = typeof window === 'undefined' || window.innerWidth > 980;
+    const prev = loadLibraryPrefs();
+    const cleared: LibraryPrefs = {
+      thumbSize,
+      view: viewMode,
+      sort,
+      pageSize,
+      sidebarOpen: isDesktop ? sidebarOpen : prev.sidebarOpen,
+    };
+    saveLibraryPrefs(cleared);
+    initialPrefsRef.current = cleared;
+    setSearchParams(next, { replace: true });
+    setTagFilterInput('');
+  };
+
+  const activeFilterCount = [
+    libraryId,
+    category,
+    ueVersion,
+    pkgFormat,
+    publisher,
+    tagSlug,
+    collectionId,
+    availability,
+    hasPreview,
+  ].filter(Boolean).length;
+
+  const filteredFacetTags = useMemo(() => {
+    if (!facets?.tags) return [];
+    const q = tagFilterInput.trim().toLowerCase();
+    const list = q ? facets.tags.filter((t) => t.name.toLowerCase().includes(q)) : facets.tags;
+    return list.slice(0, 60);
+  }, [facets?.tags, tagFilterInput]);
+
+  const toggleSection = (k: FilterSectionKey) => {
+    setOpenSections((prev) => ({ ...prev, [k]: !prev[k] }));
+  };
+
+  const runBulk = async (action: string, extra: Record<string, any> = {}) => {
+    const ids = Array.from(selected);
+    if (!ids.length) return;
+    try {
+      await api('/api/assets/bulk', {
+        method: 'POST',
+        body: JSON.stringify({ asset_ids: ids, action, ...extra }),
+      });
+      notify(`Applied bulk action to ${ids.length} asset(s)`, 'success');
+      setSelected(new Set());
+      setBulkTagInput('');
+      setBulkCollectionId('');
+      setBulkPublisherInput('');
+      setBulkCategorySlug('');
+      loadAssets();
+    } catch (err: any) {
+      notify(err.message || 'Bulk action failed', 'error');
+    }
+  };
+
+  const triggerQuickAction = async (kind: 'scan' | 'enrich') => {
+    const targetLibId = libraryId || facets?.libraries[0]?.id;
+    if (!targetLibId) {
+      notify('No library configured', 'error');
+      return;
+    }
+    try {
+      const endpoint = kind === 'scan' ? `/api/libraries/${targetLibId}/scan` : `/api/libraries/${targetLibId}/enrich`;
+      const body = kind === 'scan' ? { force: false } : { only_pending: true };
+      const res = await api<{ already_running?: boolean }>(endpoint, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      notify(
+        res.already_running
+          ? `A ${kind} job is already running`
+          : `${kind === 'scan' ? 'Library rescan' : 'Library enrichment'} started`,
+        res.already_running ? 'info' : 'success'
+      );
+      window.dispatchEvent(new Event('depot:jobs-changed'));
+    } catch (err: any) {
+      notify(err.message || `Failed to start ${kind}`, 'error');
+    }
+  };
+
+  return (
+    <div className="library-layout">
+      {sidebarOpen && (
+        <aside className="filter-sidebar" aria-label="Asset filters">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+            <h2 style={{ margin: 0, fontWeight: 600, fontSize: 13.5 }}>Filters</h2>
+            <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+              {activeFilterCount > 0 && (
+                <button type="button" className="btn btn-sm btn-ghost" onClick={clearFilters}>
+                  Clear ({activeFilterCount})
+                </button>
+              )}
+              {typeof window !== 'undefined' && window.innerWidth <= 980 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost btn-icon"
+                  onClick={() => setSidebarOpen(false)}
+                  aria-label="Close filters"
+                >
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Libraries */}
+          {facets && facets.libraries.length > 0 && (
+            <div className="filter-section">
+              <button
+                type="button"
+                className="filter-accordion-btn"
+                aria-expanded={openSections.libraries}
+                onClick={() => toggleSection('libraries')}
+              >
+                <span>Libraries</span>
+                <ChevronDown
+                  size={14}
+                  style={{ transform: openSections.libraries ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+                />
+              </button>
+              {openSections.libraries && (
+                <div style={{ marginTop: 4 }}>
+                  {facets.libraries.map((lib) => (
+                    <button
+                      key={lib.id}
+                      type="button"
+                      className={`filter-item ${libraryId === lib.id ? 'active' : ''}`}
+                      onClick={() =>
+                        updateParams({ shelf: null, library_id: libraryId === lib.id ? null : lib.id })
+                      }
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7, overflow: 'hidden' }}>
+                        <span
+                          className="filter-dot"
+                          style={{ background: lib.health_status === 'offline' ? '#f43f5e' : '#10b981' }}
+                        />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{lib.name}</span>
+                      </span>
+                      <span className="filter-count">{lib.count}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Categories */}
+          {facets && (
+            <div className="filter-section">
+              <button
+                type="button"
+                className="filter-accordion-btn"
+                aria-expanded={openSections.categories}
+                onClick={() => toggleSection('categories')}
+              >
+                <span>Categories</span>
+                <ChevronDown
+                  size={14}
+                  style={{ transform: openSections.categories ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+                />
+              </button>
+              {openSections.categories && (
+                <div style={{ marginTop: 4 }}>
+                  {facets.categories
+                    .filter((c) => c.count > 0 || category === c.slug)
+                    .map((c) => (
+                      <button
+                        key={c.slug}
+                        type="button"
+                        className={`filter-item ${category === c.slug ? 'active' : ''}`}
+                        onClick={() =>
+                          updateParams({ shelf: null, category: category === c.slug ? null : c.slug })
+                        }
+                      >
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                          <span className="filter-dot" style={{ background: c.color }} />
+                          {c.name}
+                        </span>
+                        <span className="filter-count">{c.count}</span>
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* UE Versions */}
+          {facets && facets.ue_versions.length > 0 && (
+            <div className="filter-section">
+              <button
+                type="button"
+                className="filter-accordion-btn"
+                aria-expanded={openSections.ue_versions}
+                onClick={() => toggleSection('ue_versions')}
+              >
+                <span>Unreal Version{ueVersion ? ` · ${ueVersion}` : ''}</span>
+                <ChevronDown
+                  size={14}
+                  style={{ transform: openSections.ue_versions ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+                />
+              </button>
+              {openSections.ue_versions && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                  {facets.ue_versions.slice(0, 14).map((v) => (
+                    <button
+                      key={v.value}
+                      type="button"
+                      className={`badge ${ueVersion === v.value ? 'badge-accent' : 'badge-neutral'}`}
+                      style={{ cursor: 'pointer', minHeight: 28, padding: '4px 9px' }}
+                      onClick={() =>
+                        updateParams({ shelf: null, ue_version: ueVersion === v.value ? null : v.value })
+                      }
+                    >
+                      {v.value} <span style={{ opacity: 0.75 }}>{v.count}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Package Format */}
+          {facets && facets.formats.length > 0 && (
+            <div className="filter-section">
+              <button
+                type="button"
+                className="filter-accordion-btn"
+                aria-expanded={openSections.formats}
+                onClick={() => toggleSection('formats')}
+              >
+                <span>Format{pkgFormat ? ` · ${formatFormatLabel(pkgFormat)}` : ''}</span>
+                <ChevronDown
+                  size={14}
+                  style={{ transform: openSections.formats ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+                />
+              </button>
+              {openSections.formats && (
+                <div style={{ marginTop: 4 }}>
+                  {facets.formats.map((f) => (
+                    <button
+                      key={f.value}
+                      type="button"
+                      className={`filter-item ${pkgFormat === f.value ? 'active' : ''}`}
+                      onClick={() =>
+                        updateParams({ shelf: null, package_format: pkgFormat === f.value ? null : f.value })
+                      }
+                    >
+                      <span>{formatFormatLabel(f.value)}</span>
+                      <span className="filter-count">{f.count}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Collections */}
+          {collections.length > 0 && (
+            <div className="filter-section">
+              <button
+                type="button"
+                className="filter-accordion-btn"
+                aria-expanded={openSections.collections}
+                onClick={() => toggleSection('collections')}
+              >
+                <span>Collections{collectionId ? ' · 1' : ''}</span>
+                <ChevronDown
+                  size={14}
+                  style={{ transform: openSections.collections ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+                />
+              </button>
+              {openSections.collections && (
+                <div style={{ marginTop: 4 }}>
+                  {collections.map((col) => (
+                    <button
+                      key={col.id}
+                      type="button"
+                      className={`filter-item ${collectionId === col.id ? 'active' : ''}`}
+                      onClick={() =>
+                        updateParams({ shelf: null, collection_id: collectionId === col.id ? null : col.id })
+                      }
+                    >
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{col.name}</span>
+                      <span className="filter-count">{col.asset_count || 0}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Publishers */}
+          {facets && facets.publishers.length > 0 && (
+            <div className="filter-section">
+              <button
+                type="button"
+                className="filter-accordion-btn"
+                aria-expanded={openSections.publisher}
+                onClick={() => toggleSection('publisher')}
+              >
+                <span>Publisher{publisher ? ' · 1' : ''}</span>
+                <ChevronDown
+                  size={14}
+                  style={{ transform: openSections.publisher ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+                />
+              </button>
+              {openSections.publisher && (
+                <select
+                  className="select"
+                  aria-label="Filter by publisher"
+                  style={{ width: '100%', marginTop: 6 }}
+                  value={publisher}
+                  onChange={(e) => updateParams({ shelf: null, publisher: e.target.value || null })}
+                >
+                  <option value="">All publishers</option>
+                  {facets.publishers.map((p) => (
+                    <option key={p.value} value={p.value}>
+                      {p.value} ({p.count})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+
+          {/* Availability & Preview */}
+          <div className="filter-section">
+            <button
+              type="button"
+              className="filter-accordion-btn"
+              aria-expanded={openSections.status}
+              onClick={() => toggleSection('status')}
+            >
+              <span>Status{availability || hasPreview ? ' · active' : ''}</span>
+              <ChevronDown
+                size={14}
+                style={{ transform: openSections.status ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+              />
+            </button>
+            {openSections.status && (
+              <div className="field" style={{ gap: 8, marginTop: 6 }}>
+                <select
+                  className="select"
+                  aria-label="Filter by availability"
+                  value={availability}
+                  onChange={(e) => updateParams({ shelf: null, availability: e.target.value || null })}
+                >
+                  <option value="">Any availability</option>
+                  <option value="available">Available</option>
+                  <option value="offline">Offline</option>
+                  <option value="missing">Missing</option>
+                </select>
+                <select
+                  className="select"
+                  aria-label="Filter by preview image status"
+                  value={hasPreview}
+                  onChange={(e) => updateParams({ shelf: null, has_preview: e.target.value || null })}
+                >
+                  <option value="">Any preview status</option>
+                  <option value="true">Has preview image</option>
+                  <option value="false">Missing preview</option>
+                </select>
+              </div>
+            )}
+          </div>
+
+          {/* Tags */}
+          {facets && facets.tags.length > 0 && (
+            <div className="filter-section">
+              <button
+                type="button"
+                className="filter-accordion-btn"
+                aria-expanded={openSections.tags}
+                onClick={() => toggleSection('tags')}
+              >
+                <span>Tags{tagSlug ? ` · #${tagSlug}` : ''}</span>
+                <ChevronDown
+                  size={14}
+                  style={{ transform: openSections.tags ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+                />
+              </button>
+              {openSections.tags && (
+                <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <input
+                    className="input"
+                    style={{ height: 32, padding: '0 9px', fontSize: 12.5 }}
+                    aria-label="Filter tag list"
+                    placeholder="Filter tags…"
+                    value={tagFilterInput}
+                    onChange={(e) => setTagFilterInput(e.target.value)}
+                  />
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                    {filteredFacetTags.map((t) => (
+                      <button
+                        key={t.slug}
+                        type="button"
+                        className={`badge ${tagSlug === t.slug ? 'badge-cyan' : 'badge-neutral'}`}
+                        style={{ cursor: 'pointer', minHeight: 26, padding: '3px 8px' }}
+                        onClick={() =>
+                          updateParams({ shelf: null, tags: tagSlug === t.slug ? null : t.slug })
+                        }
+                      >
+                        #{t.name}
+                      </button>
+                    ))}
+                    {filteredFacetTags.length === 0 && (
+                      <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>No matching tags.</span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
+      )}
+
+      <main className="library-main">
+        <h1 className="sr-only">Unreal Engine Asset Library</h1>
+
+        <div className="shelf-tabs" role="tablist" aria-label="Asset shelves">
+          {(
+            [
+              ['all', 'All Assets'],
+              ...(!isGuest ? [['favorites', 'Favorites']] : []),
+              ['recent', 'Recently Added'],
+              ['viewed', 'Recently Viewed'],
+              ['downloaded', 'Most Downloaded'],
+            ] as [Shelf, string][]
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={shelf === key}
+              className={`shelf-pill ${shelf === key ? 'active' : ''}`}
+              onClick={() => updateParams({ shelf: key === 'all' ? null : key })}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="toolbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-expanded={sidebarOpen}
+              onClick={() => setSidebarOpen((o) => !o)}
+            >
+              <Filter size={13} /> {sidebarOpen ? 'Hide Filters' : 'Filters'}
+              {activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+            </button>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
+              <strong className="mono" style={{ color: 'var(--text-primary)' }}>{total.toLocaleString()}</strong> assets
+              {searchQuery.trim() && (
+                <span>
+                  {' '}
+                  matching <span className="badge badge-accent">&ldquo;{searchQuery.trim()}&rdquo;</span>
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="toolbar-group" style={{ flexWrap: 'wrap' }}>
+            {user?.role === 'admin' && facets && facets.libraries.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => triggerQuickAction('scan')}
+                  title="Incrementally rescan library for new or changed assets"
+                >
+                  <RefreshCw size={13} /> Rescan
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => triggerQuickAction('enrich')}
+                  title="Enrich pending or failed assets with images, descriptions, and tags"
+                >
+                  <Sparkles size={13} /> Enrich
+                </button>
+              </>
+            )}
+
+            {!isGuest && items.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  if (selected.size === items.length) setSelected(new Set());
+                  else setSelected(new Set(items.map((a) => a.id)));
+                }}
+              >
+                {selected.size === items.length ? 'Deselect page' : 'Select page'}
+              </button>
+            )}
+
+            <select
+              className="select"
+              aria-label="Sort assets"
+              style={{ height: 32, padding: '0 10px' }}
+              value={sort}
+              onChange={(e) => updateParams({ sort: e.target.value === 'recent' ? null : e.target.value })}
+            >
+              <option value="recent">Sort: Recently Indexed</option>
+              <option value="relevance">Sort: Relevance</option>
+              <option value="name_asc">Sort: Name (A–Z)</option>
+              <option value="name_desc">Sort: Name (Z–A)</option>
+              <option value="size_desc">Sort: Largest First</option>
+              <option value="size_asc">Sort: Smallest First</option>
+              <option value="popular">Sort: Most Popular</option>
+              <option value="modified_desc">Sort: Recently Modified</option>
+            </select>
+
+            {shelf === 'all' && (
+              <select
+                className="select"
+                aria-label="Results per page"
+                style={{ height: 32, padding: '0 10px' }}
+                value={pageSize}
+                onChange={(e) => updateParams({ page_size: e.target.value === '36' ? null : e.target.value })}
+              >
+                <option value={24}>24 / page</option>
+                <option value={36}>36 / page</option>
+                <option value={72}>72 / page</option>
+              </select>
+            )}
+
+            {viewMode === 'grid' && (
+              <select
+                className="select"
+                aria-label="Thumbnail size"
+                style={{ height: 32, padding: '0 10px' }}
+                value={thumbSize}
+                onChange={(e) => setThumbSize(e.target.value as 'sm' | 'md' | 'lg')}
+                title="Thumbnail size"
+              >
+                <option value="sm">Small grid</option>
+                <option value="md">Medium grid</option>
+                <option value="lg">Large grid</option>
+              </select>
+            )}
+
+            <div style={{ display: 'flex', border: '1px solid var(--border-default)', borderRadius: 'var(--radius-sm)', overflow: 'hidden' }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ borderRadius: 0, background: viewMode === 'grid' ? 'var(--bg-hover)' : undefined }}
+                onClick={() => updateParams({ view: null }, false)}
+                title="Grid view"
+                aria-label="Grid view"
+                aria-pressed={viewMode === 'grid'}
+              >
+                <LayoutGrid size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ borderRadius: 0, background: viewMode === 'list' ? 'var(--bg-hover)' : undefined }}
+                onClick={() => updateParams({ view: 'list' }, false)}
+                title="List view"
+                aria-label="List view"
+                aria-pressed={viewMode === 'list'}
+              >
+                <List size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {loading ? (
+          <div className={`asset-grid size-${thumbSize}`} aria-busy="true" aria-label="Loading assets">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <div key={i} className="skeleton-card">
+                <div className="skeleton-shimmer" style={{ aspectRatio: '16 / 10' }} />
+                <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div className="skeleton-shimmer" style={{ height: 14, width: '78%', borderRadius: 4 }} />
+                  <div className="skeleton-shimmer" style={{ height: 11, width: '48%', borderRadius: 4 }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : items.length === 0 ? (
+          <div className="empty-state">
+            <h3>No assets found</h3>
+            <p>
+              {activeFilterCount > 0 || searchQuery
+                ? 'Try clearing a filter or broadening your search.'
+                : 'Scan your configured Unreal Engine library in Storage & Libraries to populate the catalog.'}
+            </p>
+            {activeFilterCount > 0 && (
+              <button type="button" className="btn btn-primary" onClick={clearFilters}>
+                Clear Filters
+              </button>
+            )}
+          </div>
+        ) : viewMode === 'grid' ? (
+          <div className={`asset-grid size-${thumbSize}`}>
+            {items.map((a) => (
+              <AssetCard
+                key={a.id}
+                asset={a}
+                selected={!isGuest && selected.has(a.id)}
+                showSelect={!isGuest}
+                onToggleSelect={isGuest ? undefined : toggleSelect}
+                onToggleFavorite={isGuest ? undefined : toggleFavorite}
+                onCopyPath={copyPath}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  {!isGuest && (
+                    <th style={{ width: 34 }}>
+                      <span className="sr-only">Select</span>
+                    </th>
+                  )}
+                  <th>Asset</th>
+                  <th>Category</th>
+                  <th>Format</th>
+                  <th>UE Versions</th>
+                  <th>Size</th>
+                  <th>Modified</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((a) => (
+                  <tr key={a.id}>
+                    {!isGuest && (
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${a.title}`}
+                          checked={selected.has(a.id)}
+                          onChange={(e) => toggleSelect(a.id, (e.nativeEvent as MouseEvent).shiftKey)}
+                        />
+                      </td>
+                    )}
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+                        <Link to={`/assets/${a.id}`} className="list-thumb" aria-hidden="true" tabIndex={-1}>
+                          {a.primary_preview_url ? (
+                            <img src={a.primary_preview_url} alt="" loading="lazy" />
+                          ) : (
+                            <span
+                              className="filter-dot"
+                              style={{ background: a.category?.color || 'var(--text-muted)', width: 10, height: 10 }}
+                            />
+                          )}
+                        </Link>
+                        <div style={{ minWidth: 0 }}>
+                          <Link to={`/assets/${a.id}`} style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                            {a.title}
+                          </Link>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <span>{a.publisher || 'Unknown publisher'}</span>
+                            {a.subcategory && a.subcategory !== a.publisher && (
+                              <span style={{ opacity: 0.85 }}>· {a.subcategory}</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      {a.category && (
+                        <span className="badge badge-neutral">
+                          <span className="filter-dot" style={{ background: a.category.color }} />
+                          {a.category.name}
+                        </span>
+                      )}
+                    </td>
+                    <td><span className="badge badge-neutral">{formatFormatLabel(a.package_format)}</span></td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                        {a.ue_versions.slice(0, 3).map((v) => (
+                          <span key={v} className="ue-pill">UE {v}</span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="mono">{formatBytes(a.total_size_bytes)}</td>
+                    <td style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                      {a.source_mtime ? formatDate(new Date(a.source_mtime * 1000).toISOString()) : '—'}
+                    </td>
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost btn-icon"
+                        onClick={() => copyPath(a.display_path)}
+                        title="Copy network path"
+                        aria-label={`Copy network path for ${a.title}`}
+                      >
+                        <Copy size={14} />
+                      </button>
+                      {!isGuest && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost btn-icon"
+                          onClick={() => toggleFavorite(a.id)}
+                          title={a.is_favorite ? 'Remove favorite' : 'Add to favorites'}
+                          aria-label={a.is_favorite ? `Remove ${a.title} from favorites` : `Add ${a.title} to favorites`}
+                        >
+                          <Heart size={14} color={a.is_favorite ? '#fbbf24' : undefined} fill={a.is_favorite ? '#fbbf24' : 'none'} />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {shelf === 'all' && totalPages > 1 && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, marginTop: 28 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={page <= 1}
+              onClick={() => updateParams({ page: page - 1 <= 1 ? null : String(page - 1) }, false)}
+            >
+              <ChevronLeft size={14} /> Previous
+            </button>
+            <span style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
+              Page <strong className="mono" style={{ color: 'var(--text-primary)' }}>{page}</strong> of{' '}
+              <span className="mono">{totalPages}</span>
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={page >= totalPages}
+              onClick={() => updateParams({ page: String(page + 1) }, false)}
+            >
+              Next <ChevronRight size={14} />
+            </button>
+          </div>
+        )}
+      </main>
+
+      {!isGuest && selected.size > 0 && (
+        <div className="bulk-bar" role="region" aria-label="Bulk actions">
+          <strong className="mono" style={{ fontSize: 13 }}>{selected.size} selected</strong>
+
+          <div style={{ display: 'flex', gap: 5 }}>
+            <input
+              className="input"
+              aria-label="Bulk tag name"
+              style={{ height: 32, width: 130, padding: '0 8px' }}
+              placeholder="Add tag…"
+              value={bulkTagInput}
+              onChange={(e) => setBulkTagInput(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!bulkTagInput.trim()}
+              onClick={() => runBulk('add_tags', { tag_names: bulkTagInput.split(',').map((s) => s.trim()) })}
+            >
+              <TagIcon size={12} /> Tag
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', gap: 5 }}>
+            <select
+              className="select"
+              aria-label="Bulk target collection"
+              style={{ height: 32, padding: '0 8px' }}
+              value={bulkCollectionId}
+              onChange={(e) => setBulkCollectionId(e.target.value)}
+            >
+              <option value="">Collection…</option>
+              {collections.map((c) => (
+                <option key={c.id} value={c.id}>{c.name}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!bulkCollectionId}
+              onClick={() => runBulk('add_to_collection', { collection_id: bulkCollectionId })}
+            >
+              <FolderPlus size={12} /> Add
+            </button>
+          </div>
+
+          {user?.role === 'admin' && (
+            <>
+              <div style={{ display: 'flex', gap: 5 }}>
+                <input
+                  className="input"
+                  aria-label="Bulk publisher name"
+                  style={{ height: 32, width: 135, padding: '0 8px' }}
+                  placeholder="Set publisher…"
+                  value={bulkPublisherInput}
+                  onChange={(e) => setBulkPublisherInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!bulkPublisherInput.trim()}
+                  onClick={() => runBulk('set_publisher', { publisher: bulkPublisherInput.trim() })}
+                >
+                  Apply
+                </button>
+              </div>
+              {facets && (
+                <div style={{ display: 'flex', gap: 5 }}>
+                  <select
+                    className="select"
+                    aria-label="Bulk target category"
+                    style={{ height: 32, padding: '0 8px' }}
+                    value={bulkCategorySlug}
+                    onChange={(e) => setBulkCategorySlug(e.target.value)}
+                  >
+                    <option value="">Category…</option>
+                    {facets.categories.map((c) => (
+                      <option key={c.slug} value={c.slug}>{c.name}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!bulkCategorySlug}
+                    onClick={() => runBulk('set_category', { category_slug: bulkCategorySlug })}
+                  >
+                    Move
+                  </button>
+                </div>
+              )}
+              <button type="button" className="btn btn-sm" onClick={() => runBulk('reindex')}>
+                <RefreshCw size={12} /> Reindex
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => runBulk('enrich')}>
+                Enrich
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost btn-icon"
+            aria-label="Clear selection"
+            onClick={() => setSelected(new Set())}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

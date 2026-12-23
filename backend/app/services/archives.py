@@ -1,0 +1,337 @@
+"""Read-only archive manifest inspection and streaming on-demand ZIP generation with LRU disk cache."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.core.path_guard import safe_resolve_under_root
+from app.models.asset import Asset, AssetFileManifest, AssetVersion
+from app.models.library import Library
+
+logger = logging.getLogger(__name__)
+
+_compression_semaphore: asyncio.Semaphore | None = None
+
+
+def get_compression_semaphore() -> asyncio.Semaphore:
+    global _compression_semaphore
+    if _compression_semaphore is None:
+        settings = get_settings()
+        _compression_semaphore = asyncio.Semaphore(settings.max_concurrent_compressions)
+    return _compression_semaphore
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _list_zip_manifest(zip_path: Path, max_entries: int) -> tuple[list[dict[str, Any]], int, bool]:
+    entries: list[dict[str, Any]] = []
+    truncated = False
+    total = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            total += 1
+            if len(entries) < max_entries:
+                entries.append(
+                    {
+                        "path": info.filename,
+                        "size": info.file_size,
+                        "compressed_size": info.compress_size,
+                        "is_dir": info.is_dir(),
+                    }
+                )
+            else:
+                truncated = True
+    return entries, total, truncated
+
+
+def _list_7z_manifest(arch_path: Path, max_entries: int) -> tuple[list[dict[str, Any]], int, bool]:
+    settings = get_settings()
+    sevenz = settings.resolved_sevenzip_path
+    if not sevenz:
+        return [], 0, False
+    try:
+        proc = subprocess.run(
+            [sevenz, "l", "-slt", "-ba", str(arch_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            check=False,
+        )
+    except Exception as exc:
+        logger.warning("7z manifest listing failed for %s: %s", arch_path, exc)
+        return [], 0, False
+
+    if proc.returncode != 0 and not proc.stdout.strip():
+        return [], 0, False
+
+    entries: list[dict[str, Any]] = []
+    total = 0
+    truncated = False
+    cur: dict[str, str] = {}
+
+    def _flush() -> None:
+        nonlocal total, truncated
+        p = cur.get("Path")
+        if not p:
+            return
+        total += 1
+        if len(entries) < max_entries:
+            is_dir = cur.get("Attributes", "").startswith("D") or cur.get("Folder") == "+"
+            try:
+                sz = int(cur.get("Size") or 0)
+            except ValueError:
+                sz = 0
+            entries.append({"path": p.replace("\\", "/"), "size": sz, "is_dir": is_dir})
+        else:
+            truncated = True
+
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            _flush()
+            cur = {}
+            continue
+        if " = " in line:
+            k, v = line.split(" = ", 1)
+            cur[k.strip()] = v.strip()
+    if cur:
+        _flush()
+    return entries, total, truncated
+
+
+def _list_dir_manifest(dir_path: Path, max_entries: int, timeout_sec: float = 4.0) -> tuple[list[dict[str, Any]], int, bool]:
+    t0 = time.monotonic()
+    entries: list[dict[str, Any]] = []
+    total = 0
+    truncated = False
+    root_str = str(dir_path)
+    stack = [root_str]
+
+    while stack:
+        if time.monotonic() - t0 > timeout_sec:
+            truncated = True
+            break
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if time.monotonic() - t0 > timeout_sec:
+                        truncated = True
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        rel = os.path.relpath(entry.path, root_str).replace("\\", "/")
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += 1
+                            if len(entries) < max_entries:
+                                entries.append(
+                                    {
+                                        "path": rel,
+                                        "size": entry.stat(follow_symlinks=False).st_size,
+                                        "is_dir": False,
+                                    }
+                                )
+                            else:
+                                truncated = True
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    entries.sort(key=lambda e: e["path"].lower())
+    return entries, total, truncated
+
+
+def get_or_build_manifest(db: Session, asset: Asset, library: Library, refresh: bool = False) -> dict[str, Any]:
+    """Return cached or freshly inspected read-only file manifest for an asset."""
+    if asset.manifest and not refresh:
+        return {
+            "asset_id": asset.id,
+            "entry_count": asset.manifest.entry_count,
+            "truncated": asset.manifest.truncated,
+            "scanned_at": asset.manifest.scanned_at.isoformat(),
+            "entries": json.loads(asset.manifest.entries_json or "[]"),
+        }
+
+    settings = get_settings()
+    target = safe_resolve_under_root(library.root_path, asset.relative_path)
+    if not target.exists():
+        return {"asset_id": asset.id, "entry_count": 0, "truncated": False, "entries": [], "error": "Source unavailable"}
+
+    entries: list[dict[str, Any]] = []
+    total = 0
+    truncated = False
+
+    if target.is_dir():
+        # If wrapper dir contains a primary archive, inspect that archive instead
+        primary_ver = next((v for v in asset.versions if v.is_primary), None)
+        if primary_ver and primary_ver.package_format in ("zip", "7z", "rar", "multipart_7z", "multipart_zip", "multipart_rar"):
+            arch = safe_resolve_under_root(library.root_path, primary_ver.relative_path)
+            if arch.is_file():
+                if primary_ver.package_format == "zip":
+                    entries, total, truncated = _list_zip_manifest(arch, settings.max_manifest_entries)
+                else:
+                    entries, total, truncated = _list_7z_manifest(arch, settings.max_manifest_entries)
+        else:
+            entries, total, truncated = _list_dir_manifest(target, settings.max_manifest_entries)
+    elif target.is_file():
+        if asset.package_format == "zip" or target.suffix.lower() == ".zip":
+            entries, total, truncated = _list_zip_manifest(target, settings.max_manifest_entries)
+        else:
+            entries, total, truncated = _list_7z_manifest(target, settings.max_manifest_entries)
+
+    if asset.manifest:
+        asset.manifest.entries_json = json.dumps(entries)
+        asset.manifest.entry_count = total
+        asset.manifest.truncated = truncated
+        asset.manifest.scanned_at = _utcnow()
+    else:
+        db.add(
+            AssetFileManifest(
+                asset_id=asset.id,
+                entries_json=json.dumps(entries),
+                entry_count=total,
+                truncated=truncated,
+                scanned_at=_utcnow(),
+            )
+        )
+    db.commit()
+    return {
+        "asset_id": asset.id,
+        "entry_count": total,
+        "truncated": truncated,
+        "scanned_at": _utcnow().isoformat(),
+        "entries": entries,
+    }
+
+
+def get_archive_cache_stats() -> dict[str, Any]:
+    settings = get_settings()
+    cache_dir = settings.archive_cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    files = []
+    total_bytes = 0
+    for f in cache_dir.glob("*.zip"):
+        try:
+            st = f.stat()
+            total_bytes += st.st_size
+            files.append({"name": f.name, "size": st.st_size, "mtime": st.st_mtime})
+        except OSError:
+            continue
+    max_bytes = int(settings.archive_cache_max_gb * (1024**3))
+    return {
+        "file_count": len(files),
+        "used_bytes": total_bytes,
+        "max_bytes": max_bytes,
+        "used_percent": round((total_bytes / max_bytes) * 100, 1) if max_bytes > 0 else 0.0,
+        "cache_dir": str(cache_dir),
+    }
+
+
+def enforce_archive_cache_limit(max_bytes_override: int | None = None) -> dict[str, Any]:
+    """LRU cleanup of Depot's separate archive cache directory."""
+    settings = get_settings()
+    cache_dir = settings.archive_cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = max_bytes_override if max_bytes_override is not None else int(settings.archive_cache_max_gb * (1024**3))
+
+    items: list[tuple[float, int, Path]] = []
+    total = 0
+    for f in cache_dir.glob("*.zip"):
+        try:
+            st = f.stat()
+            items.append((st.st_atime or st.st_mtime, st.st_size, f))
+            total += st.st_size
+        except OSError:
+            continue
+
+    removed_files = 0
+    removed_bytes = 0
+    # Oldest accessed first
+    items.sort(key=lambda x: x[0])
+    for _atime, size, path in items:
+        if total <= max_bytes:
+            break
+        try:
+            path.unlink()
+            total -= size
+            removed_files += 1
+            removed_bytes += size
+        except OSError:
+            continue
+
+    return {"removed_files": removed_files, "removed_bytes": removed_bytes, "remaining_bytes": total}
+
+
+def clear_archive_cache() -> dict[str, Any]:
+    return enforce_archive_cache_limit(max_bytes_override=0)
+
+
+def build_cached_zip_for_directory(
+    source_dir: Path,
+    asset: Asset,
+    version: AssetVersion | None = None,
+) -> Path:
+    """Create (or reuse) a compressed ZIP of an extracted directory inside Depot's separate cache."""
+    settings = get_settings()
+    cache_dir = settings.archive_cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    ver_key = version.id if version else "root"
+    fp_key = (asset.content_fingerprint or "nofp")[:12]
+    final_path = cache_dir / f"{asset.id}_{ver_key}_{fp_key}.zip"
+    if final_path.is_file() and final_path.stat().st_size > 0:
+        try:
+            os.utime(final_path, None)
+        except OSError:
+            pass
+        return final_path
+
+    tmp_path = cache_dir / f".tmp_{asset.id}_{ver_key}_{int(time.time() * 1000)}.zip"
+    comp_method = zipfile.ZIP_STORED if settings.archive_compression_level == 0 else zipfile.ZIP_DEFLATED
+    comp_level = None if settings.archive_compression_level == 0 else settings.archive_compression_level
+    arc_root = source_dir.name
+
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=comp_method, compresslevel=comp_level, allowZip64=True) as zf:
+            for dirpath, _dirnames, filenames in os.walk(str(source_dir)):
+                for fname in filenames:
+                    if fname in (".DS_Store", "Thumbs.db") or fname.startswith("._"):
+                        continue
+                    full_p = Path(dirpath) / fname
+                    if full_p.is_symlink():
+                        continue
+                    try:
+                        rel_inside = os.path.relpath(str(full_p), str(source_dir))
+                        arcname = f"{arc_root}/{rel_inside}".replace("\\", "/")
+                        zf.write(str(full_p), arcname=arcname)
+                    except OSError:
+                        continue
+        tmp_path.replace(final_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    enforce_archive_cache_limit()
+    return final_path

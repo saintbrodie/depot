@@ -1,0 +1,13 @@
+[project]
+name = "depot-backend"
+version = "0.1.0"
+description = "Depot - Internal Unreal Engine Asset Library backend"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

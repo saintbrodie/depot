@@ -1,0 +1,1 @@
+"""Depot domain services."""

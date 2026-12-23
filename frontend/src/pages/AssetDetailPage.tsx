@@ -1,0 +1,887 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ChevronDown,
+  Copy,
+  Download,
+  Edit3,
+  ExternalLink,
+  FileArchive,
+  FolderPlus,
+  Heart,
+  RefreshCw,
+  Settings2,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { Link, useParams } from 'react-router-dom';
+import {
+  api,
+  cleanDisplayText,
+  formatBytes,
+  formatDate,
+  formatFormatLabel,
+  formatMarketplaceLabel,
+  isReferenceMarketplace,
+} from '../api';
+import { useAuth } from '../AuthContext';
+import { ConfirmDialog, Modal } from '../components/Modal';
+import { AssetDetail, CollectionSummary } from '../types';
+
+type GalleryBackdrop = 'dark' | 'mid' | 'checker';
+
+export const AssetDetailPage: React.FC = () => {
+  const { id } = useParams<{ id: string }>();
+  const { user, isGuest, notify } = useAuth();
+  const [asset, setAsset] = useState<AssetDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [activeMediaIdx, setActiveMediaIdx] = useState(0);
+  const [backdrop, setBackdrop] = useState<GalleryBackdrop>('dark');
+  const [tab, setTab] = useState<'overview' | 'manifest' | 'notes'>('overview');
+
+  const [manifest, setManifest] = useState<any | null>(null);
+  const [manifestLoading, setManifestLoading] = useState(false);
+  const [manifestFilter, setManifestFilter] = useState('');
+
+  const [tagInput, setTagInput] = useState('');
+  const [noteInput, setNoteInput] = useState('');
+  const [noteVis, setNoteVis] = useState<'team' | 'private' | 'admin'>('team');
+  const [noteToDelete, setNoteToDelete] = useState<string | null>(null);
+  const [collections, setCollections] = useState<CollectionSummary[]>([]);
+  const [selectedCol, setSelectedCol] = useState('');
+
+  const [manageOpen, setManageOpen] = useState(false);
+  const manageRef = useRef<HTMLDivElement>(null);
+
+  const [editOpen, setEditOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editPublisher, setEditPublisher] = useState('');
+  const [editCat, setEditCat] = useState('');
+  const [categories, setCategories] = useState<{ slug: string; name: string }[]>([]);
+
+  const loadAsset = useCallback(async () => {
+    if (!id) return;
+    setLoading(true);
+    try {
+      const data = await api<AssetDetail>(`/api/assets/${id}`);
+      setAsset(data);
+      setActiveMediaIdx(0);
+    } catch (err: any) {
+      setAsset(null);
+      notify(err.message || 'Asset not found', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [id, notify]);
+
+  // Reset stale manifest / filter / tab whenever switching to another asset
+  useEffect(() => {
+    setManifest(null);
+    setManifestFilter('');
+    setTab('overview');
+    setManageOpen(false);
+  }, [id]);
+
+  useEffect(() => {
+    loadAsset();
+    api<{ items: CollectionSummary[] }>('/api/collections').then((r) => setCollections(r.items)).catch(() => {});
+    api<{ items: { slug: string; name: string }[] }>('/api/categories').then((r) => setCategories(r.items)).catch(() => {});
+  }, [loadAsset]);
+
+  // Keyboard gallery navigation
+  useEffect(() => {
+    const count = asset?.previews?.length || 0;
+    if (count <= 1) return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowRight') {
+        setActiveMediaIdx((i) => (i + 1) % count);
+      } else if (e.key === 'ArrowLeft') {
+        setActiveMediaIdx((i) => (i - 1 + count) % count);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [asset?.previews?.length]);
+
+  useEffect(() => {
+    if (!manageOpen) return;
+    const onClickOutside = (e: MouseEvent) => {
+      if (manageRef.current && !manageRef.current.contains(e.target as Node)) {
+        setManageOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setManageOpen(false);
+    };
+    document.addEventListener('mousedown', onClickOutside);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onClickOutside);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [manageOpen]);
+
+  const loadManifest = async (refresh = false) => {
+    if (!id) return;
+    setManifestLoading(true);
+    try {
+      const data = await api(`/api/assets/${id}/manifest?refresh=${refresh ? 'true' : 'false'}`);
+      setManifest(data);
+    } catch (err: any) {
+      notify(err.message || 'Could not read package manifest', 'error');
+    } finally {
+      setManifestLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'manifest' && !manifest && !manifestLoading) {
+      loadManifest(false);
+    }
+  }, [tab, id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (loading) return <div className="page-container empty-state">Loading asset…</div>;
+  if (!asset) {
+    return (
+      <div className="page-container empty-state">
+        <h1>Asset not found</h1>
+        <p>This asset record may have been removed or is unavailable.</p>
+        <Link to="/" className="btn btn-primary">Back to Library</Link>
+      </div>
+    );
+  }
+
+  const activeMedia = asset.previews[activeMediaIdx] || null;
+  const marketplaceLinks = asset.links.filter((l) => !isReferenceMarketplace(l.marketplace));
+  const referenceLinks = asset.links.filter((l) => isReferenceMarketplace(l.marketplace));
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(`Copied ${label} to clipboard`, 'success');
+    } catch {
+      notify(`Could not copy ${label}`, 'error');
+    }
+  };
+
+  const toggleFav = async () => {
+    try {
+      const res = await api<{ is_favorite: boolean }>(`/api/favorites/${asset.id}`, { method: 'POST' });
+      setAsset({ ...asset, is_favorite: res.is_favorite });
+      notify(res.is_favorite ? 'Added to favorites' : 'Removed from favorites', 'success');
+    } catch (err: any) {
+      notify(err.message || 'Failed to update favorite', 'error');
+    }
+  };
+
+  const addTag = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tagInput.trim()) return;
+    try {
+      const t = await api(`/api/assets/${asset.id}/tags`, {
+        method: 'POST',
+        body: JSON.stringify({ name: tagInput.trim() }),
+      });
+      if (!asset.tags.some((x) => x.id === t.id)) {
+        setAsset({ ...asset, tags: [...asset.tags, t] });
+      }
+      setTagInput('');
+    } catch (err: any) {
+      notify(err.message || 'Failed to add tag', 'error');
+    }
+  };
+
+  const removeTag = async (tagId: string) => {
+    try {
+      await api(`/api/assets/${asset.id}/tags/${tagId}`, { method: 'DELETE' });
+      setAsset({ ...asset, tags: asset.tags.filter((t) => t.id !== tagId) });
+    } catch (err: any) {
+      notify(err.message || 'Failed to remove tag', 'error');
+    }
+  };
+
+  const addToCol = async () => {
+    if (!selectedCol) return;
+    try {
+      await api(`/api/collections/${selectedCol}/assets`, {
+        method: 'POST',
+        body: JSON.stringify({ asset_id: asset.id }),
+      });
+      notify('Added to collection', 'success');
+      setSelectedCol('');
+      loadAsset();
+    } catch (err: any) {
+      notify(err.message || 'Failed to add to collection', 'error');
+    }
+  };
+
+  const addNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!noteInput.trim()) return;
+    try {
+      const created = await api(`/api/assets/${asset.id}/notes`, {
+        method: 'POST',
+        body: JSON.stringify({ content: noteInput.trim(), visibility: noteVis }),
+      });
+      setAsset({ ...asset, notes: [created, ...asset.notes] });
+      setNoteInput('');
+      notify('Note saved', 'success');
+    } catch (err: any) {
+      notify(err.message || 'Failed to save note', 'error');
+    }
+  };
+
+  const confirmDeleteNote = async () => {
+    if (!noteToDelete) return;
+    try {
+      await api(`/api/notes/${noteToDelete}`, { method: 'DELETE' });
+      setAsset({ ...asset, notes: asset.notes.filter((n) => n.id !== noteToDelete) });
+      notify('Note deleted', 'info');
+    } catch (err: any) {
+      notify(err.message || 'Failed to delete note', 'error');
+    } finally {
+      setNoteToDelete(null);
+    }
+  };
+
+  const openEdit = () => {
+    setManageOpen(false);
+    setEditTitle(asset.title);
+    setEditDesc(asset.description);
+    setEditPublisher(asset.publisher || '');
+    setEditCat(asset.category?.slug || 'miscellaneous');
+    setEditOpen(true);
+  };
+
+  const saveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const updated = await api<AssetDetail>(`/api/assets/${asset.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          title: editTitle,
+          description: editDesc,
+          publisher: editPublisher,
+          category_slug: editCat,
+        }),
+      });
+      setAsset({ ...asset, ...updated });
+      setEditOpen(false);
+      notify('Metadata updated (protected from auto-overwrite)', 'success');
+    } catch (err: any) {
+      notify(err.message || 'Failed to save metadata', 'error');
+    }
+  };
+
+  const triggerReindex = async () => {
+    setManageOpen(false);
+    try {
+      await api(`/api/assets/${asset.id}/reindex`, { method: 'POST' });
+      notify('Reindex job queued', 'info');
+      window.dispatchEvent(new Event('depot:jobs-changed'));
+    } catch (err: any) {
+      notify(err.message || 'Failed to queue reindex', 'error');
+    }
+  };
+
+  const triggerEnrich = async () => {
+    setManageOpen(false);
+    try {
+      await api(`/api/assets/${asset.id}/enrich`, { method: 'POST' });
+      notify('Metadata enrichment queued', 'info');
+      window.dispatchEvent(new Event('depot:jobs-changed'));
+    } catch (err: any) {
+      notify(err.message || 'Failed to queue enrichment', 'error');
+    }
+  };
+
+  const filteredEntries = (manifest?.entries || []).filter(
+    (e: any) => !manifestFilter.trim() || e.path.toLowerCase().includes(manifestFilter.toLowerCase())
+  );
+
+  const sectionHeadingStyle: React.CSSProperties = {
+    margin: '0 0 8px',
+    fontSize: 12,
+    textTransform: 'uppercase',
+    letterSpacing: '0.07em',
+    color: 'var(--text-muted)',
+    fontWeight: 600,
+  };
+
+  return (
+    <div className="page-container">
+      <div style={{ marginBottom: 16 }}>
+        <Link to="/" className="btn btn-sm btn-ghost">
+          <ArrowLeft size={14} /> Back to Library
+        </Link>
+      </div>
+
+      <div className="detail-grid">
+        {/* Left: Media Gallery */}
+        <div style={{ minWidth: 0 }}>
+          <div className={`gallery-stage bg-${backdrop}`}>
+            {activeMedia ? (
+              activeMedia.media_type === 'video' ? (
+                <video src={activeMedia.url} controls playsInline />
+              ) : (
+                <img src={activeMedia.url} alt={asset.title} />
+              )
+            ) : (
+              <div className="asset-thumb-fallback" style={{ ['--tile-glow' as string]: `${asset.category?.color || '#38bdf8'}30` }}>
+                <FileArchive size={36} color="var(--text-muted)" />
+                <span className="fallback-cat">{asset.category?.name || 'Unreal Asset'}</span>
+                <span style={{ fontSize: 18, fontWeight: 600, maxWidth: 420 }}>{asset.title}</span>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)', zIndex: 1 }}>
+                  No preview cached yet — enrich from marketplace or add local preview image
+                </span>
+              </div>
+            )}
+          </div>
+
+          {activeMedia && activeMedia.media_type === 'image' && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                Preview {activeMediaIdx + 1} of {asset.previews.length}
+                {asset.previews.length > 1 ? ' · Use ← / → keys' : ''}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} role="group" aria-label="Preview backdrop">
+                <span style={{ fontSize: 11, color: 'var(--text-muted)', marginRight: 4 }}>Backdrop:</span>
+                {([
+                  ['dark', 'Dark'],
+                  ['mid', 'Neutral'],
+                  ['checker', 'Grid'],
+                ] as [GalleryBackdrop, string][]).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`btn btn-sm ${backdrop === key ? 'btn-primary' : 'btn-ghost'}`}
+                    style={{ minHeight: 26, padding: '2px 8px', fontSize: 11.5 }}
+                    aria-pressed={backdrop === key}
+                    onClick={() => setBackdrop(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {asset.previews.length > 1 && (
+            <div className="gallery-thumbs">
+              {asset.previews.map((p, idx) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  aria-label={`View preview ${idx + 1} of ${asset.previews.length}${p.media_type === 'video' ? ' (video)' : ''}`}
+                  aria-pressed={idx === activeMediaIdx}
+                  className={`gallery-thumb ${idx === activeMediaIdx ? 'active' : ''}`}
+                  onClick={() => setActiveMediaIdx(idx)}
+                >
+                  {p.media_type === 'video' ? (
+                    <div style={{ height: '100%', display: 'grid', placeItems: 'center', fontSize: 11, color: 'var(--accent)' }}>
+                      VIDEO
+                    </div>
+                  ) : (
+                    <img src={p.url} alt="" />
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Tabs below gallery */}
+          <div style={{ marginTop: 24 }}>
+            <div className="tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'overview'}
+                className={`tab-btn ${tab === 'overview' ? 'active' : ''}`}
+                onClick={() => setTab('overview')}
+              >
+                Description &amp; Specs
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'manifest'}
+                className={`tab-btn ${tab === 'manifest' ? 'active' : ''}`}
+                onClick={() => setTab('manifest')}
+              >
+                Package Contents {asset.manifest_entry_count ? `(${asset.manifest_entry_count})` : ''}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'notes'}
+                className={`tab-btn ${tab === 'notes' ? 'active' : ''}`}
+                onClick={() => setTab('notes')}
+              >
+                Internal Notes ({asset.notes.length})
+              </button>
+            </div>
+
+            {tab === 'overview' && (
+              <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                <div>
+                  <h2 style={sectionHeadingStyle}>Description</h2>
+                  <p style={{ margin: 0, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+                    {asset.description || 'No description available yet. Administrators can edit metadata manually or enrich from the original store link.'}
+                  </p>
+                </div>
+
+                <div>
+                  <h2 style={sectionHeadingStyle}>Technical Specifications</h2>
+                  <div className="data-table-wrap">
+                    <table className="data-table">
+                      <tbody>
+                        <tr><td style={{ color: 'var(--text-muted)', width: 160 }}>Library</td><td>{asset.library_name}</td></tr>
+                        <tr><td style={{ color: 'var(--text-muted)' }}>Package Format</td><td>{formatFormatLabel(asset.package_format)}</td></tr>
+                        <tr><td style={{ color: 'var(--text-muted)' }}>Total Size</td><td className="mono">{formatBytes(asset.total_size_bytes)}</td></tr>
+                        <tr><td style={{ color: 'var(--text-muted)' }}>File Count</td><td className="mono">{asset.file_count || '—'}</td></tr>
+                        <tr><td style={{ color: 'var(--text-muted)' }}>Relative Path</td><td className="mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{asset.relative_path}</td></tr>
+                        <tr><td style={{ color: 'var(--text-muted)' }}>Indexed</td><td>{formatDate(asset.indexed_at)}</td></tr>
+                        <tr><td style={{ color: 'var(--text-muted)' }}>Enrichment Status</td><td><span className="badge badge-neutral">{asset.enrichment_status}</span></td></tr>
+                        {Boolean(asset.technical_metadata?.descriptor_file) && (
+                          <tr><td style={{ color: 'var(--text-muted)' }}>Descriptor</td><td className="mono">{String(asset.technical_metadata.descriptor_file)}</td></tr>
+                        )}
+                        {Boolean(asset.technical_metadata?.version_name) && (
+                          <tr><td style={{ color: 'var(--text-muted)' }}>Plugin Version</td><td className="mono">{String(asset.technical_metadata.version_name)}</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {tab === 'manifest' && (
+              <div className="panel">
+                <div style={{ display: 'flex', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}>
+                  <input
+                    className="input"
+                    aria-label="Filter files inside package"
+                    style={{ flex: 1, minWidth: 180 }}
+                    placeholder="Filter files inside package…"
+                    value={manifestFilter}
+                    onChange={(e) => setManifestFilter(e.target.value)}
+                  />
+                  <button type="button" className="btn btn-sm" onClick={() => loadManifest(true)} disabled={manifestLoading}>
+                    <RefreshCw size={13} /> Refresh
+                  </button>
+                </div>
+                {manifestLoading ? (
+                  <div style={{ padding: 24, color: 'var(--text-muted)' }}>Reading package contents (read-only)…</div>
+                ) : manifest?.error ? (
+                  <div style={{ color: '#fda4af' }}>{manifest.error}</div>
+                ) : filteredEntries.length === 0 ? (
+                  <div style={{ color: 'var(--text-muted)' }}>No manifest entries available.</div>
+                ) : (
+                  <div className="data-table-wrap" style={{ maxHeight: 420, overflowY: 'auto' }}>
+                    <table className="data-table" style={{ tableLayout: 'fixed' }}>
+                      <thead>
+                        <tr><th>Path</th><th style={{ textAlign: 'right', width: 96 }}>Size</th></tr>
+                      </thead>
+                      <tbody>
+                        {filteredEntries.slice(0, 500).map((e: any, idx: number) => (
+                          <tr key={idx}>
+                            <td className="mono" style={{ fontSize: 12, wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
+                              {cleanDisplayText(e.path)}
+                            </td>
+                            <td className="mono" style={{ textAlign: 'right', whiteSpace: 'nowrap', fontSize: 12 }}>
+                              {e.is_dir ? 'DIR' : formatBytes(e.size)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {manifest?.truncated && (
+                  <div style={{ marginTop: 8, fontSize: 12, color: 'var(--text-muted)' }}>
+                    Showing first entries (total files: {manifest.entry_count}).
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === 'notes' && (
+              <div className="panel">
+                {!isGuest && (
+                  <form onSubmit={addNote} style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 18 }}>
+                    <textarea
+                      className="textarea"
+                      aria-label="New internal note"
+                      placeholder="Add production note, shader compatibility tip, or licensing reminder…"
+                      value={noteInput}
+                      onChange={(e) => setNoteInput(e.target.value)}
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <select className="select" aria-label="Note visibility" value={noteVis} onChange={(e) => setNoteVis(e.target.value as any)}>
+                        <option value="team">Visible to Team</option>
+                        <option value="private">Private (only me)</option>
+                        {user?.role === 'admin' && <option value="admin">Admins Only</option>}
+                      </select>
+                      <button type="submit" className="btn btn-primary btn-sm">Add Note</button>
+                    </div>
+                  </form>
+                )}
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {asset.notes.length === 0 && (
+                    <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>No notes yet.</div>
+                  )}
+                  {asset.notes.map((n) => (
+                    <div
+                      key={n.id}
+                      style={{
+                        background: 'var(--bg-input)',
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: 'var(--radius-sm)',
+                        padding: 12,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 12, color: 'var(--text-muted)', gap: 8 }}>
+                        <span>
+                          <strong style={{ color: 'var(--text-primary)' }}>{n.author}</strong> · {formatDate(n.created_at)} ·{' '}
+                          <span className="badge badge-neutral">{n.visibility}</span>
+                        </span>
+                        {!isGuest && (user?.role === 'admin' || n.user_id === user?.id) && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost btn-icon"
+                            aria-label="Delete note"
+                            onClick={() => setNoteToDelete(n.id)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
+                      </div>
+                      <div style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{n.content}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Inspector Rail */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
+          <div className="panel">
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              {asset.category && (
+                <span className="badge badge-neutral">
+                  <span className="filter-dot" style={{ background: asset.category.color }} />
+                  {asset.category.name}
+                </span>
+              )}
+              {asset.subcategory && <span className="badge badge-neutral">{asset.subcategory}</span>}
+              <span className={`badge ${asset.availability_status === 'available' ? 'badge-success' : 'badge-danger'}`}>
+                {asset.availability_status}
+              </span>
+            </div>
+
+            <h1 style={{ margin: '6px 0 4px', fontSize: 22, lineHeight: 1.25 }}>{asset.title}</h1>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 13, marginBottom: 14, overflowWrap: 'anywhere' }}>
+              {asset.publisher ? `By ${asset.publisher}` : asset.original_name}
+            </div>
+
+            {asset.ue_versions.length > 0 && (
+              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 16 }}>
+                {asset.ue_versions.map((v) => (
+                  <span key={v} className="ue-pill">UE {v}</span>
+                ))}
+              </div>
+            )}
+
+            {!isGuest && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={`btn ${asset.is_favorite ? 'btn-primary' : ''}`}
+                  aria-pressed={asset.is_favorite}
+                  onClick={toggleFav}
+                >
+                  <Heart size={14} fill={asset.is_favorite ? 'currentColor' : 'none'} />
+                  {asset.is_favorite ? 'Favorited' : 'Favorite'}
+                </button>
+
+                {user?.role === 'admin' && (
+                  <div className="dropdown-wrap" ref={manageRef}>
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-expanded={manageOpen}
+                      aria-haspopup="menu"
+                      onClick={() => setManageOpen((o) => !o)}
+                    >
+                      <Settings2 size={14} /> Manage <ChevronDown size={13} />
+                    </button>
+                    {manageOpen && (
+                      <div className="dropdown-menu" role="menu">
+                        <button type="button" className="dropdown-item" role="menuitem" onClick={openEdit}>
+                          <Edit3 size={14} /> Edit Metadata
+                        </button>
+                        <button type="button" className="dropdown-item" role="menuitem" onClick={triggerReindex}>
+                          <RefreshCw size={14} /> Reindex Asset
+                        </button>
+                        {asset.links.length > 0 && (
+                          <button type="button" className="dropdown-item" role="menuitem" onClick={triggerEnrich}>
+                            <Sparkles size={14} /> Enrich Metadata
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Downloads */}
+            <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }}>
+              <h2 style={sectionHeadingStyle}>Downloads</h2>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {asset.versions.map((v) => {
+                  const fmtLabel = formatFormatLabel(v.package_format);
+                  const displayLabel =
+                    v.label.trim().toUpperCase() === fmtLabel.trim().toUpperCase()
+                      ? v.ue_version
+                        ? `UE ${v.ue_version} Archive`
+                        : 'Download Package'
+                      : v.label;
+                  return (
+                    <a
+                      key={v.id}
+                      href={v.download_url}
+                      className={`btn ${v.is_primary ? 'btn-primary' : ''}`}
+                      style={{ justifyContent: 'space-between', height: 'auto', padding: '9px 12px', gap: 8 }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 8, textAlign: 'left', minWidth: 0 }}>
+                        <Download size={14} style={{ flexShrink: 0 }} />
+                        <span style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, fontSize: 13 }}>{displayLabel}</div>
+                          <div style={{ fontSize: 11, opacity: 0.8 }}>
+                            {fmtLabel}
+                            {v.requires_zip_build ? ' · On-demand ZIP' : ''}
+                          </div>
+                        </span>
+                      </span>
+                      <span className="mono" style={{ fontSize: 11.5, flexShrink: 0 }}>{formatBytes(v.size_bytes)}</span>
+                    </a>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Network Path */}
+            <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
+              <h2 style={sectionHeadingStyle}>Read-Only Network Source Path</h2>
+              <div className="path-box">
+                <span style={{ fontSize: 11.5 }}>{asset.display_path}</span>
+                <button type="button" className="btn btn-sm" onClick={() => copyText(asset.display_path, 'network path')}>
+                  <Copy size={12} /> Copy
+                </button>
+              </div>
+            </div>
+
+            {/* Marketplace Links */}
+            {marketplaceLinks.length > 0 && (
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
+                <h2 style={sectionHeadingStyle}>Marketplace Links</h2>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {marketplaceLinks.map((l) => (
+                    <a
+                      key={l.id}
+                      href={l.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn btn-sm"
+                      style={{ justifyContent: 'space-between' }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                        <ExternalLink size={12} /> {formatMarketplaceLabel(l.marketplace)}
+                      </span>
+                      <span className={`badge ${l.status === 'valid' ? 'badge-success' : l.status === 'broken' ? 'badge-danger' : 'badge-neutral'}`}>
+                        {l.status}
+                      </span>
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Reference Links (Wikipedia, YouTube, GitHub, External) */}
+            {referenceLinks.length > 0 && (
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
+                <h2 style={sectionHeadingStyle}>Reference Links</h2>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {referenceLinks.map((l) => (
+                    <a
+                      key={l.id}
+                      href={l.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn btn-sm"
+                      style={{ justifyContent: 'space-between' }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                        <ExternalLink size={12} /> {formatMarketplaceLabel(l.marketplace)}
+                      </span>
+                      <span className={`badge ${l.status === 'valid' ? 'badge-success' : l.status === 'broken' ? 'badge-danger' : 'badge-neutral'}`}>
+                        {l.status}
+                      </span>
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Tags */}
+            {(asset.tags.length > 0 || !isGuest) && (
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
+                <h2 style={sectionHeadingStyle}>Tags</h2>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: isGuest ? 0 : 8 }}>
+                  {asset.tags.map((t) => (
+                    <span key={t.id} className="badge badge-cyan" style={isGuest ? undefined : { paddingRight: 3 }}>
+                      #{t.name}
+                      {!isGuest && (
+                        <button
+                          type="button"
+                          className="tag-remove-btn"
+                          aria-label={`Remove tag ${t.name}`}
+                          onClick={() => removeTag(t.id)}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+                {!isGuest && (
+                  <form onSubmit={addTag} style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="input"
+                      aria-label="Add tag"
+                      style={{ flex: 1, minWidth: 0, height: 32, padding: '0 9px' }}
+                      placeholder="Add tag…"
+                      value={tagInput}
+                      onChange={(e) => setTagInput(e.target.value)}
+                    />
+                    <button type="submit" className="btn btn-sm">Add</button>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* Collections */}
+            {(asset.collections.length > 0 || (!isGuest && collections.length > 0)) && (
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
+                <h2 style={sectionHeadingStyle}>Collections</h2>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: isGuest ? 0 : 8 }}>
+                  {asset.collections.map((c) => (
+                    <span key={c.id} className="badge badge-accent">{c.name}</span>
+                  ))}
+                </div>
+                {!isGuest && collections.length > 0 && (
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <select
+                      className="select"
+                      aria-label="Select collection"
+                      style={{ flex: 1, minWidth: 0, height: 32, padding: '0 8px' }}
+                      value={selectedCol}
+                      onChange={(e) => setSelectedCol(e.target.value)}
+                    >
+                      <option value="">Assign to collection…</option>
+                      {collections.map((c) => (
+                        <option key={c.id} value={c.id}>{c.name} ({c.scope})</option>
+                      ))}
+                    </select>
+                    <button type="button" className="btn btn-sm" onClick={addToCol} disabled={!selectedCol}>
+                      <FolderPlus size={12} /> Add
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Related Assets */}
+      {asset.related_assets.length > 0 && (
+        <div style={{ marginTop: 32 }}>
+          <h2 style={{ margin: '0 0 14px', fontSize: 17 }}>Related Assets</h2>
+          <div className="asset-grid size-sm">
+            {asset.related_assets.map((r) => (
+              <Link key={r.id} to={`/assets/${r.id}`} className="asset-card">
+                <div className="asset-thumb">
+                  {r.primary_preview_url ? (
+                    <img src={r.primary_preview_url} alt={r.title} />
+                  ) : (
+                    <div className="asset-thumb-fallback">
+                      <span className="fallback-cat">{r.category?.name}</span>
+                    </div>
+                  )}
+                </div>
+                <div className="asset-body">
+                  <div className="asset-title">{r.title}</div>
+                  <div className="asset-meta">
+                    <span>{formatFormatLabel(r.package_format)}</span>
+                    <span className="mono">{formatBytes(r.total_size_bytes)}</span>
+                  </div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <Modal
+        open={editOpen}
+        onClose={() => setEditOpen(false)}
+        title="Edit Asset Metadata"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setEditOpen(false)}>Cancel</button>
+            <button type="submit" form="asset-edit-form" className="btn btn-primary">Save Metadata</button>
+          </>
+        }
+      >
+        <form id="asset-edit-form" onSubmit={saveEdit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="field">
+            <label htmlFor="edit-title">Title</label>
+            <input id="edit-title" className="input" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} required />
+          </div>
+          <div className="field">
+            <label htmlFor="edit-cat">Category</label>
+            <select id="edit-cat" className="select" value={editCat} onChange={(e) => setEditCat(e.target.value)}>
+              {categories.map((c) => <option key={c.slug} value={c.slug}>{c.name}</option>)}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="edit-pub">Publisher</label>
+            <input id="edit-pub" className="input" value={editPublisher} onChange={(e) => setEditPublisher(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="edit-desc">Description</label>
+            <textarea id="edit-desc" className="textarea" rows={5} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(noteToDelete)}
+        onClose={() => setNoteToDelete(null)}
+        onConfirm={confirmDeleteNote}
+        title="Delete Note"
+        message="Remove this internal note permanently? This does not affect any source files."
+        confirmLabel="Delete Note"
+        danger
+      />
+    </div>
+  );
+};

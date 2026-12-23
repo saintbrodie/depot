@@ -1,0 +1,244 @@
+"""Lightweight persistent SQLite background job queue with restart recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.database import get_session_factory
+from app.models.asset import Asset
+from app.models.job import BackgroundJob
+from app.services.archives import enforce_archive_cache_limit
+from app.services.enrichment import (
+    USER_AGENT,
+    enrich_asset_sync,
+    enrich_from_zip_archive,
+    enrich_vigilante_and_local_heuristics,
+)
+from app.services.indexer import reindex_single_asset, scan_library
+from app.models.library import Library
+
+logger = logging.getLogger(__name__)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def enqueue_job(
+    db: Session,
+    job_type: str,
+    *,
+    library_id: str | None = None,
+    asset_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+    created_by: str | None = None,
+) -> BackgroundJob:
+    job = BackgroundJob(
+        job_type=job_type,
+        library_id=library_id,
+        asset_id=asset_id,
+        status="queued",
+        stage="Queued",
+        payload_json=json.dumps(payload or {}),
+        created_by=created_by,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+class JobWorker:
+    def __init__(self) -> None:
+        self._task: asyncio.Task | None = None
+        self._stop_event: asyncio.Event | None = None
+
+    async def start(self) -> None:
+        self._stop_event = asyncio.Event()
+        # Recover any orphaned running jobs from an unclean restart
+        factory = get_session_factory()
+        with factory() as db:
+            orphans = db.scalars(
+                select(BackgroundJob).where(BackgroundJob.status == "running")
+            ).all()
+            for j in orphans:
+                j.status = "queued"
+                j.stage = "Resuming after server restart"
+            if orphans:
+                db.commit()
+        self._task = asyncio.create_task(self._loop(), name="depot-job-worker")
+        logger.info("Background job worker started")
+
+    async def stop(self) -> None:
+        if self._stop_event:
+            self._stop_event.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        logger.info("Background job worker stopped")
+
+    async def _loop(self) -> None:
+        stop_event = self._stop_event
+        if stop_event is None:
+            return
+        while not stop_event.is_set():
+            job_id: str | None = None
+            factory = get_session_factory()
+            try:
+                with factory() as db:
+                    job = db.scalar(
+                        select(BackgroundJob)
+                        .where(BackgroundJob.status == "queued")
+                        .order_by(BackgroundJob.created_at.asc())
+                        .limit(1)
+                    )
+                    if job is not None:
+                        job_id = job.id
+                        job.status = "running"
+                        job.started_at = _utcnow()
+                        job.stage = "Starting"
+                        db.commit()
+            except Exception as exc:
+                logger.exception("Error polling job queue: %s", exc)
+
+            if job_id:
+                await asyncio.to_thread(self._execute_job, job_id)
+            else:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    pass
+
+    def _execute_job(self, job_id: str) -> None:
+        factory = get_session_factory()
+        with factory() as db:
+            job = db.get(BackgroundJob, job_id)
+            if job is None or job.status == "cancelled":
+                return
+
+            payload = json.loads(job.payload_json or "{}")
+
+            def _progress(cur: int, total: int, stage: str) -> None:
+                job.progress_current = cur
+                job.progress_total = total
+                job.stage = stage[:190]
+                db.commit()
+
+            try:
+                if job.job_type == "scan_library" and job.library_id:
+                    result = scan_library(
+                        db,
+                        job.library_id,
+                        force=bool(payload.get("force", False)),
+                        compute_dir_sizes=bool(payload.get("compute_dir_sizes", False)),
+                        progress_cb=_progress,
+                    )
+                elif job.job_type == "reindex_asset" and job.asset_id:
+                    _progress(0, 1, "Reindexing asset")
+                    result = reindex_single_asset(db, job.asset_id)
+                    _progress(1, 1, "Reindex complete")
+                elif job.job_type == "enrich_asset" and job.asset_id:
+                    _progress(0, 1, "Fetching public marketplace metadata")
+                    result = enrich_asset_sync(db, job.asset_id, rate_limit_sec=0.35, max_images=5)
+                    _progress(1, 1, f"Enrichment: {result.get('status')}")
+                elif job.job_type == "enrich_library" and job.library_id:
+                    only_pending = bool(payload.get("only_pending", True))
+                    stmt = select(Asset.id).where(Asset.library_id == job.library_id)
+                    if only_pending:
+                        stmt = stmt.where(
+                            Asset.enrichment_status.in_(["pending", "failed", "error", "no_link"])
+                        )
+                    asset_ids = list(db.scalars(stmt.order_by(Asset.relative_path)).all())
+                    total = len(asset_ids)
+                    stats = {
+                        "status": "completed",
+                        "total": total,
+                        "enriched": 0,
+                        "local_enriched": 0,
+                        "blocked": 0,
+                        "broken": 0,
+                        "failed": 0,
+                    }
+                    if total == 0:
+                        _progress(0, 0, "All assets already enriched")
+                        result = stats
+                    else:
+                        lib = db.get(Library, job.library_id)
+                        headers = {
+                            "User-Agent": USER_AGENT,
+                            "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+                            "Accept-Language": "en-US,en;q=0.8",
+                        }
+                        with httpx.Client(headers=headers, follow_redirects=True, timeout=14.0) as client:
+                            for idx, aid in enumerate(asset_ids, start=1):
+                                db.refresh(job)
+                                if job.status == "cancelled":
+                                    return
+                                asset = db.get(Asset, aid)
+                                if asset is None:
+                                    continue
+                                title_short = (asset.title or asset.original_name or "")[:48]
+                                _progress(idx, total, f"Enriching {idx}/{total} — {title_short}")
+                                is_vig = asset.relative_path.replace("\\", "/").lower().startswith("vigilante/")
+                                if is_vig and not asset.links:
+                                    if lib:
+                                        enrich_from_zip_archive(db, asset, lib)
+                                    enrich_vigilante_and_local_heuristics(db, asset)
+                                    asset.enrichment_status = "local_enriched" if asset.description else "local_only"
+                                    db.commit()
+                                    stats["local_enriched"] += 1
+                                    continue
+                                res = enrich_asset_sync(
+                                    db,
+                                    aid,
+                                    client=client,
+                                    allow_fab_search_fallback=True,
+                                    rate_limit_sec=0.35,
+                                    max_images=5,
+                                )
+                                st = res.get("status", "failed")
+                                if st == "enriched":
+                                    stats["enriched"] += 1
+                                elif st == "local_enriched":
+                                    stats["local_enriched"] += 1
+                                elif st == "blocked":
+                                    stats["blocked"] += 1
+                                elif st == "broken":
+                                    stats["broken"] += 1
+                                else:
+                                    stats["failed"] += 1
+                        result = stats
+                elif job.job_type == "cache_cleanup":
+                    _progress(0, 1, "Cleaning archive cache")
+                    result = enforce_archive_cache_limit()
+                    _progress(1, 1, "Cache cleanup complete")
+                else:
+                    raise ValueError(f"Unsupported job type: {job.job_type}")
+
+                job.status = "completed"
+                job.result_json = json.dumps(result, default=str)
+                job.stage = result.get("status", "Completed")
+                job.finished_at = _utcnow()
+                db.commit()
+            except Exception as exc:
+                logger.exception("Job %s (%s) failed", job.id, job.job_type)
+                job.status = "failed"
+                job.error_message = str(exc)[:1000]
+                job.stage = "Failed"
+                job.finished_at = _utcnow()
+                db.commit()
+
+
+job_worker = JobWorker()

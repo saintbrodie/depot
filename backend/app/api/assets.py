@@ -1,0 +1,350 @@
+"""Asset browsing, search, detail, manifest, manual editing, and bulk actions API."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session
+
+from app.api.deps import (
+    get_client_ip,
+    get_current_user,
+    require_admin,
+    require_non_guest,
+    serialize_asset_detail,
+    serialize_asset_summary,
+)
+from app.core.security import log_audit
+from app.database import get_db
+from app.models.asset import Asset
+from app.models.library import Library
+from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
+from app.models.user import User
+from app.services.archives import get_or_build_manifest
+from app.services.descriptors import slugify
+from app.services.jobs import enqueue_job
+from app.services.search import search_assets, sync_asset_fts
+
+router = APIRouter(prefix="/api/assets", tags=["assets"])
+
+
+class AssetUpdateRequest(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    publisher: str | None = None
+    category_slug: str | None = None
+    subcategory: str | None = None
+    ue_versions: list[str] | None = None
+
+
+class BulkActionRequest(BaseModel):
+    asset_ids: list[str] = Field(min_length=1, max_length=500)
+    action: str = Field(
+        pattern="^(add_tags|remove_tags|add_to_collection|set_category|set_publisher|reindex|enrich)$"
+    )
+    tag_names: list[str] = Field(default_factory=list)
+    collection_id: str | None = None
+    category_slug: str | None = None
+    publisher: str | None = None
+
+
+def _favorite_set(db: Session, user_id: str) -> set[str]:
+    return set(db.scalars(select(Favorite.asset_id).where(Favorite.user_id == user_id)).all())
+
+
+@router.get("")
+def list_assets(
+    q: str | None = Query(default=None),
+    library_id: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    subcategory: str | None = Query(default=None),
+    tags: str | None = Query(default=None, description="Comma-separated tag slugs"),
+    publisher: str | None = Query(default=None),
+    ue_version: str | None = Query(default=None),
+    package_format: str | None = Query(default=None),
+    min_size: int | None = Query(default=None),
+    max_size: int | None = Query(default=None),
+    collection_id: str | None = Query(default=None),
+    availability: str | None = Query(default=None),
+    has_preview: bool | None = Query(default=None),
+    has_link: bool | None = Query(default=None),
+    favorites_only: bool = Query(default=False),
+    sort: str = Query(default="recent"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=36, ge=1, le=120),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    tag_slugs = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
+    result = search_assets(
+        db,
+        q=q,
+        library_id=library_id,
+        category_slug=category,
+        subcategory=subcategory,
+        tag_slugs=tag_slugs,
+        publisher=publisher,
+        ue_version=ue_version,
+        package_format=package_format,
+        min_size=min_size,
+        max_size=max_size,
+        collection_id=collection_id,
+        availability=availability,
+        has_preview=has_preview,
+        has_link=has_link,
+        favorites_user_id=user.id if favorites_only else None,
+        sort="relevance" if (q and sort == "recent") else sort,
+        page=page,
+        page_size=page_size,
+    )
+    favs = _favorite_set(db, user.id)
+    return {
+        "items": [serialize_asset_summary(a, favorite_ids=favs) for a in result["items"]],
+        "total": result["total"],
+        "page": result["page"],
+        "page_size": result["page_size"],
+        "total_pages": result["total_pages"],
+        "facets": result["facets"],
+    }
+
+
+@router.get("/shelves")
+def get_shelves(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    favs = _favorite_set(db, user.id)
+    recent_added = db.scalars(select(Asset).order_by(desc(Asset.indexed_at)).limit(8)).all()
+    recent_viewed = db.scalars(
+        select(Asset).where(Asset.last_viewed_at.is_not(None)).order_by(desc(Asset.last_viewed_at)).limit(8)
+    ).all()
+    top_downloaded = db.scalars(
+        select(Asset).where(Asset.download_count > 0).order_by(desc(Asset.download_count)).limit(8)
+    ).all()
+    return {
+        "recently_added": [serialize_asset_summary(a, favorite_ids=favs) for a in recent_added],
+        "recently_viewed": [serialize_asset_summary(a, favorite_ids=favs) for a in recent_viewed],
+        "frequently_downloaded": [serialize_asset_summary(a, favorite_ids=favs) for a in top_downloaded],
+    }
+
+
+@router.get("/{asset_id}")
+def get_asset_detail(
+    asset_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    asset = db.get(Asset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+
+    asset.view_count = (asset.view_count or 0) + 1
+    asset.last_viewed_at = datetime.now(timezone.utc)
+    db.commit()
+
+    detail = serialize_asset_detail(db, asset, user)
+
+    # Related assets (same category or subcategory)
+    rel_stmt = select(Asset).where(Asset.id != asset.id)
+    if asset.category_id:
+        rel_stmt = rel_stmt.where(Asset.category_id == asset.category_id)
+    related = db.scalars(rel_stmt.order_by(desc(Asset.download_count), desc(Asset.indexed_at)).limit(6)).all()
+    favs = _favorite_set(db, user.id)
+    detail["related_assets"] = [serialize_asset_summary(r, favorite_ids=favs) for r in related]
+    return detail
+
+
+@router.patch("/{asset_id}")
+def update_asset(
+    asset_id: str,
+    body: AssetUpdateRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    asset = db.get(Asset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+
+    overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
+    if body.title is not None:
+        asset.title = body.title.strip()
+        asset.slug = slugify(asset.title)
+        overrides.add("title")
+    if body.description is not None:
+        asset.description = body.description
+        overrides.add("description")
+    if body.publisher is not None:
+        asset.publisher = body.publisher.strip() or None
+        overrides.add("publisher")
+    if body.category_slug is not None:
+        cat = db.scalar(select(Category).where(Category.slug == body.category_slug))
+        if cat is None:
+            raise HTTPException(status_code=400, detail="Unknown category")
+        asset.category_id = cat.id
+        overrides.add("category_id")
+    if body.subcategory is not None:
+        asset.subcategory = body.subcategory.strip() or None
+        overrides.add("subcategory")
+    if body.ue_versions is not None:
+        asset.ue_versions_json = json.dumps(sorted(set(body.ue_versions)))
+        overrides.add("ue_versions")
+
+    asset.manual_override_fields_json = json.dumps(sorted(overrides))
+    sync_asset_fts(db, asset.id)
+    db.commit()
+    db.refresh(asset)
+    log_audit(db, "asset_edit", "asset", asset.id, user=admin, ip_address=get_client_ip(request))
+    return serialize_asset_detail(db, asset, admin)
+
+
+@router.get("/{asset_id}/manifest")
+def get_asset_manifest(
+    asset_id: str,
+    refresh: bool = Query(default=False),
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    asset = db.get(Asset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    library = db.get(Library, asset.library_id)
+    if library is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    try:
+        return get_or_build_manifest(db, asset, library, refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Unable to inspect package manifest: {exc}")
+
+
+@router.post("/{asset_id}/reindex")
+def reindex_asset(
+    asset_id: str,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    if db.get(Asset, asset_id) is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    job = enqueue_job(db, "reindex_asset", asset_id=asset_id, created_by=admin.id)
+    return {"job_id": job.id, "status": job.status}
+
+
+@router.post("/{asset_id}/enrich")
+def enrich_asset(
+    asset_id: str,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    if db.get(Asset, asset_id) is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    job = enqueue_job(db, "enrich_asset", asset_id=asset_id, created_by=admin.id)
+    return {"job_id": job.id, "status": job.status}
+
+
+@router.post("/bulk")
+def bulk_action(
+    body: BulkActionRequest,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    affected = 0
+    jobs_queued = 0
+
+    if body.action in ("set_category", "set_publisher", "reindex", "enrich") and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Administrator role required for this bulk action")
+
+    if body.action in ("add_tags", "remove_tags"):
+        for tname in body.tag_names:
+            tname_clean = tname.strip()
+            if not tname_clean:
+                continue
+            tslug = slugify(tname_clean)
+            tag = db.scalar(select(Tag).where(Tag.slug == tslug))
+            if body.action == "add_tags" and tag is None:
+                tag = Tag(name=tname_clean, slug=tslug)
+                db.add(tag)
+                db.flush()
+            if tag is None:
+                continue
+            for aid in body.asset_ids:
+                if db.get(Asset, aid) is None:
+                    continue
+                existing = db.scalar(
+                    select(AssetTag).where(AssetTag.asset_id == aid, AssetTag.tag_id == tag.id)
+                )
+                if body.action == "add_tags" and existing is None:
+                    db.add(AssetTag(asset_id=aid, tag_id=tag.id, added_by=user.id))
+                    affected += 1
+                elif body.action == "remove_tags" and existing is not None:
+                    db.delete(existing)
+                    affected += 1
+        db.commit()
+        for aid in body.asset_ids:
+            sync_asset_fts(db, aid)
+        db.commit()
+
+    elif body.action == "add_to_collection":
+        if not body.collection_id:
+            raise HTTPException(status_code=400, detail="collection_id is required")
+        col = db.get(Collection, body.collection_id)
+        if col is None:
+            raise HTTPException(status_code=404, detail="Collection not found")
+        if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
+            raise HTTPException(status_code=403, detail="Cannot modify another user's personal collection")
+        for aid in body.asset_ids:
+            if db.get(Asset, aid) is None:
+                continue
+            exists = db.scalar(
+                select(CollectionAsset).where(
+                    CollectionAsset.collection_id == col.id, CollectionAsset.asset_id == aid
+                )
+            )
+            if exists is None:
+                db.add(CollectionAsset(collection_id=col.id, asset_id=aid, added_by=user.id))
+                affected += 1
+        db.commit()
+
+    elif body.action == "set_category":
+        cat = db.scalar(select(Category).where(Category.slug == body.category_slug))
+        if cat is None:
+            raise HTTPException(status_code=400, detail="Unknown category")
+        for aid in body.asset_ids:
+            asset = db.get(Asset, aid)
+            if asset is None:
+                continue
+            asset.category_id = cat.id
+            overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
+            overrides.add("category_id")
+            asset.manual_override_fields_json = json.dumps(sorted(overrides))
+            sync_asset_fts(db, aid)
+            affected += 1
+        db.commit()
+
+    elif body.action == "set_publisher":
+        pub_val = (body.publisher or "").strip() or None
+        for aid in body.asset_ids:
+            asset = db.get(Asset, aid)
+            if asset is None:
+                continue
+            asset.publisher = pub_val
+            overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
+            overrides.add("publisher")
+            asset.manual_override_fields_json = json.dumps(sorted(overrides))
+            sync_asset_fts(db, aid)
+            affected += 1
+        db.commit()
+
+    elif body.action == "reindex":
+        for aid in body.asset_ids:
+            if db.get(Asset, aid):
+                enqueue_job(db, "reindex_asset", asset_id=aid, created_by=user.id)
+                jobs_queued += 1
+
+    elif body.action == "enrich":
+        for aid in body.asset_ids:
+            if db.get(Asset, aid):
+                enqueue_job(db, "enrich_asset", asset_id=aid, created_by=user.id)
+                jobs_queued += 1
+
+    return {"status": "ok", "affected": affected, "jobs_queued": jobs_queued}

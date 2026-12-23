@@ -1,0 +1,384 @@
+"""Storage & Libraries management endpoints including connection test, dry-run, scan & relocation."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.api.deps import get_client_ip, get_current_user, require_admin, serialize_library
+from app.core.path_guard import check_library_accessibility
+from app.core.security import log_audit
+from app.database import get_db
+from app.models.job import BackgroundJob
+from app.models.library import Library, LibraryRelocationLog
+from app.models.user import User
+from app.services.discovery import run_dry_run_discovery
+from app.services.indexer import apply_library_relocation, preview_library_relocation
+from app.services.jobs import enqueue_job
+
+router = APIRouter(prefix="/api/libraries", tags=["libraries"])
+
+
+class LibraryCreateRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=160)
+    library_type: str = Field(default="unreal")
+    root_path: str = Field(min_length=1)
+    unc_path: str | None = None
+    access_mode: str = Field(default="read_only", pattern="^(read_only)$")
+    enabled: bool = True
+    scan_schedule_cron: str | None = None
+    scan_concurrency: int = Field(default=4, ge=1, le=16)
+    discovery_config: dict[str, Any] = Field(default_factory=dict)
+
+
+class LibraryUpdateRequest(BaseModel):
+    name: str | None = None
+    library_type: str | None = None
+    unc_path: str | None = None
+    enabled: bool | None = None
+    scan_schedule_cron: str | None = None
+    scan_concurrency: int | None = Field(default=None, ge=1, le=16)
+    discovery_config: dict[str, Any] | None = None
+
+
+class TestPathRequest(BaseModel):
+    root_path: str | None = None
+
+
+class DryRunRequest(BaseModel):
+    compute_dir_sizes: bool = False
+    max_items: int | None = Field(default=None, ge=1, le=20000)
+
+
+class ScanRequest(BaseModel):
+    force: bool = False
+    compute_dir_sizes: bool | None = None
+
+
+class RelocateRequest(BaseModel):
+    new_root_path: str = Field(min_length=1)
+    new_unc_path: str | None = None
+
+
+class EnrichRequest(BaseModel):
+    only_pending: bool = True
+
+
+@router.get("")
+def list_libraries(_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    libs = db.scalars(select(Library).order_by(Library.created_at.asc())).all()
+    return {"items": [serialize_library(l) for l in libs]}
+
+
+@router.get("/{library_id}")
+def get_library(library_id: str, _user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    logs = db.scalars(
+        select(LibraryRelocationLog)
+        .where(LibraryRelocationLog.library_id == library_id)
+        .order_by(LibraryRelocationLog.created_at.desc())
+        .limit(10)
+    ).all()
+    data = serialize_library(lib)
+    data["relocation_history"] = [
+        {
+            "id": r.id,
+            "old_root_path": r.old_root_path,
+            "new_root_path": r.new_root_path,
+            "matched_count": r.matched_count,
+            "missing_count": r.missing_count,
+            "new_count": r.new_count,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in logs
+    ]
+    return data
+
+
+@router.post("", status_code=201)
+def create_library(
+    body: LibraryCreateRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    access = check_library_accessibility(body.root_path)
+    lib = Library(
+        name=body.name.strip(),
+        library_type=body.library_type.strip(),
+        root_path=body.root_path.strip(),
+        unc_path=(body.unc_path or "").strip() or access.resolved_unc,
+        access_mode="read_only",
+        enabled=body.enabled,
+        health_status=access.status,
+        last_health_check_at=datetime.now(timezone.utc),
+        last_error=access.error,
+        scan_schedule_cron=(body.scan_schedule_cron or "").strip() or None,
+        scan_concurrency=body.scan_concurrency,
+        discovery_config_json=json.dumps(body.discovery_config),
+    )
+    db.add(lib)
+    db.commit()
+    db.refresh(lib)
+    log_audit(
+        db,
+        "library_create",
+        "library",
+        lib.id,
+        user=admin,
+        details={"name": lib.name, "root_path": lib.root_path},
+        ip_address=get_client_ip(request),
+    )
+    return serialize_library(lib)
+
+
+@router.patch("/{library_id}")
+def update_library(
+    library_id: str,
+    body: LibraryUpdateRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    if body.name is not None:
+        lib.name = body.name.strip()
+    if body.library_type is not None:
+        lib.library_type = body.library_type.strip()
+    if body.unc_path is not None:
+        lib.unc_path = body.unc_path.strip() or None
+    if body.enabled is not None:
+        lib.enabled = body.enabled
+    if body.scan_schedule_cron is not None:
+        lib.scan_schedule_cron = body.scan_schedule_cron.strip() or None
+    if body.scan_concurrency is not None:
+        lib.scan_concurrency = body.scan_concurrency
+    if body.discovery_config is not None:
+        lib.discovery_config_json = json.dumps(body.discovery_config)
+    db.commit()
+    db.refresh(lib)
+    log_audit(db, "library_update", "library", lib.id, user=admin, ip_address=get_client_ip(request))
+    return serialize_library(lib)
+
+
+@router.delete("/{library_id}")
+def delete_library(
+    library_id: str,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    name = lib.name
+    db.delete(lib)
+    db.commit()
+    log_audit(
+        db,
+        "library_delete",
+        "library",
+        library_id,
+        user=admin,
+        details={"name": name},
+        ip_address=get_client_ip(request),
+    )
+    return {"status": "deleted"}
+
+
+@router.post("/test-path")
+def test_arbitrary_path(body: TestPathRequest, _admin: User = Depends(require_admin)):
+    if not body.root_path:
+        raise HTTPException(status_code=400, detail="root_path is required")
+    res = check_library_accessibility(body.root_path)
+    return {
+        "accessible": res.accessible,
+        "status": res.status,
+        "latency_ms": res.latency_ms,
+        "entry_count": res.entry_count,
+        "resolved_unc": res.resolved_unc,
+        "error": res.error,
+        "access_mode": "read_only",
+    }
+
+
+@router.post("/{library_id}/test")
+def test_library_connection(
+    library_id: str,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    res = check_library_accessibility(lib.root_path)
+    lib.health_status = res.status
+    lib.last_health_check_at = datetime.now(timezone.utc)
+    lib.last_error = res.error
+    if res.resolved_unc and not lib.unc_path:
+        lib.unc_path = res.resolved_unc
+    db.commit()
+    return {
+        "accessible": res.accessible,
+        "status": res.status,
+        "latency_ms": res.latency_ms,
+        "entry_count": res.entry_count,
+        "resolved_unc": res.resolved_unc,
+        "error": res.error,
+        "access_mode": "read_only",
+    }
+
+
+@router.post("/{library_id}/dry-run")
+def dry_run_library(
+    library_id: str,
+    body: DryRunRequest = DryRunRequest(),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    access = check_library_accessibility(lib.root_path)
+    if not access.accessible:
+        raise HTTPException(status_code=503, detail=access.error or "Library path is offline")
+
+    override = json.loads(lib.discovery_config_json or "{}")
+    override["compute_dir_sizes"] = body.compute_dir_sizes
+    report = run_dry_run_discovery(lib.root_path, config_override=override, max_items=body.max_items)
+    return {
+        "library_id": lib.id,
+        "root_path": report.root_path,
+        "elapsed_ms": report.elapsed_ms,
+        "total_assets": report.total_assets,
+        "total_versions": report.total_versions,
+        "total_size_bytes": report.total_size_bytes,
+        "category_counts": report.category_counts,
+        "format_counts": report.format_counts,
+        "links_found": report.links_found,
+        "assets_with_links": report.assets_with_links,
+        "suspected_dead_links": report.suspected_dead_links,
+        "assets_with_local_previews": report.assets_with_local_previews,
+        "assets_with_videos": report.assets_with_videos,
+        "assets_with_descriptors": report.assets_with_descriptors,
+        "warnings": report.warnings,
+        "sample_assets": report.sample_assets,
+    }
+
+
+@router.post("/{library_id}/scan")
+def trigger_scan(
+    library_id: str,
+    body: ScanRequest = ScanRequest(),
+    request: Request = None,  # type: ignore[assignment]
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    existing = db.scalar(
+        select(BackgroundJob)
+        .where(
+            BackgroundJob.library_id == lib.id,
+            BackgroundJob.job_type == "scan_library",
+            BackgroundJob.status.in_(["queued", "running"]),
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return {"job_id": existing.id, "status": existing.status, "already_running": True}
+    job = enqueue_job(
+        db,
+        "scan_library",
+        library_id=lib.id,
+        payload={"force": body.force, "compute_dir_sizes": bool(body.compute_dir_sizes) if body.compute_dir_sizes is not None else False},
+        created_by=admin.id,
+    )
+    if request:
+        log_audit(db, "library_scan_queued", "library", lib.id, user=admin, ip_address=get_client_ip(request))
+    return {"job_id": job.id, "status": job.status, "already_running": False}
+
+
+@router.post("/{library_id}/enrich")
+def trigger_library_enrich(
+    library_id: str,
+    body: EnrichRequest = EnrichRequest(),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    existing = db.scalar(
+        select(BackgroundJob)
+        .where(
+            BackgroundJob.library_id == lib.id,
+            BackgroundJob.job_type == "enrich_library",
+            BackgroundJob.status.in_(["queued", "running"]),
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return {"job_id": existing.id, "status": existing.status, "already_running": True}
+    job = enqueue_job(
+        db,
+        "enrich_library",
+        library_id=lib.id,
+        payload={"only_pending": body.only_pending},
+        created_by=admin.id,
+    )
+    return {"job_id": job.id, "status": job.status, "already_running": False}
+
+
+@router.post("/{library_id}/relocate/preview")
+def relocate_preview(
+    library_id: str,
+    body: RelocateRequest,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        return preview_library_relocation(db, library_id, body.new_root_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/{library_id}/relocate/apply")
+def relocate_apply(
+    library_id: str,
+    body: RelocateRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        result = apply_library_relocation(
+            db,
+            library_id,
+            new_root_path=body.new_root_path,
+            new_unc_path=body.new_unc_path,
+            performed_by=admin.id,
+        )
+        log_audit(
+            db,
+            "library_relocate",
+            "library",
+            library_id,
+            user=admin,
+            details=result,
+            ip_address=get_client_ip(request),
+        )
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))

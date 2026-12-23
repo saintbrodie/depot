@@ -1,0 +1,134 @@
+"""Application configuration backed by environment variables and .env files."""
+
+from __future__ import annotations
+
+import shutil
+from functools import lru_cache
+from pathlib import Path
+from typing import List
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="DEPOT_",
+        env_file=(str(PROJECT_ROOT / ".env"), ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Server
+    host: str = "127.0.0.1"
+    port: int = 8000
+    expose_lan: bool = False
+    debug: bool = False
+
+    # Application storage (kept strictly separate from source asset libraries)
+    data_dir: str = str(PROJECT_ROOT / "data")
+    database_url: str = ""
+
+    # Security & authentication
+    secret_key: str = "change-this-secret-key-in-production"
+    auth_enabled: bool = True
+    session_hours: int = 72
+    cookie_secure: bool = False
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://127.0.0.1:8000"
+
+    # Initial admin user
+    admin_username: str = "admin"
+    admin_email: str = "admin@local.depot"
+    admin_display_name: str = "Administrator"
+    admin_password: str = "depot-admin-change-me"
+
+    # Preconfigured initial Unreal Engine library (optional; configure in UI or .env)
+    default_unreal_name: str = "Unreal Engine"
+    default_unreal_path: str = ""
+    default_unreal_unc: str = ""
+
+    # Performance & cache limits
+    archive_cache_max_gb: float = Field(default=20.0, ge=0.5)
+    archive_compression_level: int = Field(default=1, ge=0, le=9)
+    max_concurrent_compressions: int = Field(default=2, ge=1, le=8)
+    scan_concurrency: int = Field(default=4, ge=1, le=16)
+    compute_dir_sizes: bool = True
+    dir_size_timeout_sec: float = Field(default=2.5, ge=0.2)
+    max_manifest_entries: int = Field(default=2500, ge=100, le=20000)
+
+    # Metadata enrichment
+    enrich_enabled: bool = True
+    enrich_rate_limit_sec: float = Field(default=1.5, ge=0.2)
+    enrich_timeout_sec: float = Field(default=12.0, ge=2.0)
+
+    # Optional external tools
+    sevenzip_path: str = ""
+
+    # Future semantic search provider
+    semantic_provider: str = "none"
+    semantic_endpoint: str = ""
+    semantic_model: str = ""
+
+    @property
+    def data_path(self) -> Path:
+        p = Path(self.data_dir)
+        if not p.is_absolute():
+            p = (PROJECT_ROOT / p).resolve()
+        return p
+
+    @property
+    def thumbnails_dir(self) -> Path:
+        return self.data_path / "thumbnails"
+
+    @property
+    def archive_cache_dir(self) -> Path:
+        return self.data_path / "archive_cache"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.data_path / "logs"
+
+    @property
+    def db_file(self) -> Path:
+        return self.data_path / "depot.db"
+
+    @property
+    def resolved_database_url(self) -> str:
+        if self.database_url:
+            return self.database_url
+        db_posix = self.db_file.resolve().as_posix()
+        return f"sqlite:///{db_posix}"
+
+    @property
+    def cors_origin_list(self) -> List[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def resolved_sevenzip_path(self) -> str | None:
+        if self.sevenzip_path and Path(self.sevenzip_path).is_file():
+            return self.sevenzip_path
+        found = shutil.which("7z") or shutil.which("7za")
+        if found:
+            return found
+        candidates = [
+            Path(r"C:\Program Files\7-Zip\7z.exe"),
+            Path(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+            Path.home() / "scoop" / "shims" / "7z.exe",
+        ]
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+        return None
+
+    def ensure_directories(self) -> None:
+        for d in (self.data_path, self.thumbnails_dir, self.archive_cache_dir, self.logs_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    settings = Settings()
+    settings.ensure_directories()
+    return settings

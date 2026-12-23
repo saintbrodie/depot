@@ -1,0 +1,69 @@
+"""Authorized thumbnail and local preview media serving by preview ID."""
+
+from __future__ import annotations
+
+import mimetypes
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse, RedirectResponse
+from sqlalchemy.orm import Session
+
+from app.api.deps import get_current_user
+from app.config import get_settings
+from app.core.path_guard import PathSecurityError, safe_resolve_under_root
+from app.database import get_db
+from app.models.asset import Asset, AssetPreview
+from app.models.library import Library
+from app.models.user import User
+
+router = APIRouter(prefix="/api/media", tags=["media"])
+
+
+@router.get("/thumbnails/{preview_id}")
+def serve_preview(
+    preview_id: str,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    preview = db.get(AssetPreview, preview_id)
+    if preview is None:
+        raise HTTPException(status_code=404, detail="Preview not found")
+
+    settings = get_settings()
+
+    # 1. Cached thumbnail in Depot's local thumbnails directory
+    if preview.cached_filename:
+        try:
+            cached = safe_resolve_under_root(str(settings.thumbnails_dir), preview.cached_filename)
+            if cached.is_file():
+                return FileResponse(
+                    cached,
+                    media_type=preview.mime_type or "image/webp",
+                    headers={"Cache-Control": "private, max-age=86400"},
+                )
+        except PathSecurityError:
+            raise HTTPException(status_code=403, detail="Invalid preview path")
+
+    # 2. Local preview image or video read directly from read-only library root
+    if preview.source_relative_path:
+        asset = db.get(Asset, preview.asset_id)
+        if asset:
+            lib = db.get(Library, asset.library_id)
+            if lib:
+                try:
+                    local_file = safe_resolve_under_root(lib.root_path, preview.source_relative_path)
+                    if local_file.is_file():
+                        mt = mimetypes.guess_type(local_file.name)[0] or preview.mime_type or "application/octet-stream"
+                        return FileResponse(
+                            local_file,
+                            media_type=mt,
+                            headers={"Cache-Control": "private, max-age=3600"},
+                        )
+                except PathSecurityError:
+                    raise HTTPException(status_code=403, detail="Invalid preview source path")
+
+    # 3. Fallback redirect to allowed remote URL (e.g., marketplace video)
+    if preview.remote_url and preview.remote_url.startswith(("http://", "https://")):
+        return RedirectResponse(url=preview.remote_url)
+
+    raise HTTPException(status_code=404, detail="Preview file unavailable")
