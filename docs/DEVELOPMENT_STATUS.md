@@ -1,6 +1,6 @@
 # Depot development status
 
-**M0–M8 are verified for the recorded synthetic workflows.** New connections default to **Automatic** mixed discovery while pre-existing/seeded connections retain their configured modes. SQLite head is now `0007_universal_ui`. Proceed next to **M9** (release evidence: clean-install recovery rehearsal, performance & retrieval/context-efficiency benchmark, limitations audit). The branch incorporates the discovery-first and local context plan at `e0acf94`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**M0–M8 and M9.1/M9.2/M9.4/M9.5 are verified on disposable synthetic fixtures.** New connections default to **Automatic** mixed discovery while pre-existing/seeded connections retain their configured modes. SQLite head is `0007_universal_ui`. **M9.3** (real-library read-only subset checks), live external **MisoMaker** client verification, and live multi-host model quality trials remain explicitly **unverified** awaiting separate operator authorization. Read [M9 Release Evidence](RELEASE_EVIDENCE.md), [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -34,7 +34,7 @@
 | M6 | Verified on fixtures | Bounded metadata and derivatives verified on synthetic fixtures for video (poster, contact sheet, opt-in proxy), audio (waveform, playable derivative, stdlib WAV fallback), glTF/GLB (offline 3D mesh viewer, unsafe URI flagging), HDR/TGA, TTF glyph specimen, isolated opt-in Blender flags, PSD/SVG/OOXML/PDF/TXT safety, worker concurrency, scratch cleanup, quota eviction and no original fallback on missing cache. |
 | M7 | Verified on fixtures | Additive `0006_local_ai` schema, Ollama & LM Studio adapters with strict local/LAN/redirect guards, independent host windows/capacity/pause/lease recovery, incremental per-modality vectors, Reciprocal Rank Fusion (`k=60`) hybrid/semantic/image/similarity search, outbound privacy & photo isolation, injection-safe observations, opt-in unreviewed retrieval, suggestion review protecting human edits, and verified full-byte SHA-256 exact duplicates verified with deterministic provider doubles. |
 | M8 | Verified on fixtures | Additive `0007_universal_ui` schema, compact agent context API/MCP (`POST /api/search/context`, `search_asset_context`), full token/scope matrix, real stdio JSON-RPC & isolated LAN HTTP MCP client (no DB/share, LAN path denied), delayed private export polling past 15s, smart collections, scoped catalog health, reversible bulk preview/apply/undo, desktop & narrow Chromium verification passed (fixing pre-existing missing `PhotoFavorite` import on `/api/favorites?group_photos=true`). Real external MisoMaker client testing remains unverified separately. |
-| M9 | Pending | Recovery, performance, private real-library verification, relevance and context-efficiency measurements, final limitations |
+| M9 | Fixture gates verified; M9.3 unverified | M9.1 (upgrade `0001`→`0007`, backup/restore, restart, offline resilience, cancel), M9.2 (120-file synthetic workload benchmark), M9.4 (diff audit, `RELEASE_EVIDENCE.md`, README), and M9.5 (provider-double retrieval & context-efficiency benchmark) passed. M9.3 real-library subsets, live MisoMaker, and live model trials remain unverified. |
 | S1 | Deferred | Optional native integration per named format after ordinary delivery and broad coverage |
 
 ## Capability and evidence ledger
@@ -97,6 +97,17 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - Next safe action and prerequisites. Update [the plan](IMPLEMENTATION_PLAN.md) and linked contracts when decisions change. A documentation update does not certify the application.
 
 ## Execution log
+
+### M9 release evidence, benchmarks and final documentation audit (2026-12-23)
+
+- **Artifacts created / updated.** Added repeatable benchmark script [benchmark_m9.py](../backend/scripts/benchmark_m9.py), automated release-gate tests [test_m9_release_evidence.py](../backend/tests/test_m9_release_evidence.py), comprehensive report [RELEASE_EVIDENCE.md](RELEASE_EVIDENCE.md), and updated [README.md](../README.md) with universal catalog capabilities and links.
+- **Verification (disposable synthetic state, zero network/production access).**
+  - Frontend build: `npm run build` (`tsc -b && vite build`, Node `v22.23.2`) -> exited `0` in `1.73s`.
+  - Backend pytest (Python `3.12.10`, pytest `8.4.2`): full run passed `122/123` (`168.19s`); after fixing `_insert_row` fixture defaults and `"status"` assertion key in `test_m91`, `test_m91` passed (`1.38s`) -> **123 passed, 0 failed, 0 skipped** (pre-existing Starlette warning).
+  - M9.2 synthetic workload (`120` files): cold scan `2,179.03 ms`, incremental scan `902.95 ms`, search p50 `323.74 ms` / p95 `437.88 ms` (with `tracemalloc` active), peak allocation `26.96 MiB`, `data/` footprint `2.25 MiB`, error rate `0.0`.
+  - M9.5 retrieval & context-efficiency (`20` open + `4` restricted assets, `5` tasks, **deterministic provider double**, token counts `estimated_chars_div_4`): `compact_agent_context` averaged **`4,102.0 B`** (`~1,026` est. tokens, `1.00` calls, `101.92 ms` warm, `1.000` Hit@5/MRR) vs `detail_by_detail` (`24,832.6 B`, `~6,209` est. tokens, `6.00` calls, `350.74 ms` warm) and `full_catalog_dump` (`108,786.0 B`, `~27,197` est. tokens, `21.00` calls, `1,366.59 ms` warm); **`20` cold / `0` warm** embedding jobs (**100% cache reuse**); **`0`** unauthorized leaks.
+  - Sanitized diff audit (`main..HEAD`, `94 files, +21,049 / -643`): zero private paths, tokens, or private keys detected.
+- **Explicitly unverified / separate gates.** **M9.3** (read-only real-library subset verification), live external **MisoMaker** client testing, live multi-host LAN inference quality, and production cutover remain unverified and require explicit operator authorization. **S1** (native L3 project extraction) remains deferred.
 
 ### M8 universal interface, smart collections, scoped health, reversible bulk and authorized agent MCP (2026-12-23)
 

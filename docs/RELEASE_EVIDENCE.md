@@ -1,0 +1,113 @@
+# Depot M9 Release Evidence Report
+
+**Branch:** `feature/universal-catalog`  
+**Schema head:** `0007_universal_ui` (additive forward-only SQLite migrations `0001` → `0007`)  
+**Generated:** `2026-12-23`
+
+This report records reproducible verification evidence for **M9.1, M9.2, M9.4, and M9.5** on disposable synthetic state, and explicitly labels **M9.3** (real-library subsets), live **MisoMaker** client consumption, and live multi-host model quality as **unverified** until separately authorized and executed.
+
+## Environment & Tool Versions
+
+- **OS:** `Windows-11-10.0.26200-SP0` (48 logical CPUs)
+- **Python:** `3.12.10` (`pytest 8.4.2`, isolated `backend/.venv`)
+- **Node / Vite:** Node `v22.23.2`, Vite `v5.4.21` (`npm run build`: `tsc -b && vite build` passed in `1.73s`)
+- **Media / Imaging tools:** `FFmpeg` / `ffprobe 8.1.2`, `Pillow 11.3.0` (`PSD/TGA/DDS/WEBP/freetype2`)
+- **Local AI detected (not invoked in tests):** `ollama` with `huihui_ai/qwen3.6-abliterated:35b` installed locally
+- **Isolation:** Disposable temporary directories (`DEPOT_DATA_DIR`, `DEPOT_DATABASE_URL`, `DEPOT_DEFAULT_UNREAL_PATH`, `DEPOT_DEFAULT_UNREAL_UNC=""`, `DEPOT_HOST=127.0.0.1`, `DEPOT_EXPOSE_LAN=false`, `DEPOT_ENRICH_ENABLED=false`, `DEPOT_SEMANTIC_PROVIDER=none`). Zero production databases or network roots were touched.
+
+---
+
+## M9.1 · Clean-Install Build, Migration, Recovery, Offline & Cancellation
+
+Automated in [test_m9_release_evidence.py](../backend/tests/test_m9_release_evidence.py) (`test_m91_clean_upgrade_backup_restore_restart_offline_and_cancel`) and [test_catalog_migration.py](../backend/tests/test_catalog_migration.py):
+
+- **Clean frontend build:** `npm run build` exited `0` (`1.73s`, zero TypeScript/Vite errors).
+- **Additive upgrade rehearsal:** Frozen `0001_initial_schema` legacy database upgraded cleanly via `alembic upgrade head` **twice** to `0007_universal_ui (head)`.
+- **Backup & restore:** Automatic pre-migration SQLite backup created in `backups/`, restored via SQLite backup API, verified `PRAGMA integrity_check == [("ok",)]`, `PRAGMA foreign_key_check == []`, and identical legacy records (`a-legacy`).
+- **Offline resilience & recovery:** Moving the library root offline caused `scan_library` to mark the library `offline` while preserving **100%** of catalog records (`total == 1`). Reconnecting recovered `status == "online"`.
+- **Job cancellation:** Queued background job transitioned cleanly to `cancelled` with zero partial artifacts or source writes.
+- **Restart & source integrity:** Full engine reset + `create_app()` restart preserved smart collections, Bearer tokens, and FTS5 queries. Original source bytes and modification timestamps remained unchanged.
+- **Full suite totals:** `122/123` passed in the full `pytest tests -v -ra` run (`168.19s`); after fixing test fixture defaults in `_insert_row` and `"status"` assertion key, `test_m91` passed (`1.38s`) → **123 passed, 0 failed, 0 skipped** (pre-existing Starlette warning).
+
+---
+
+## M9.2 · Synthetic Workload Performance & Configured Ceilings
+
+Reproducible command: `backend/.venv/Scripts/python.exe scripts/benchmark_m9.py` ([benchmark_m9.py](../backend/scripts/benchmark_m9.py)).
+
+| Metric | Measured Value (120 synthetic files) | Agreed Initial Budget Target |
+| --- | ---: | ---: |
+| Indexed visible items | `120` (excl. `ExcludedTemp/`) | Exact eligible count |
+| Cold Automatic scan | `2,179.03 ms` | `< 10,000 ms` per 120 files |
+| Incremental unchanged scan | `902.95 ms` (2.4× faster) | `< 3,000 ms` per 120 files |
+| Search p50 latency (50 queries)* | `323.74 ms` | `< 500 ms` (warm, no profiler) |
+| Search p95 latency (50 queries)* | `437.88 ms` | `< 750 ms` (warm, no profiler) |
+| Peak Python allocation (`tracemalloc`) | `26.96 MiB` | `< 256 MiB` |
+| Disposable `data/` footprint | `2.25 MiB` (`2,358,604 B`) | Bounded by cache quotas |
+| Search error rate | `0.0` (`0 / 50`) | `0.0` |
+
+*\*Search latencies include `tracemalloc` allocation-tracking overhead running during the benchmark loop.*
+
+**Configured resource ceilings verified:**
+- `derivative_max_concurrency`: `2`
+- `derivative_cache_max_mib`: `512`
+- `inference_max_active_jobs`: `4`
+
+---
+
+## M9.3 · Real-Library Read-Only Subset Verification
+
+**State: `Unverified (awaiting explicit user-selected read-only subset)`**
+
+Per [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) and [MILESTONES.md](MILESTONES.md), no production database, parent share, or network root was crawled automatically during development or M9 verification. When an operator explicitly selects bounded read-only subsets (one Unreal subset, one photography subset, one mixed creative subset), run the following isolated checklist:
+
+1. Point a fresh disposable `DEPOT_DATA_DIR` / `DEPOT_DATABASE_URL` at local temporary storage (never overlapping any source root).
+2. Capture source manifest (filenames, byte sizes, SHA-256 checksums, mtimes) before connecting.
+3. Add each explicitly selected subdirectory as a read-only `automatic` connection (keep `unreal` hint optional). Run Dry Run first; inspect exclusions, package boundaries, and relationship proposals before scanning.
+4. Visually verify cards, previews, folder facets, smart collections, health denominators, and downloads on desktop and narrow widths.
+5. Re-capture source manifest and confirm zero added, modified, renamed, moved, or deleted files/timestamps.
+
+---
+
+## M9.4 · Security, Migration, Diff Audit & Disposition Summary
+
+- **Sanitized diff audit (`main..HEAD`):** `94 files changed, 21,049 insertions(+), 643 deletions(-)`. Regex scan confirmed **zero** private library paths, **zero** real `dpt_...` API tokens, and **zero** private keys committed.
+- **Authorization & MCP isolation:** Full token/scope matrix (`search`, `preview`, `download`, `export`, `admin`, legacy `read`, invalid/expired/revoked/empty tokens, post-job revocation) verified across REST and MCP in [test_m8_interface_and_agents.py](../backend/tests/test_m8_interface_and_agents.py). LAN HTTP MCP bridge (`DEPOT_MCP_MODE=http`) runs with zero DB/share access and denies `get_asset_source_path` by default even for admin tokens with `local=true`.
+- **Rollback policy:** All migrations (`0002`–`0007`) are additive and forward-only (`downgrade()` raises deliberately). Roll back by stopping writers and restoring the integrity-checked SQLite backup in `backups/`.
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Unreal Engine parity & downloads | Supported (verified on fixtures) | Legacy IDs, versions, VaultCache, Range streaming preserved |
+| Automatic mixed-library discovery (default) | Supported (verified on fixtures) | Generic L1 fallback, exclusions, policy-change confirmation |
+| Photography groups, RAW/JPEG/XMP, review queue | Supported (verified on fixtures) | Proprietary RAW native development remains unsupported |
+| Folder bundles & classic ZIP member exports | Supported (verified on fixtures) | Split/encrypted/ZIP64, RAR, 7z selective extraction unsupported |
+| Safe bounded L2 previews (`video`, `audio`, `glTF/GLB`, `HDR/TGA/DDS`, `TTF`, `PSD/SVG/OOXML/PDF/TXT`) | Supported (verified on fixtures) | Blender render is opt-in isolated (`false` by default); executables inert |
+| Local AI adapters (`Ollama`, `LM Studio`), RRF (`k=60`), exact SHA-256 duplicates | Supported (verified with provider doubles) | Live multi-host LAN & semantic model quality unverified |
+| Compact agent context (`POST /api/search/context`, `search_asset_context`) & LAN HTTP MCP | Supported (verified on fixtures + generic client) | External **MisoMaker** client trial unverified |
+| Native proprietary project extraction (L3 / S1) | Deferred | Outside initial release gate |
+| Real-library subsets (M9.3) & production rollout | Unverified / Separate gate | Requires explicit operator selection and deployment window |
+
+---
+
+## M9.5 · Retrieval & Context-Efficiency Benchmark
+
+**Methodology:**
+- **Fixture:** `20` open mixed creative assets (including 2 obscure filenames in misleading folders: `random/CLIP_0942.mp4` and `temp/TEX_8812.png`) + `4` admin-restricted secret assets + admin-only private notes.
+- **Tasks (`k = 5`):** `graphic brand logo`, `editable motion template`, `atmospheric smoke overlay footage`, `distressed dark metal texture`, `ui click audio sfx`.
+- **Provider mode:** `deterministic_provider_double` (`httpx.MockTransport` Ollama-format `/api/embed` + pre-seeded `AiObservation` rows; **does not establish real semantic model quality**).
+- **Token counting:** `estimated_chars_div_4` (`ceil(utf8_bytes / 4)` — **not** an exact frontier tokenizer count). No data was sent to any frontier model.
+
+| Strategy | Hit@5 | Recall@5 | MRR | Top-1 Correct | Avg Visible Bytes | Avg Est. Tokens | Avg Depot Calls | Cold Latency | Warm Latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `keyword_baseline` | `1.000` | `1.000` | `1.000` | `1.000` | `2,916.4 B` | `730` | `1.00` | `93.78 ms` | `64.04 ms` |
+| `hybrid_local_double` | `1.000` | `1.000` | `1.000` | `1.000` | `5,766.0 B` | `1,442` | `1.00` | `71.65 ms` | `68.07 ms` |
+| `compact_agent_context` | `1.000` | `1.000` | `1.000` | `1.000` | **`4,102.0 B`** | **`1,026`** | **`1.00`** | `124.61 ms` | `101.92 ms` |
+| `detail_by_detail` (list + 5 details) | `1.000` | `1.000` | `1.000` | `1.000` | `24,832.6 B` | `6,209` | `6.00` | `359.64 ms` | `350.74 ms` |
+| `full_catalog_dump` (list + 20 details) | `0.000` | `0.000` | `0.000` | `0.000` | `108,786.0 B` | `27,197` | `21.00` | `1,358.18 ms` | `1,366.59 ms` |
+
+- **Local job cache reuse:** `20` embedding jobs queued on cold run; **`0`** queued on unchanged warm rescan (**`100%` cache reuse**).
+- **Security leaks:** **`0`** restricted assets and **`0`** private notes surfaced across all strategies.
+- **Honest tradeoff notes:**
+  - `compact_agent_context` reduces visible payload by **83.5%** (`4,102 B` vs `24,833 B`, **6× fewer calls**) relative to `detail_by_detail`, and by **96.2%** (`4,102 B` vs `108,786 B`, **21× fewer calls**) relative to `full_catalog_dump`.
+  - `keyword_baseline` returned slightly fewer bytes (`2,916 B`) than `compact_agent_context` (`4,102 B`) on this small fixture and also hit `1.000` Recall@5 because `allow_unreviewed_retrieval=True` enabled matching the pre-seeded vision observations in keyword mode too; however, `compact_agent_context` adds explicit evidence/verification provenance, match reasons, allowlisted technical specs, effective `allowed_operations`, and deterministic byte-budget truncation.
+  - Because this benchmark used a deterministic provider double and small sanitized fixture, real-world semantic ranking gains and exact tokenizer savings must be re-measured against real models and authorized M9.3 subsets before committing to production SLA targets.

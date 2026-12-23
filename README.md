@@ -15,7 +15,7 @@
 
 ---
 
-Depot turns an existing folder of Unreal Engine archives and extracted projects into a fast, searchable, LAN-ready internal asset library **without moving, renaming, duplicating, or modifying a single source file**.
+Depot turns disorganized, read-only creative asset libraries (Unreal Engine packs, photography, video, audio, 3D, design/documents, and mixed archives) into a fast, searchable, LAN-ready internal asset catalog **without moving, renaming, duplicating, or modifying a single source file**.
 
 ## Key Features
 
@@ -28,7 +28,8 @@ Depot turns an existing folder of Unreal Engine archives and extracted projects 
 - **Streaming Downloads & Bounded Cache:** Resumable HTTP `Range` direct downloads for archives, plus bounded LRU-cleaned on-demand ZIP generation for extracted folders.
 - **Virtual Organization & Taxonomy Cleanup:** Favorites, personal/team/project collections, custom tags, role-scoped notes, bulk actions, and an Admin **Cleanup & Taxonomy** tab for merging duplicate publishers, tags, and categories.
 - **Flexible Access & LAN Sharing:** PBKDF2-SHA256 passwords, `HttpOnly` sessions, Bearer API tokens, `admin`/`user` RBAC, optional self-registration toggle, **No-Login Mode** (defaults to **Read-Only Visitors** with an admin password gate, plus an optional **Open Admin** toggle for solo workstations), and a dedicated **Admin → Network & LAN** tab with live **Expose to Network (LAN)** and HTTP port switching plus a Windows Firewall helper script.
-- **MCP Ready:** Includes an authenticated JSON-RPC 2.0 MCP stdio server (`backend/app/mcp_server/server.py`) exposing 7 catalog tools under the same authorization boundaries.
+- **MCP Ready (Local Stdio & LAN HTTP Bridge):** Includes an authenticated JSON-RPC 2.0 MCP server (`backend/app/mcp_server/server.py`) preserving all 7 legacy tools plus 4 additive tools (`search_asset_context`, `request_archive_export`, `get_export_status`, `cancel_archive_export`), scoped bearer enforcement, and a zero-DB/zero-share LAN HTTP mode (`DEPOT_MCP_MODE=http`).
+- **Universal Catalog & Local AI:** New library connections default to **Automatic** mixed discovery (preserving existing `unreal` connections) with photography RAW/JPEG/XMP grouping, classic ZIP component exports, bounded local L2 previews (FFmpeg/ffprobe, Pillow, glTF/GLB offline viewer), optional Ollama/LM Studio local/LAN AI with RRF hybrid search & exact SHA-256 duplicate hashing, dynamic **Smart Collections**, scoped **Catalog Health**, and reversible bulk preview/apply/undo. See [Development Status](docs/DEVELOPMENT_STATUS.md) and [M9 Release Evidence](docs/RELEASE_EVIDENCE.md).
 
 ## Screenshots
 
@@ -114,6 +115,8 @@ depot/
 - [Windows Deployment Guide](docs/WINDOWS_DEPLOYMENT.md)
 - [Administrator Guide](docs/ADMIN_GUIDE.md)
 - [REST API & MCP Reference](docs/API.md)
+- [Development Status](docs/DEVELOPMENT_STATUS.md)
+- [M9 Release Evidence](docs/RELEASE_EVIDENCE.md)
 - [Security Policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 - [Roadmap](docs/ROADMAP.md)
