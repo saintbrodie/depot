@@ -13,6 +13,7 @@ from app import models  # noqa: F401 - register all models on Base.metadata
 from app.config import get_settings
 from app.database import Base
 from app.models.catalog import CatalogBase
+from app.models import ai as _ai  # noqa: F401 - register local AI tables
 from app.models import photography as _photography  # noqa: F401 - register catalog tables
 from app.services.schema import CatalogSchemaError, catalog_lock, catalog_path, upgrade_sqlite
 

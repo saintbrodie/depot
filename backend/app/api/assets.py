@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -142,6 +143,7 @@ def list_assets(
     page_size: int = Query(default=36, ge=1, le=120),
     group_photos: bool = Query(default=False),
     include_components: bool = Query(default=False),
+    mode: Literal["keyword", "semantic", "hybrid"] = Query(default="keyword"),
     user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
@@ -182,9 +184,14 @@ def list_assets(
         viewer_id=user.id,
         previews_allowed=token_allows(request, Operation.PREVIEW),
         group_photos=group_photos,
+        mode=mode,
     )
     favs = _favorite_set(db, user.id)
     items = serialize_visible_assets(db, result["items"], user, request, favorite_ids=favs)
+    evidence_map = result.get("retrieval_evidence") or {}
+    for item in items:
+        if item["id"] in evidence_map:
+            item["retrieval_evidence"] = evidence_map[item["id"]]
     for item in items:
         group_id = result.get("photo_group_ids", {}).get(item["id"])
         if group_id is None:
@@ -208,6 +215,8 @@ def list_assets(
         "page_size": result["page_size"],
         "total_pages": result["total_pages"],
         "facets": result["facets"],
+        "search_mode_actual": result.get("search_mode_actual", "keyword"),
+        "fallback_reason": result.get("fallback_reason"),
     }
     if include_components:
         comp_result = search_components(
@@ -421,6 +430,20 @@ def update_asset(
     db.refresh(asset)
     log_audit(db, "asset_edit", "asset", asset.id, user=admin, ip_address=get_client_ip(request))
     return _visible_detail(db, asset, admin, request)
+
+
+@router.get("/{asset_id}/similar")
+def get_similar_assets(
+    asset_id: str,
+    modality: Literal["image", "text"] = Query(default="image"),
+    limit: int = Query(default=12, ge=1, le=60),
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    from app.services.retrieval import find_similar_assets
+
+    require_asset(db, asset_id, user)
+    return find_similar_assets(db, asset_id, user.id, modality=modality, limit=limit)
 
 
 @router.get("/{asset_id}/manifest")

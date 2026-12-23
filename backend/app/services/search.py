@@ -152,6 +152,7 @@ def search_assets(
     viewer_id: str | None = None,
     previews_allowed: bool = True,
     group_photos: bool = False,
+    mode: str = "keyword",
 ) -> dict[str, Any]:
     page = max(1, page)
     page_size = max(1, min(120, page_size))
@@ -251,9 +252,13 @@ def search_assets(
         stmt = stmt.where(and_(*conditions))
 
     # Restrict candidates before the FTS limit so hidden or unrelated hits cannot crowd out visible results.
+    search_mode_actual = "keyword"
+    fallback_reason: str | None = None
+    retrieval_evidence: dict[str, dict[str, Any]] = {}
     if q and q.strip():
         eligible = stmt.with_only_columns(Asset.id)
         fts_expr = _build_fts_match_expr(q)
+        keyword_ranked: list[str] = []
         if fts_expr:
             fts = table("assets_fts", column("asset_id"))
             score = literal_column("bm25(assets_fts, 10.0, 6.0, 3.0, 4.0, 3.0, 2.0, 5.0, 3.0, 2.0, 1.0)")
@@ -263,11 +268,63 @@ def search_assets(
                 .order_by(score, fts.c.asset_id)
                 .limit(1000)
             ).all()
+            keyword_ranked = [row[0] for row in rows]
             rank_map = {row[0]: float(row[1]) for row in rows}
         if semantic_provider.is_enabled():
             candidates = dict(semantic_provider.search(db, q, limit=100))
             for aid in db.scalars(eligible.where(Asset.id.in_(candidates))):
                 rank_map[aid] = min(rank_map.get(aid, 0.0), -candidates[aid] * 5.0)
+                if aid not in keyword_ranked:
+                    keyword_ranked.append(aid)
+
+        # Opt-in retrieval-only observations (strictly off by default per library policy)
+        from app.services.retrieval import (
+            find_active_host_for_op,
+            reciprocal_rank_fusion,
+            search_compatible_vectors,
+            search_unreviewed_observations,
+        )
+        eligible_ids = set(db.scalars(eligible).all())
+        obs_hits = search_unreviewed_observations(db, q, eligible_ids)
+        if obs_hits:
+            retrieval_evidence.update(obs_hits)
+            for aid in obs_hits:
+                if aid not in rank_map:
+                    rank_map[aid] = 0.0
+                    keyword_ranked.append(aid)
+
+        if mode in {"semantic", "hybrid"}:
+            active_host = find_active_host_for_op(db, "text_embed")
+            if active_host is None:
+                fallback_reason = "embedding_provider_unavailable"
+            else:
+                from app.config import get_settings
+                from app.services.inference_adapters import (
+                    InferencePolicyError,
+                    InferenceUnavailableError,
+                    get_adapter,
+                )
+                host, model = active_host
+                try:
+                    query_vec = get_adapter(host.provider).embed_text(
+                        host.endpoint_url, model, q.strip(),
+                        timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
+                    )
+                    sem_hits = search_compatible_vectors(
+                        db, query_vec,
+                        modality="text", provider=host.provider, model=model,
+                        model_revision="default", eligible_ids=eligible_ids, limit=200,
+                    )
+                    sem_ranked = [aid for aid, _ in sem_hits]
+                    if mode == "semantic":
+                        rank_map = {aid: -score for aid, score in sem_hits}
+                        search_mode_actual = "semantic"
+                    else:
+                        fused = reciprocal_rank_fusion([keyword_ranked, sem_ranked], k=get_settings().rrf_k)
+                        rank_map = {aid: -score for aid, score in fused}
+                        search_mode_actual = "hybrid"
+                except (InferencePolicyError, InferenceUnavailableError):
+                    fallback_reason = "embedding_provider_unavailable"
         stmt = stmt.where(Asset.id.in_(rank_map))
 
     if membership is not None:
@@ -277,6 +334,9 @@ def search_assets(
             "total": total, "page": page, "page_size": page_size,
             "total_pages": (total + page_size - 1) // page_size,
             "facets": _compute_facets(db, viewer_id, group_photos=True, library_id=library_id) if include_facets else {},
+            "search_mode_actual": search_mode_actual,
+            "fallback_reason": fallback_reason,
+            "retrieval_evidence": retrieval_evidence,
         }
 
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
@@ -316,6 +376,9 @@ def search_assets(
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
         "facets": _compute_facets(db, viewer_id, library_id=library_id) if include_facets else {},
+        "search_mode_actual": search_mode_actual,
+        "fallback_reason": fallback_reason,
+        "retrieval_evidence": retrieval_evidence,
     }
 
 

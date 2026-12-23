@@ -202,7 +202,8 @@ class JobWorker:
                     stmt = select(Asset.id).where(
                         Asset.library_id == job.library_id,
                         ~Asset.id.in_(select(CatalogItem.id).where(
-                            CatalogItem.handler_id.in_(("photography", "automatic")),
+                            CatalogItem.handler_id.in_(("photography", "automatic"))
+                            | CatalogItem.kind.in_(("photo", "photo_sidecar", "camera_original")),
                         )),
                     )
                     if only_pending:

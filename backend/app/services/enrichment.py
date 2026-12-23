@@ -1193,9 +1193,15 @@ def enrich_asset_sync(
         return {"status": "not_found"}
 
     item = db.get(CatalogItem, asset.id)
-    if item is not None and item.handler_id in {"photography", "automatic"}:
-        return {"status": "local_only", "skipped_remote": True}
     lib = db.get(Library, asset.library_id)
+    if (
+        (item is not None and (
+            item.handler_id in {"photography", "automatic"}
+            or item.kind in {"photo", "photo_sidecar", "camera_original"}
+        ))
+        or (lib is not None and lib.library_type in {"photography", "automatic"})
+    ):
+        return {"status": "local_only", "skipped_remote": True}
     if lib:
         enrich_from_zip_archive(db, asset, lib)
     enrich_vigilante_and_local_heuristics(db, asset)

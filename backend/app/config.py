@@ -84,10 +84,13 @@ class Settings(BaseSettings):
     derivative_cache_max_mib: int = Field(default=512, ge=1, le=16384)
     derivative_max_input_mib: int = Field(default=512, ge=1, le=8192)
 
-    # Future semantic search provider
+    # Local and LAN semantic/vision inference
     semantic_provider: str = "none"
     semantic_endpoint: str = ""
     semantic_model: str = ""
+    approved_inference_hosts: str = ""
+    inference_max_active_jobs: int = Field(default=4, ge=1, le=32)
+    rrf_k: int = Field(default=60, ge=1, le=1000)
 
     @property
     def data_path(self) -> Path:

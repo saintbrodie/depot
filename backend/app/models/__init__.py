@@ -1,5 +1,6 @@
 """Database model exports for Alembic and application imports."""
 
+from app.models import ai as _ai  # noqa: F401 - register local AI tables on CatalogBase
 from app.models.asset import (
     Asset,
     AssetEmbedding,
