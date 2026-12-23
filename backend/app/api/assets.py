@@ -31,7 +31,7 @@ from app.models.photography import PhotoCollection, PhotoTag
 from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
 from app.models.user import User
 from app.services.archives import get_or_build_manifest
-from app.services.catalog_access import Operation, asset_access, visible_asset
+from app.services.catalog_access import Operation, asset_access, intact_container_allowed, visible_asset
 from app.services.descriptors import slugify
 from app.services.folder_delivery import BundleError, resolve_folder_plan
 from app.services.jobs import enqueue_job
@@ -198,11 +198,17 @@ def _visible_detail(db: Session, asset: Asset, user: User, request: Request):
         return token_allows(request, operation) and visible_asset(db, asset.id, user.id, operation) is not None
 
     download = allowed(Operation.DOWNLOAD)
+    intact_download = download and intact_container_allowed(db, asset.id, Operation.DOWNLOAD)
     detail = serialize_asset_detail(
-        db, asset, user, show_download=download, show_path=download and request_token(request) is None,
+        db, asset, user, show_download=intact_download, show_path=intact_download and request_token(request) is None,
         show_previews=allowed(Operation.PREVIEW),
     )
-    detail["download_url"] = f"/api/downloads/assets/{asset.id}" if download else None
+    detail["download_url"] = f"/api/downloads/assets/{asset.id}" if intact_download else None
+    if not intact_container_allowed(db, asset.id, Operation.SEARCH):
+        detail["manifest_entry_count"] = None
+        detail["file_count"] = None
+    if asset.package_format == "zip" and asset.relative_path.lower().endswith(".zip"):
+        detail["zip_member_selection"] = True
     if download and db.get(FolderDeliveryManifest, asset.id) is not None:
         try:
             resolve_folder_plan(db, asset.id, user.id)
@@ -285,6 +291,8 @@ def get_asset_manifest(
     db: Session = Depends(get_db),
 ):
     asset = require_asset(db, asset_id, user)
+    if not intact_container_allowed(db, asset_id, Operation.SEARCH):
+        raise HTTPException(status_code=404, detail="Package manifest not available")
     library = db.get(Library, asset.library_id)
     if library is None:
         raise HTTPException(status_code=404, detail="Library not found")

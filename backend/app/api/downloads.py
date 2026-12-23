@@ -32,7 +32,7 @@ from app.models.job import DownloadHistory
 from app.models.library import Library
 from app.models.user import User
 from app.services.archives import build_cached_zip_for_directory, get_compression_semaphore
-from app.services.catalog_access import Operation, asset_access
+from app.services.catalog_access import Operation, asset_access, intact_container_allowed
 from app.services.folder_delivery import (
     MAX_MEMBERS, BundleError, approve_folder_manifest, resolve_folder_plan, stage_folder_bundle,
 )
@@ -161,6 +161,8 @@ async def download_asset(
     db: Session = Depends(get_db),
 ):
     asset = require_asset(db, asset_id, user, Operation.DOWNLOAD)
+    if not intact_container_allowed(db, asset.id, Operation.DOWNLOAD):
+        raise HTTPException(status_code=404, detail="Asset not found")
     library = db.get(Library, asset.library_id)
     if library is None:
         raise HTTPException(status_code=404, detail="Library not found")

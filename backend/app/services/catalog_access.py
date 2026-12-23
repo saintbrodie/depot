@@ -52,7 +52,7 @@ def _operation_in_json(column, operation: Operation):
     return exists(select(1).select_from(entries).where(entries.c.value == operation.value))
 
 
-def _occurrence_access(occurrence, operation: Operation):
+def occurrence_access(occurrence, operation: Operation):
     allowed = _operation_in_json(occurrence.allowed_operations_json, operation)
     if operation == Operation.EXPORT:
         return and_(occurrence.license_status == "known", allowed)
@@ -79,7 +79,7 @@ def _no_restricted_aliases(operation: Operation):
         ).where(
             source.id != Asset.id, source.library_id == Asset.library_id,
             or_(filename == container, func.substr(filename, 1, func.length(prefix)) == prefix, version_match),
-            ~_occurrence_access(occurrence, operation),
+            ~occurrence_access(occurrence, operation),
         )
     )
 
@@ -93,7 +93,7 @@ def asset_access(user_id: str, operation: Operation = Operation.SEARCH):
     """SQL predicate for a physical asset. Apply it before counting or paging."""
     occurrence = aliased(CatalogOccurrence)
     root = and_(occurrence.container_asset_id == Asset.id, occurrence.member_key == "")
-    allowed = exists(select(1).where(root, _occurrence_access(occurrence, operation)))
+    allowed = exists(select(1).where(root, occurrence_access(occurrence, operation)))
     if operation != Operation.EXPORT:
         allowed = or_(~exists(select(1).where(root)), allowed)
     return and_(library_access(Asset.library_id, user_id, operation), allowed, _no_restricted_aliases(operation))
@@ -101,6 +101,14 @@ def asset_access(user_id: str, operation: Operation = Operation.SEARCH):
 
 def visible_asset(db: Session, asset_id: str, user_id: str, operation: Operation = Operation.SEARCH) -> Asset | None:
     return db.scalar(select(Asset).where(Asset.id == asset_id, asset_access(user_id, operation)))
+
+
+def intact_container_allowed(db: Session, asset_id: str, operation: Operation) -> bool:
+    """Whole-container reads cannot bypass explicitly restricted embedded occurrences."""
+    return db.scalar(select(CatalogOccurrence.id).where(
+        CatalogOccurrence.container_asset_id == asset_id, CatalogOccurrence.member_key != "",
+        ~occurrence_access(CatalogOccurrence, operation),
+    ).limit(1)) is None
 
 
 def relationship_access(db: Session, relationship_id: str, user_id: str, operation: Operation) -> bool:
@@ -121,7 +129,7 @@ def relationship_access(db: Session, relationship_id: str, user_id: str, operati
             rel.decision == "accepted",
             library_access(literal(parent.library_id), user_id, operation),
             asset_access(user_id, operation),
-            _occurrence_access(occurrence, operation),
+            occurrence_access(occurrence, operation),
             relationship_allows(operation),
         )
     ) is not None

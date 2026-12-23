@@ -149,6 +149,13 @@ def require_download(request: Request, user: User = Depends(get_current_user)) -
     return user
 
 
+def require_export(request: Request, user: User = Depends(get_current_user)) -> User:
+    if user.auth_provider == "guest":
+        raise HTTPException(status_code=403, detail="Sign in to request exports")
+    require_operation(request, Operation.EXPORT)
+    return user
+
+
 def require_non_guest(request: Request, user: User = Depends(get_current_user)) -> User:
     if user.auth_provider == "guest":
         raise HTTPException(

@@ -115,7 +115,7 @@ def test_legacy_upgrade_is_repeatable_and_recovers_offline_catalog(catalog, vers
         saved.backup(copy)
     assert _protected_rows(restored) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.FOLDER_DELIVERY,)]
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.ZIP_EXPORT,)]
         assert db.execute("SELECT id, asset_id, handler_id FROM catalog_items").fetchall() == [
             ("asset-1", "asset-1", "unreal"),
         ]
@@ -156,7 +156,7 @@ def test_photography_upgrade_keeps_foundation_policy_records(catalog):
     _migrate()
     assert _protected_rows(catalog) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.FOLDER_DELIVERY,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.ZIP_EXPORT,)
         assert db.execute("SELECT owner, allowed_operations_json FROM catalog_occurrences").fetchone() == (
             "Fixture owner", '["search","preview"]',
         )
@@ -208,7 +208,7 @@ def test_interrupted_upgrade_rolls_back_before_successful_retry(catalog, monkeyp
 
     def fail_after_migration(connection, revision):
         real_verify(connection, revision)
-        if phase == "backfill" and revision == schema.FOLDER_DELIVERY:
+        if phase == "backfill" and revision == schema.ZIP_EXPORT:
             raise InterruptedError("before committing the backfill")
 
     from sqlalchemy import event

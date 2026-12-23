@@ -6,6 +6,7 @@ from sqlalchemy import CheckConstraint, Float, ForeignKey, Index, String, Text, 
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.models.asset import Asset, AssetVersion
+from app.models.job import BackgroundJob
 from app.models.library import Library
 from app.models.user import User
 
@@ -95,6 +96,18 @@ class FolderDeliveryManifest(CatalogBase):
     revision: Mapped[str] = mapped_column(String(36))
     # Required IDs remain in the manifest even if a relationship later disappears.
     relationship_ids_json: Mapped[str] = mapped_column(Text)
+
+
+class ZipExportRequest(CatalogBase):
+    __tablename__ = "zip_export_requests"
+
+    job_id: Mapped[str] = mapped_column(ForeignKey(BackgroundJob.id, ondelete="CASCADE"), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(64), unique=True)
+    asset_id: Mapped[str] = mapped_column(ForeignKey(Asset.id, ondelete="CASCADE"))
+    # Keep the historical identifier after revocation. Clearing it would broaden job ownership.
+    token_id: Mapped[str | None] = mapped_column(String(36))
+    source_revision: Mapped[str] = mapped_column(String(64))
+    selected_ids_json: Mapped[str] = mapped_column(Text)
 
 
 class CatalogLibraryPolicy(CatalogBase):

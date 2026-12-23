@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.database import get_session_factory
@@ -23,7 +23,9 @@ from app.services.enrichment import (
     enrich_from_zip_archive,
     enrich_vigilante_and_local_heuristics,
 )
+from app.services.folder_delivery import BundleError
 from app.services.indexer import reindex_single_asset, scan_library
+from app.services.zip_exports import ZIP_EXPORT_JOB, clean_abandoned_zip_scratch, run_zip_export
 from app.models.library import Library
 
 logger = logging.getLogger(__name__)
@@ -59,7 +61,7 @@ def enqueue_job(
 
 class JobWorker:
     def __init__(self) -> None:
-        self._task: asyncio.Task | None = None
+        self._tasks: list[asyncio.Task] = []
         self._stop_event: asyncio.Event | None = None
 
     async def start(self) -> None:
@@ -75,21 +77,28 @@ class JobWorker:
                 j.stage = "Resuming after server restart"
             if orphans:
                 db.commit()
-        self._task = asyncio.create_task(self._loop(), name="depot-job-worker")
+        try:
+            clean_abandoned_zip_scratch()
+        except (BundleError, OSError):
+            logger.warning("ZIP export scratch could not be maintained")
+        self._tasks = [
+            asyncio.create_task(self._loop(exports=False), name="depot-job-worker"),
+            asyncio.create_task(self._loop(exports=True), name="depot-export-worker"),
+        ]
         logger.info("Background job worker started")
 
     async def stop(self) -> None:
         if self._stop_event:
             self._stop_event.set()
-        if self._task:
+        for task in self._tasks:
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
-            self._task = None
+        self._tasks.clear()
         logger.info("Background job worker stopped")
 
-    async def _loop(self) -> None:
+    async def _loop(self, *, exports: bool) -> None:
         stop_event = self._stop_event
         if stop_event is None:
             return
@@ -98,23 +107,26 @@ class JobWorker:
             factory = get_session_factory()
             try:
                 with factory() as db:
-                    job = db.scalar(
-                        select(BackgroundJob)
-                        .where(BackgroundJob.status == "queued")
+                    lane = BackgroundJob.job_type == ZIP_EXPORT_JOB if exports else BackgroundJob.job_type != ZIP_EXPORT_JOB
+                    next_job = (
+                        select(BackgroundJob.id).where(BackgroundJob.status == "queued", lane)
                         .order_by(BackgroundJob.created_at.asc())
                         .limit(1)
                     )
-                    if job is not None:
-                        job_id = job.id
-                        job.status = "running"
-                        job.started_at = _utcnow()
-                        job.stage = "Starting"
+                    candidate = db.scalar(next_job)
+                    if candidate is not None:
+                        job_id = db.scalar(update(BackgroundJob).where(
+                            BackgroundJob.id == candidate, BackgroundJob.status == "queued",
+                        ).values(status="running", started_at=_utcnow(), stage="Starting").returning(BackgroundJob.id))
                         db.commit()
             except Exception as exc:
                 logger.exception("Error polling job queue: %s", exc)
 
             if job_id:
-                await asyncio.to_thread(self._execute_job, job_id)
+                if exports:
+                    await asyncio.to_thread(run_zip_export, job_id, stop_event.is_set)
+                else:
+                    await asyncio.to_thread(self._execute_job, job_id)
             else:
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=1.5)

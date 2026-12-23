@@ -1507,6 +1507,39 @@ a:focus-visible {
   margin-top: 14px;
 }
 
+.zip-export-panel {
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.zip-export-actions,
+.zip-component-list li,
+.zip-component-list label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zip-export-actions { flex-wrap: wrap; }
+
+.zip-component-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  max-height: 265px;
+  overflow-y: auto;
+}
+
+.zip-component-list li {
+  padding: 6px 0;
+  justify-content: space-between;
+}
+
+.zip-component-list span { overflow-wrap: anywhere; }
+.zip-component-list small { white-space: nowrap; color: var(--text-secondary); }
+
 .photo-group-panel h2,
 .photo-organization h3 {
   font-size: 13px;

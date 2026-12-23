@@ -40,6 +40,8 @@ The server holds an advisory lock for the lifetime of the catalog. The offline u
 
 The photography revision `0003_photo_groups` adds separate group organization and current relationship pointers. It leaves existing file favorites, tags, collections and source grants in place. Rehearsal covered fresh databases, both legacy startup forms and a database already at `0002_catalog_foundation`.
 
+Revisions `0004_folder_delivery` and `0005_zip_exports` add authoritative folder manifests and private export request records. Existing physical asset IDs and Unreal downloads retain their original schema. Artifact bytes and scratch files remain outside SQLite in the configured application cache. A cache result can be discarded and rebuilt after current source and license checks.
+
 ## Staged additions
 
 The names below identify responsibilities. The integration owner freezes concrete table names and revision IDs with each implementation slice. Use explicit SQLAlchemy or Alembic definitions, indexed foreign keys and uniqueness checks. Prefer side tables over rebuilding populated SQLite tables.

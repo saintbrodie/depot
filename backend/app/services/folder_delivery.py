@@ -166,20 +166,20 @@ def resolve_folder_plan(db: Session, asset_id: str, user_id: str) -> FolderPlan:
     return FolderPlan(manifest.revision, library.id, library.root_path, asset.relative_path, tuple(members))
 
 
-def _revision(info: os.stat_result) -> tuple[int, ...]:
+def file_revision(info: os.stat_result) -> tuple[int, ...]:
     fields = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     # Windows reports different ctime semantics for path and descriptor queries.
     return fields if os.name == "nt" else (*fields, info.st_ctime_ns)
 
 
-def _regular_revision(path: Path) -> tuple[int, ...]:
+def regular_file_revision(path: Path) -> tuple[int, ...]:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise BundleError("A required bundle file is unavailable")
-    return _revision(info)
+    return file_revision(info)
 
 
-def _open_source(path, flags):
+def readonly_source_opener(path, flags):
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
 
 
@@ -194,7 +194,7 @@ def stage_folder_bundle(plan: FolderPlan) -> BinaryIO:
     try:
         reader = plan.reader()
         sources = [
-            (member, _regular_revision(reader.resolve_path(member.path))) for member in plan.members
+            (member, regular_file_revision(reader.resolve_path(member.path))) for member in plan.members
         ]
         limit = settings.folder_bundle_max_mib * 1024**2
         # Reserve space for the ZIP records and names as well as unchanged file bytes.
@@ -207,8 +207,8 @@ def stage_folder_bundle(plan: FolderPlan) -> BinaryIO:
                 if time.monotonic() > deadline:
                     raise BundleError("Bundle exceeded its processing time limit", 503)
                 source = reader.resolve_path(member.path)
-                with open(source, "rb", opener=_open_source) as contents, archive.open(member.name, "w") as entry:
-                    if _revision(os.fstat(contents.fileno())) != expected:
+                with open(source, "rb", opener=readonly_source_opener) as contents, archive.open(member.name, "w") as entry:
+                    if file_revision(os.fstat(contents.fileno())) != expected:
                         raise BundleError("A required bundle file changed during delivery")
                     remaining = expected[2]
                     while remaining:
@@ -219,10 +219,10 @@ def stage_folder_bundle(plan: FolderPlan) -> BinaryIO:
                             raise BundleError("A required bundle file changed during delivery")
                         entry.write(chunk)
                         remaining -= len(chunk)
-                    if _revision(os.fstat(contents.fileno())) != expected:
+                    if file_revision(os.fstat(contents.fileno())) != expected:
                         raise BundleError("A required bundle file changed during delivery")
         for member, expected in sources:
-            if _regular_revision(reader.resolve_path(member.path)) != expected:
+            if regular_file_revision(reader.resolve_path(member.path)) != expected:
                 raise BundleError("A required bundle file changed during delivery")
         if output.tell() > limit:
             raise BundleError("Bundle exceeds the configured size limit", 413)

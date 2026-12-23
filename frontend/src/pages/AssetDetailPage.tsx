@@ -27,6 +27,7 @@ import {
 import { useAuth } from '../AuthContext';
 import { ConfirmDialog, Modal } from '../components/Modal';
 import { PhotoGroupPanel } from '../components/PhotoGroupPanel';
+import ZipExportPanel from '../components/ZipExportPanel';
 import { AssetDetail, CollectionSummary } from '../types';
 
 type GalleryBackdrop = 'dark' | 'mid' | 'checker';
@@ -39,7 +40,7 @@ export const AssetDetailPage: React.FC = () => {
   const assetLoadRevision = useRef(0);
   const [activeMediaIdx, setActiveMediaIdx] = useState(0);
   const [backdrop, setBackdrop] = useState<GalleryBackdrop>('dark');
-  const [tab, setTab] = useState<'overview' | 'manifest' | 'notes'>('overview');
+  const [tab, setTab] = useState<'overview' | 'manifest' | 'components' | 'notes'>('overview');
 
   const [manifest, setManifest] = useState<any | null>(null);
   const [manifestLoading, setManifestLoading] = useState(false);
@@ -436,6 +437,12 @@ export const AssetDetailPage: React.FC = () => {
               >
                 Package Contents {asset.manifest_entry_count ? `(${asset.manifest_entry_count})` : ''}
               </button>}
+              {asset.zip_member_selection && (
+                <button type="button" role="tab" aria-selected={tab === 'components'}
+                  className={`tab-btn ${tab === 'components' ? 'active' : ''}`} onClick={() => setTab('components')}>
+                  ZIP Components
+                </button>
+              )}
               <button
                 type="button"
                 role="tab"
@@ -533,6 +540,8 @@ export const AssetDetailPage: React.FC = () => {
                 )}
               </div>
             )}
+
+            {tab === 'components' && <ZipExportPanel key={asset.id} assetId={asset.id} />}
 
             {tab === 'notes' && (
               <div className="panel">
@@ -681,7 +690,7 @@ export const AssetDetailPage: React.FC = () => {
                     <Download size={14} /> Download {asset.original_name}
                   </a>
                 )}
-                {asset.versions.map((v) => {
+                {asset.versions.filter((v) => v.download_url).map((v) => {
                   const fmtLabel = formatFormatLabel(v.package_format);
                   const displayLabel =
                     v.label.trim().toUpperCase() === fmtLabel.trim().toUpperCase()

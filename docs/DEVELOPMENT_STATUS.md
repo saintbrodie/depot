@@ -1,6 +1,6 @@
 # Depot development status
 
-**M0–M3 passed independent review and M4 folder bundles are verified on synthetic fixtures.** Continue M4 with bounded ZIP member selection and private, restart-safe exports on `feature/universal-catalog`. The branch incorporates the discovery-first and local context plan at `e0acf94`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**M0–M4 are verified for the recorded synthetic workflows.** Continue M5 with an explicitly selected Automatic source, broad L1 format evidence and the disorganized-share fixture on `feature/universal-catalog`. The branch incorporates the discovery-first and local context plan at `e0acf94`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -29,7 +29,7 @@
 | M1 | Verified on fixtures | Migration and backup rehearsal, source-context permissions, typed handlers and regression suite passed. |
 | M2 | Verified on fixtures | Shared discovery paths, Unreal visual replay, interrupted scans and source integrity passed |
 | M3 | Verified on fixtures | Photography, RAW and XMP, group and file organization, reviewed links, desktop and narrow workflows |
-| M4 | In progress | M4.1 and the ordinary folder half of M4.4 verified. ZIP extraction, private jobs and cache acceptance remain. |
+| M4 | Verified on fixtures | Exact, authorized folder bundles and standalone ZIP selection. Private ZIP job and cache acceptance. |
 | M5 | Pending | Representative L1 inventory across all target families, automatic mixed discovery, safe unknown fallback and disorganized-library fixtures |
 | M6 | Pending | Operation-specific L2 visual and metadata checks, safe derivatives for diverse creative files |
 | M7 | Pending | Independent host controls, incremental local context, semantic/visual matching, exact duplicate evidence, review and outbound privacy |
@@ -53,7 +53,8 @@ Use one entry per operation and format. Follow the [state definitions](CAPABILIT
 | CR3 without a compatible preview | L1 catalog fallback | Verified | Synthetic unavailable-decoder path | Representative real CR3 contents |
 | Proprietary RAW decoding | L2 native decoder or developed preview | Unsupported in pilot | Catalog and authorized companion preview remain available | Optional, separately verified decoder |
 | XMP | L1 sidecar association and L2 allowlisted metadata | Verified | Synthetic sidecar, revision refresh, parser rejection and original bytes | Additional representative XMP producers |
-| ZIP | Selective archive extraction | Planned | Manifest listing only observed | M4.2–M4.4 |
+| Standalone ZIP with stored or deflated entries | Selective archive extraction | Verified | M4.2–M4.4 synthetic files and two-width browser replay. Explicit source export grant and known license required. | Representative real archives and M8 LAN/MCP delivery integration |
+| Split, encrypted and ZIP64 central directories, RAR and 7z | Selective archive extraction | Unsupported | Current selected-delivery reader accepts bounded, single-volume classic ZIP. Existing whole-source delivery remains available where authorized. | Verify each additional reader before advertising it |
 | Proprietary projects | L3 native extraction | Deferred | Outside initial release | S1 per supported adapter |
 | Mixed creative roots | Automatic discovery and generic L1 fallback | Planned | Existing mixed pilot verifies Unreal and photo only | M5.4–M5.5 broad registry, policy, messy-share tests |
 | Design and documents | Safe bounded L2 previews and metadata | Planned | No format-specific evidence yet | M6.4 |
@@ -78,6 +79,14 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - Next safe action and prerequisites. Update [the plan](IMPLEMENTATION_PLAN.md) and linked contracts when decisions change. A documentation update does not certify the application.
 
 ## Execution log
+
+### Selected ZIP components and private jobs (2026-12-23)
+
+- **M4.2.** A bounded classic ZIP central directory provides stable container-specific member IDs. The selected files and recognized license/attribution files from their directory ancestry are packaged with unchanged bytes. The reader refused a foreign member ID, a reserved filename, case collision, link, oversized expansion, truncated archive and an encrypted-entry flag. A CRC failure produced a failed job with no artifact or scratch file. No additional archive tool is required.
+- **M4.3.** SQLite serializes equivalent requests. The worker uses a separate export lane and stages files in private scratch before publishing. Tests exercised concurrent request deduplication, completed-cache reuse, orphan recovery through a worker restart, cancellation, eviction, expiry, retry, source revisions, license changes and token revocation. The owner could poll after the dashboard cutoff. Another user or another token on the same account received 404. Global job lists exclude the private jobs. Folder bundles remain bounded synchronous streams from disposable scratch.
+- **M4.4.** Search can list visible ZIP members. Requesting and polling extraction requires export scope, explicit source export permission and a known license. Fetching results also requires download scope and a fresh source revision and authorization check. Tests denied restricted members through both the legacy manifest and intact download routes. Existing MCP tool signatures remain unchanged. LAN and real MCP export verification belong to M8.
+- **Verification.** Node 20.20.2 `npm run build` passed. Python 3.12.13 and pytest 8.4.2 ran `python -m pytest tests -v -ra` in a disposable copy with generated sources and guarded outbound HTTP. **83 passed, zero skipped**, with the existing Starlette warning. Fresh and legacy rehearsals reached `0005_zip_exports`. Chromium and Playwright 1.58.2 tested selection, filtering, job completion and retrieval at 1440×900 and 390×844 without page errors or horizontal overflow. Private captures are in `m4-zip-evidence`. No production reads, writes, migrations or inference ran.
+- **Resume.** Implement broad L1 Automatic inventory in M5 using synthetic mixed roots and preserve the existing library discovery modes. ZIP member IDs are addressable under their container. Global content search, optional archive adapters and native project export remain separate. The current ZIP UI requires a known source license and explicit export grant in the catalog. Source policy administration and LAN API/MCP acceptance remain later work.
 
 ### Approved folder bundles (2026-12-23)
 

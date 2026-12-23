@@ -17,7 +17,7 @@ from app.models.asset import Asset
 from app.models.library import Library
 from app.models.taxonomy import Category, Collection, CollectionAsset
 from app.models.user import ApiToken, User
-from app.services.catalog_access import Operation, asset_access, token_operations, visible_asset
+from app.services.catalog_access import Operation, asset_access, intact_container_allowed, token_operations, visible_asset
 from app.services.search import search_assets
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -232,7 +232,7 @@ def invoke_tool(
 
     if tool_name == "get_asset_download_url":
         asset = visible_asset(db, str(args.get("asset_id", "")), user.id, operation)
-        if asset is None:
+        if asset is None or not intact_container_allowed(db, asset.id, operation):
             raise ValueError("Asset not found")
         version_id = args.get("version_id")
         if version_id:
@@ -253,7 +253,9 @@ def invoke_tool(
             raise McpAuthError("Source paths require trusted legacy local administrator access.")
         asset_id = str(args.get("asset_id", ""))
         asset = visible_asset(db, asset_id, user.id, Operation.DOWNLOAD)
-        if asset is None or visible_asset(db, asset_id, user.id) is None:
+        if asset is None or visible_asset(db, asset_id, user.id) is None or not intact_container_allowed(
+            db, asset.id, Operation.DOWNLOAD,
+        ):
             raise ValueError("Asset not found")
         lib = db.get(Library, asset.library_id)
         if lib is None:

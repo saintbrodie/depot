@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     max_manifest_entries: int = Field(default=2500, ge=100, le=20000)
     folder_bundle_max_mib: int = Field(default=128, ge=1, le=1024)
     folder_bundle_timeout_seconds: float = Field(default=30, gt=0, le=120)
+    zip_manifest_max_mib: int = Field(default=2048, ge=1, le=4096)
+    zip_export_max_mib: int = Field(default=128, ge=1, le=1024)
+    zip_export_timeout_seconds: float = Field(default=45, gt=0, le=300)
+    zip_export_cache_mib: int = Field(default=512, ge=1, le=8192)
+    zip_export_ttl_seconds: int = Field(default=86400, ge=1, le=604800)
+    zip_export_queue_limit: int = Field(default=24, ge=1, le=256)
 
     # Metadata enrichment
     enrich_enabled: bool = True

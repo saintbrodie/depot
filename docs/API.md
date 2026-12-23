@@ -40,6 +40,11 @@ Admin endpoints enforce `role == "admin"`. Bearer calls also require the `admin`
 | Downloads | `GET /api/downloads/assets/{asset_id}?version_id=...` | ID-based Range stream or cached ZIP |
 | Downloads | `PUT /api/downloads/assets/{asset_id}/bundle-manifest` | Administrator approves exact folder membership by catalog ID |
 | Downloads | `GET /api/downloads/assets/{asset_id}/bundle` | Download the approved payload and attribution ZIP |
+| Exports | `GET /api/assets/{asset_id}/zip-members` | Bounded authorized member inventory for a standalone ZIP |
+| Exports | `POST /api/assets/{asset_id}/exports` | Queue selected ZIP members and return a private job ID |
+| Exports | `GET /api/jobs/{job_id}` | Poll a private export job |
+| Exports | `POST /api/jobs/{job_id}/cancel` | Cancel a queued or running export |
+| Exports | `GET /api/exports/{job_id}/download` | Download the ready result after reauthorization |
 | Downloads | `GET /api/downloads/history` | Download history log |
 | Media | `GET /api/media/thumbnails/{preview_id}` | Authorized preview image/video |
 | Org | `/api/categories`, `/api/tags`, `/api/collections`, `/api/favorites`, `/api/assets/{id}/notes` | Virtual organization |
@@ -54,6 +59,8 @@ Admin endpoints enforce `role == "admin"`. Bearer calls also require the `admin`
 `GET /api/assets?group_photos=true` returns original groups as single cards and finished edits as independent results. Matching members are filtered before counting and pagination. Use `package_format=raw` or `package_format=jpeg` to select a format family. The optional `photo_group` field includes the displayed member, matching member IDs, the selected downloadable member when authorized, and the shared organization.
 
 Folder manifest approval accepts `payload_ids` and optional `attribution_ids`. Supply distinct catalog IDs for regular files within the cataloged folder, with at least one payload file and at most 64 total inputs. Approval replaces the current manifest and records an audit event. The detail response includes `component_bundle_url` when the caller can download the full manifest. ZIP delivery requires `download` and all applicable source and relationship grants. Missing required inputs fail the request. Approval changes catalog records only.
+
+ZIP exports accept `member_ids` from the same standalone archive and the optional `zip-members` profile. The ZIP must pass bounded directory and member validation. Recognized license and attribution files in the selected members' directory ancestry are included. Request and job endpoints require `export`, a known source license and explicit source permission. Downloads require both `export` and `download`. A bearer job belongs to the exact token that requested it. Signed-in browser jobs belong to the requesting user. Poll results include `ready`, `failed`, `cancelled` or `expired`. The download revalidates the source, grants and cache lifetime.
 
 | Method and path | Behavior |
 | --- | --- |
