@@ -121,6 +121,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const [facets, setFacets] = useState<Facets | null>(null);
   const facetsLoadedRef = useRef(false);
   const lastSelectedIdRef = useRef<string | null>(null);
+  const photoSelectionGroups = useRef(new Map<string, string>());
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -294,6 +295,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       }
 
       const params = new URLSearchParams();
+      params.set('group_photos', 'true');
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
       if (libraryId) params.set('library_id', libraryId);
       if (category) params.set('category', category);
@@ -316,6 +318,10 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         facets: Facets;
       }>(`/api/assets?${params.toString()}`);
 
+      for (const asset of res.items) {
+        if (asset.photo_group) photoSelectionGroups.current.set(asset.id, asset.photo_group.id);
+        else photoSelectionGroups.current.delete(asset.id);
+      }
       setItems(res.items);
       setTotal(res.total);
       setTotalPages(res.total_pages);
@@ -372,8 +378,15 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
 
   const toggleFavorite = async (id: string) => {
     try {
-      const res = await api<{ is_favorite: boolean }>(`/api/favorites/${id}`, { method: 'POST' });
-      setItems((prev) => prev.map((a) => (a.id === id ? { ...a, is_favorite: res.is_favorite } : a)));
+      const group = items.find((asset) => asset.id === id)?.photo_group;
+      const endpoint = group ? `/api/photos/${group.id}/favorite` : `/api/favorites/${id}`;
+      const res = await api<{ is_favorite: boolean }>(endpoint, { method: 'POST' });
+      setItems((prev) => prev.map((asset) => {
+        if (asset.id !== id) return asset;
+        return asset.photo_group
+          ? { ...asset, photo_group: { ...asset.photo_group, is_favorite: res.is_favorite } }
+          : { ...asset, is_favorite: res.is_favorite };
+      }));
       notify(res.is_favorite ? 'Added to favorites' : 'Removed from favorites', 'success');
     } catch (err: any) {
       notify(err.message || 'Failed to update favorite', 'error');
@@ -436,10 +449,14 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const runBulk = async (action: string, extra: Record<string, any> = {}) => {
     const ids = Array.from(selected);
     if (!ids.length) return;
+    const sharedAction = ['add_tags', 'remove_tags', 'add_to_collection'].includes(action);
+    const groups = photoSelectionGroups.current;
+    const assetIds = ids.filter((id) => !sharedAction || !groups.has(id));
+    const photoGroupIds = Array.from(new Set(sharedAction ? ids.flatMap((id) => groups.get(id) ?? []) : []));
     try {
       await api('/api/assets/bulk', {
         method: 'POST',
-        body: JSON.stringify({ asset_ids: ids, action, ...extra }),
+        body: JSON.stringify({ asset_ids: assetIds, photo_group_ids: photoGroupIds, action, ...extra }),
       });
       notify(`Applied bulk action to ${ids.length} asset(s)`, 'success');
       setSelected(new Set());
@@ -1102,10 +1119,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                           type="button"
                           className="btn btn-sm btn-ghost btn-icon"
                           onClick={() => toggleFavorite(a.id)}
-                          title={a.is_favorite ? 'Remove favorite' : 'Add to favorites'}
-                          aria-label={a.is_favorite ? `Remove ${a.title} from favorites` : `Add ${a.title} to favorites`}
+                          title={(a.photo_group?.is_favorite ?? a.is_favorite) ? 'Remove favorite' : 'Add to favorites'}
+                          aria-pressed={a.photo_group?.is_favorite ?? a.is_favorite}
+                          aria-label={`Favorite ${a.title}`}
                         >
-                          <Heart size={14} color={a.is_favorite ? '#fbbf24' : undefined} fill={a.is_favorite ? '#fbbf24' : 'none'} />
+                          <Heart size={14} fill={(a.photo_group?.is_favorite ?? a.is_favorite) ? 'currentColor' : 'none'} />
                         </button>
                       )}
                     </td>

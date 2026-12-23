@@ -1,6 +1,6 @@
 # Depot development status
 
-**Resume with M3 photography.** M0–M2 have synthetic verification on `feature/universal-catalog` from `a3827a1`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**M0–M3 are verified on synthetic fixtures and ready for foundation review.** The development branch is `feature/universal-catalog` from `a3827a1`. Begin M4 only after that review. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -28,8 +28,8 @@
 | M0 | Verified | Git, isolated build, backend tests and synthetic desktop and narrow workflows passed. Development branch and handover commit created. |
 | M1 | Verified on fixtures | Migration and backup rehearsal, source-context permissions, typed handlers and regression suite passed. |
 | M2 | Verified on fixtures | Shared discovery paths, Unreal visual replay, interrupted scans and source integrity passed |
-| M3 | Pending | Finished photos, RAW, XMP, reviews and file controls |
-| M4 | Pending | Exact folder and archive membership, rights, export and cache behavior |
+| M3 | Verified on fixtures | Photography, RAW and XMP, group and file organization, reviewed links, desktop and narrow workflows |
+| M4 | Awaiting foundation review | Exact folder and archive membership, rights, export and cache behavior |
 | M5 | Pending | Representative L1 inventory across all target families |
 | M6 | Pending | Operation-specific L2 visual and metadata checks |
 | M7 | Pending | Independent host controls, ranking, review and outbound privacy |
@@ -43,10 +43,15 @@ Use one entry per operation and format. Follow the [state definitions](CAPABILIT
 
 | Handler or service | Level and operation | State | Evidence boundary | Remaining work |
 | --- | --- | --- | --- | --- |
-| Legacy Unreal | L1 package discovery | Implemented | Static review only at `a3827a1` | M0 and M2 parity |
-| Legacy companion image | L2 WebP thumbnail | Implemented | Static review only at `a3827a1` | Verify existing behavior and derivative safeguards |
-| Existing directories | Whole-directory ZIP | Implemented | Static review only at `a3827a1` | Verify limits and uninterrupted delivery |
-| Photography | L1 original pairing and L2 image details | Planned | No execution evidence | M3, split by format and operation |
+| Unreal | L1 package discovery and existing downloads | Verified | Synthetic M0 and M2 parity | Later real-library checks |
+| Unreal companion images | L2 WebP thumbnail | Verified | Synthetic package cover and browser replay | Later real-library checks |
+| Existing directories | Whole-directory ZIP | Verified | Synthetic byte checks and junction exclusion | M4 selected membership and delivery limits |
+| JPEG, PNG, WebP, TIFF and BMP | L1 catalog and L2 derivative preview | Verified | Independent format fixtures | Additional codecs and representative real libraries |
+| JPEG and DNG | L2 camera metadata and orientation | Verified | Synthetic EXIF JPEG and generated RGGB Bayer DNG | Additional real cameras and RAW containers |
+| DNG | L2 embedded JPEG preview | Verified | Embedded 8×6 JPEG produces an oriented 6×8 WebP while preserving 16×12 source dimensions | Additional real cameras and RAW containers |
+| CR3 without a compatible preview | L1 catalog fallback | Verified | Synthetic unavailable-decoder path | Representative real CR3 contents |
+| Proprietary RAW decoding | L2 native decoder or developed preview | Unsupported in pilot | Catalog and authorized companion preview remain available | Optional, separately verified decoder |
+| XMP | L1 sidecar association and L2 allowlisted metadata | Verified | Synthetic sidecar, revision refresh, parser rejection and original bytes | Additional representative XMP producers |
 | ZIP | Selective archive extraction | Planned | Manifest listing only observed | M4.2–M4.4 |
 | Proprietary projects | L3 native extraction | Deferred | Outside initial release | S1 per supported adapter |
 
@@ -86,4 +91,13 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - **M2.2.** Scan coverage records cancellation, timeout, denied enumeration and other gaps. Incomplete observations do not mark unseen assets or versions missing. Complete scans check that an unseen physical source has actually disappeared. Relocation refuses incomplete observations. Tests cover a late interruption and subsequent healthy recovery.
 - **M2.3.** Fixtures checked names, bytes and modification times before and after dry run, preview generation and delivery. A Windows junction was excluded from discovery and from the ZIP, and the sibling it pointed to was untouched. App startup validates output locations before creating cache directories.
 - **Verification.** Ran the complete staged M2 snapshot under Python 3.12.13 with a built frontend and blocked outbound HTTP. The result was 46 passed, zero skipped, and one existing dependency warning. Browser replay at 1440×900 and 390×844 verified dry run, scan job, saved Unreal version filter, favorites, WebP preview and byte-identical authorized download. The baseline narrow navigation and detail-tab clipping remains. Six private screenshots record the replay.
-- **Next.** Integrate and verify the photography pilot. Finish the M3 review before beginning M4.
+
+### Photography pilot
+
+- **M3.1.** A mixed synthetic scan cataloged more than 20 independent photos, preserved the Unreal cover and grouped one corroborated RAW and camera JPEG pair. The TIFF edit stayed independently searchable and linked to its original. An ambiguous JPEG remained separate, and a reused filename in another folder stayed unrelated. Dry run reported proposed links without creating rows or review tasks.
+- **M3.2.** The JPEG retained its file ID, direct favorite and tag after its RAW arrived. Tests exercised a separate photograph favorite, shared tags and a personal collection. RAW and JPEG filters returned the correct physical download, including RAW delivery when its card used a JPEG preview. One-result pages, library facets, totals and edit independence were verified.
+- **M3.3.** Approval and rejection each survived repeated reindexing and produced an audit event. A non-admin was denied. Changed evidence required fresh review and left the earlier decisions recorded. Browser approval and rejection of two generated edits survived a rescan, with both edits still individually searchable.
+- **M3.4.** Verified original dimensions, camera data, orientation, EXIF exposure, color space, XMP provenance and XMP-only refresh. A revised source generated a different bounded WebP. A preview-only token could read the derivative and received 403 on the original download. A missing derivative returned 404 even with source and remote fallback fields populated. Original fixture file bytes and modification times were preserved.
+- **Verification.** Python 3.12.13, isolated SQLite and synthetic files, guarded outbound HTTP, `pytest tests -v -ra` reported **64 passed, zero skipped**. The one Starlette TestClient dependency warning also appeared at baseline. Migration rehearsals included `0002_catalog_foundation` to `0003_photo_groups` with existing source grants retained. The final Node 20.20.2 production build passed.
+- **Visual.** Chromium with Playwright 1.58.2 exercised scan preview, paginated gallery, RAW filtering, photograph and file organization, exact original download and review. Final selected-file navigation and exact RAW download passed at 1440×900 and 390×844 with no page errors or horizontal overflow. Private evidence in `depot-m3` includes the photo panel at both widths and the review queue. The prior narrow navigation and detail-tab label clipping remains.
+- **Boundary.** These checks used generated sources and disposable databases. Production data and network originals were outside the test. Proprietary RAW development and unsupported decoder previews remain outside the pilot. M4 has no implementation from this slice.

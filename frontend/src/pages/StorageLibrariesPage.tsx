@@ -584,6 +584,8 @@ export const StorageLibrariesPage: React.FC = () => {
             <label htmlFor="add-lib-type">Asset Type</label>
             <select id="add-lib-type" className="select" value={newType} onChange={(e) => setNewType(e.target.value)}>
               <option value="unreal">Unreal Engine</option>
+              <option value="photography">Photography &amp; Images</option>
+              <option value="mixed">Mixed Assets</option>
               <option value="3d">3D / Blender</option>
               <option value="textures">Textures</option>
               <option value="footage">Stock Footage / B-Roll</option>
@@ -647,6 +649,8 @@ export const StorageLibrariesPage: React.FC = () => {
             <label htmlFor="edit-lib-type">Asset Type</label>
             <select id="edit-lib-type" className="select" value={editType} onChange={(e) => setEditType(e.target.value)}>
               <option value="unreal">Unreal Engine</option>
+              <option value="photography">Photography &amp; Images</option>
+              <option value="mixed">Mixed Assets</option>
               <option value="3d">3D / Blender</option>
               <option value="textures">Textures</option>
               <option value="footage">Stock Footage / B-Roll</option>
@@ -753,6 +757,7 @@ export const StorageLibrariesPage: React.FC = () => {
                       <td>
                         <div style={{ fontWeight: 600 }}>{a.title}</div>
                         <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{a.relative_path}</div>
+                        {a.reason && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{a.reason}</div>}
                       </td>
                       <td><span className="badge badge-neutral">{a.category}</span></td>
                       <td>{a.package_format}</td>
@@ -764,6 +769,21 @@ export const StorageLibrariesPage: React.FC = () => {
                 </tbody>
               </table>
             </div>
+            {dryRunReport.photo_relationships?.length > 0 && (
+              <section className="photo-group-panel">
+                <h2>Photo relationships</h2>
+                <ul className="photo-files">
+                  {dryRunReport.photo_relationships.map((link: {
+                    parent_key: string; child_key: string; role: string; decision: string; evidence: string;
+                  }) => (
+                    <li key={`${link.parent_key}/${link.child_key}/${link.role}`}>
+                      <div>{link.child_key}<span>{link.parent_key} · {link.evidence}</span></div>
+                      <span className="badge badge-neutral">{link.decision === 'accepted' ? 'Automatic' : 'Review'}</span>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
           </>
         )}
       </Modal>

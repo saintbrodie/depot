@@ -38,6 +38,8 @@ The new catalog tables use separate ORM metadata. This keeps the frozen initial 
 
 The server holds an advisory lock for the lifetime of the catalog. The offline upgrade uses the same lock and a SQLite write transaction. Stop other SQLite writers independently if they do not use Depot's lock. The upgrade puts a verified backup beside the catalog in `backups/` before stamping or changing an existing store. Use a backup as the rollback source. Keep backup and lock locations within private application storage.
 
+The photography revision `0003_photo_groups` adds separate group organization and current relationship pointers. It leaves existing file favorites, tags, collections and source grants in place. Rehearsal covered fresh databases, both legacy startup forms and a database already at `0002_catalog_foundation`.
+
 ## Staged additions
 
 The names below identify responsibilities. The integration owner freezes concrete table names and revision IDs with each implementation slice. Use explicit SQLAlchemy or Alembic definitions, indexed foreign keys and uniqueness checks. Prefer side tables over rebuilding populated SQLite tables.

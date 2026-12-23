@@ -31,7 +31,20 @@ When moving shares or switching from a mapped drive letter to a UNC path:
 All asset UUIDs, tags, collections, cached previews, favorites, internal notes, and download history are preserved in full.
 
 ## Offline Handling
-If a network share temporarily disconnects, Depot marks the library and its assets as `offline`. It **never** deletes catalog entries due to network outages. When connectivity returns, running a scan or clicking **More → Test Connection** restores availability.
+
+Discovery evaluates availability only within the selected library. An interrupted scan, unreadable folder, timeout, or cancelled job leaves unseen assets and versions in their existing state. The scan result records coverage, and relocation requires complete verification before the root changes.
+
+If the library cannot be reached before scanning, Depot can show it and its existing assets as offline. Run a scan when the source is reachable to verify availability again.
+
+## Photography pilot
+
+1. In **Storage & Libraries**, add a selected directory as **Photography & Images**. Choose **Mixed Assets** when the selected directory also contains Unreal packages.
+2. Preview discovery before running a full scan. The report lists proposed photo relationships and the evidence behind them. Previewing the scan leaves the catalog and review queue unchanged.
+3. In **Library**, filter by **Photography** or **RAW**. Confirmed camera JPEG and RAW originals share a card, with XMP sidecars listed in the photograph details. Finished edits keep separate cards and can link back to the original.
+4. Use the **Photograph** panel to favorite, tag, or add the original group to a collection. The file controls apply to the selected original, sidecar, or edit. Each download names the selected file.
+5. In **Admin → Photo Review**, inspect the suggested file and original, then approve or reject the relationship. Unchanged scans retain the decision. Material changes in the evidence require another review.
+
+Photo metadata is read locally. Depot serves size-limited WebP derivatives and omits EXIF and GPS data from those derivatives. A supported embedded RAW preview or an authorized camera JPEG can provide the display image. A missing decoder still allows cataloging and authorized original downloads. RAW sensor development is outside the pilot.
 
 ## Metadata Enrichment & Overrides
 - Depot fetches publicly available metadata from Fab, Legacy UE Marketplace, and general store OpenGraph/JSON-LD tags with per-domain rate limiting.

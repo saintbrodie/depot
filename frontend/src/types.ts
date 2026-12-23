@@ -59,6 +59,23 @@ export interface AssetSummary {
   source_mtime: number | null;
   display_path: string;
   indexed_at: string | null;
+  photo_group?: PhotoGroup;
+}
+
+export interface PhotoFile extends AssetSummary {
+  role: 'original' | 'camera_jpeg' | 'sidecar' | 'finished_edit';
+  download_url: string | null;
+}
+
+export interface PhotoGroup {
+  id: string;
+  is_favorite: boolean;
+  tags: TagSummary[];
+  files: PhotoFile[];
+  collections: { id: string; name: string }[];
+  displayed_member_id?: string;
+  matched_member_ids?: string[];
+  selected_download_id?: string | null;
 }
 
 export interface AssetVersion {
@@ -136,6 +153,9 @@ export interface AssetDetail extends AssetSummary {
   notes: AssetNote[];
   manifest_entry_count: number | null;
   related_assets: AssetSummary[];
+  handler_id?: string;
+  photo_role?: PhotoFile['role'];
+  download_url?: string | null;
 }
 
 export interface Facets {

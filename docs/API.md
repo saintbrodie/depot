@@ -12,7 +12,7 @@ All endpoints except `/api/health`, `/api/auth/config`, `/api/auth/login`, and `
 - If `no_login_role` is `"user"` (default), unauthenticated callers receive a read-only `guest` principal (`role: "user"`, `is_guest: true`) permitted to browse and download, while mutations and admin endpoints return `403`.
 - If `no_login_role` is `"admin"`, unauthenticated callers receive the active admin account (solo single-user mode).
 
-Admin endpoints always enforce `role == "admin"`.
+Admin endpoints enforce `role == "admin"`. Bearer calls also require the `admin` scope. Data calls require the applicable `search`, `preview` or `download` scope and source rights. Legacy `read` tokens retain search and preview access. Invalid bearer credentials return 401, including in No-Login Mode. Token management runs through the browser workflow.
 
 ## Key REST Endpoints
 
@@ -46,6 +46,20 @@ Admin endpoints always enforce `role == "admin"`.
 | Admin | `GET /api/admin/publishers`, `POST /api/admin/publishers/merge`, `POST /api/admin/tags/merge` | Cleanup & taxonomy merging |
 | Admin | `PATCH /api/admin/links/{link_id}`, `POST /api/admin/links/{link_id}/recheck` | Repair and re-check broken links |
 | Admin | `GET/PATCH /api/admin/network` | Detect LAN URLs and toggle `0.0.0.0` binding |
+
+## Photography
+
+`GET /api/assets?group_photos=true` returns original groups as single cards and finished edits as independent results. Matching members are filtered before counting and pagination. Use `package_format=raw` or `package_format=jpeg` to select a format family. The optional `photo_group` field includes the displayed member, matching member IDs, the selected downloadable member when authorized, and the shared organization.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/photos/{id}` | Read a visible photograph group, its authorized files and shared organization |
+| `POST /api/photos/{id}/favorite` | Toggle the user's favorite on the photograph |
+| `POST /api/photos/{id}/tags` and `DELETE /api/photos/{id}/tags/{tag_id}` | Modify shared tags |
+| `PUT/DELETE /api/photos/{id}/collections/{collection_id}` | Modify the photograph's collection membership |
+| `GET /api/photos/review` and `POST /api/photos/review/{relationship_id}` | List and decide current relationship suggestions as an administrator |
+
+Use the existing asset endpoints for file-specific metadata, favorites, tags and collections. Ordinary requests to `GET /api/assets` retain flat results.
 
 ## MCP Server (Optional Agent Integration)
 

@@ -25,6 +25,7 @@ export const AssetCard: React.FC<Props> = ({
 }) => {
   const glowColor = asset.category?.color ? `${asset.category.color}30` : 'rgba(56,189,248,0.18)';
 
+  const favorite = asset.photo_group?.is_favorite ?? asset.is_favorite;
   return (
     <article className={`asset-card ${selected ? 'selected' : ''}`}>
       <div className="asset-thumb">
@@ -92,7 +93,7 @@ export const AssetCard: React.FC<Props> = ({
                 <FolderMinus size={14} />
               </button>
             )}
-            {onCopyPath && (
+            {onCopyPath && asset.display_path && (
               <button
                 type="button"
                 className="card-action-btn"
@@ -109,16 +110,16 @@ export const AssetCard: React.FC<Props> = ({
             {onToggleFavorite && (
               <button
                 type="button"
-                className={`card-action-btn ${asset.is_favorite ? 'fav-active' : ''}`}
-                title={asset.is_favorite ? 'Remove favorite' : 'Add to favorites'}
-                aria-label={asset.is_favorite ? `Remove ${asset.title} from favorites` : `Add ${asset.title} to favorites`}
-                aria-pressed={asset.is_favorite}
+                className={`card-action-btn ${favorite ? 'fav-active' : ''}`}
+                title={favorite ? 'Remove favorite' : 'Add to favorites'}
+                aria-label={favorite ? `Remove ${asset.title} from favorites` : `Add ${asset.title} to favorites`}
+                aria-pressed={favorite}
                 onClick={(e) => {
                   e.preventDefault();
                   onToggleFavorite(asset.id);
                 }}
               >
-                <Heart size={14} fill={asset.is_favorite ? 'currentColor' : 'none'} />
+                <Heart size={14} fill={favorite ? 'currentColor' : 'none'} />
               </button>
             )}
           </div>
@@ -127,6 +128,8 @@ export const AssetCard: React.FC<Props> = ({
         <div className="asset-overlay-bottom">
           <span className="badge badge-neutral" style={{ background: 'rgba(11,13,17,0.82)', backdropFilter: 'blur(4px)' }}>
             {formatFormatLabel(asset.package_format)}
+            {asset.photo_group && asset.photo_group.files.filter((file) => file.role === 'original' || file.role === 'camera_jpeg').length > 1
+              ? ' · Originals' : ''}
           </span>
           <div style={{ display: 'flex', gap: 4 }}>
             {asset.has_video && (

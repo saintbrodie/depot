@@ -26,6 +26,7 @@ import {
 } from '../api';
 import { useAuth } from '../AuthContext';
 import { ConfirmDialog, Modal } from '../components/Modal';
+import { PhotoGroupPanel } from '../components/PhotoGroupPanel';
 import { AssetDetail, CollectionSummary } from '../types';
 
 type GalleryBackdrop = 'dark' | 'mid' | 'checker';
@@ -35,6 +36,7 @@ export const AssetDetailPage: React.FC = () => {
   const { user, isGuest, notify } = useAuth();
   const [asset, setAsset] = useState<AssetDetail | null>(null);
   const [loading, setLoading] = useState(true);
+  const assetLoadRevision = useRef(0);
   const [activeMediaIdx, setActiveMediaIdx] = useState(0);
   const [backdrop, setBackdrop] = useState<GalleryBackdrop>('dark');
   const [tab, setTab] = useState<'overview' | 'manifest' | 'notes'>('overview');
@@ -62,16 +64,19 @@ export const AssetDetailPage: React.FC = () => {
 
   const loadAsset = useCallback(async () => {
     if (!id) return;
+    const revision = ++assetLoadRevision.current;
     setLoading(true);
     try {
       const data = await api<AssetDetail>(`/api/assets/${id}`);
+      if (revision !== assetLoadRevision.current) return;
       setAsset(data);
       setActiveMediaIdx(0);
     } catch (err: any) {
+      if (revision !== assetLoadRevision.current) return;
       setAsset(null);
       notify(err.message || 'Asset not found', 'error');
     } finally {
-      setLoading(false);
+      if (revision === assetLoadRevision.current) setLoading(false);
     }
   }, [id, notify]);
 
@@ -143,7 +148,7 @@ export const AssetDetailPage: React.FC = () => {
     }
   }, [tab, id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (loading) return <div className="page-container empty-state">Loading asset…</div>;
+  if (loading || (asset && asset.id !== id)) return <div className="page-container empty-state">Loading asset…</div>;
   if (!asset) {
     return (
       <div className="page-container empty-state">
@@ -155,6 +160,19 @@ export const AssetDetailPage: React.FC = () => {
   }
 
   const activeMedia = asset.previews[activeMediaIdx] || null;
+  const photo = asset.handler_id === 'photography';
+  const photoFields = photo ? asset.technical_metadata.photography as Record<string, unknown> | undefined : undefined;
+  const photoPreview = photo && asset.photo_role !== 'finished_edit' && asset.photo_role !== 'sidecar'
+    ? asset.photo_group?.files.find((file) => (file.role === 'camera_jpeg' || file.role === 'original')
+      && file.id !== asset.id && file.primary_preview_url)
+    : undefined;
+  const photoSpecs: [string, string][] = [
+    ['width', 'Original width'], ['height', 'Original height'], ['orientation', 'EXIF orientation'],
+    ['make', 'Camera make'], ['model', 'Camera model'], ['lens', 'Lens'],
+    ['capture_time', 'Capture time'], ['capture_timezone', 'Capture time zone'],
+    ['exposure_seconds', 'Exposure in seconds'], ['f_number', 'Aperture'], ['iso', 'ISO'],
+    ['focal_length_mm', 'Focal length in mm'], ['color_space', 'Color space'], ['color_mode', 'Color mode'],
+  ];
   const marketplaceLinks = asset.links.filter((l) => !isReferenceMarketplace(l.marketplace));
   const referenceLinks = asset.links.filter((l) => isReferenceMarketplace(l.marketplace));
 
@@ -329,17 +347,22 @@ export const AssetDetailPage: React.FC = () => {
               ) : (
                 <img src={activeMedia.url} alt={asset.title} />
               )
+            ) : photoPreview ? (
+              <img src={photoPreview.primary_preview_url || undefined} alt={`Preview from ${photoPreview.original_name}`} />
             ) : (
               <div className="asset-thumb-fallback" style={{ ['--tile-glow' as string]: `${asset.category?.color || '#38bdf8'}30` }}>
                 <FileArchive size={36} color="var(--text-muted)" />
-                <span className="fallback-cat">{asset.category?.name || 'Unreal Asset'}</span>
+                <span className="fallback-cat">{asset.category?.name || 'Asset'}</span>
                 <span style={{ fontSize: 18, fontWeight: 600, maxWidth: 420 }}>{asset.title}</span>
                 <span style={{ fontSize: 12, color: 'var(--text-muted)', zIndex: 1 }}>
-                  No preview cached yet — enrich from marketplace or add local preview image
+                  {photo ? 'No compatible preview is available for this file.' : 'No preview cached yet — enrich from marketplace or add local preview image'}
                 </span>
               </div>
             )}
           </div>
+          {!activeMedia && photoPreview && (
+            <p className="photo-preview-credit">Preview from {photoPreview.original_name}</p>
+          )}
 
           {activeMedia && activeMedia.media_type === 'image' && (
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
@@ -404,7 +427,7 @@ export const AssetDetailPage: React.FC = () => {
               >
                 Description &amp; Specs
               </button>
-              <button
+              {!photo && <button
                 type="button"
                 role="tab"
                 aria-selected={tab === 'manifest'}
@@ -412,7 +435,7 @@ export const AssetDetailPage: React.FC = () => {
                 onClick={() => setTab('manifest')}
               >
                 Package Contents {asset.manifest_entry_count ? `(${asset.manifest_entry_count})` : ''}
-              </button>
+              </button>}
               <button
                 type="button"
                 role="tab"
@@ -429,7 +452,7 @@ export const AssetDetailPage: React.FC = () => {
                 <div>
                   <h2 style={sectionHeadingStyle}>Description</h2>
                   <p style={{ margin: 0, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
-                    {asset.description || 'No description available yet. Administrators can edit metadata manually or enrich from the original store link.'}
+                    {asset.description || (photo ? 'No description' : 'No description available yet. Administrators can edit metadata manually or enrich from the original store link.')}
                   </p>
                 </div>
 
@@ -439,7 +462,10 @@ export const AssetDetailPage: React.FC = () => {
                     <table className="data-table">
                       <tbody>
                         <tr><td style={{ color: 'var(--text-muted)', width: 160 }}>Library</td><td>{asset.library_name}</td></tr>
-                        <tr><td style={{ color: 'var(--text-muted)' }}>Package Format</td><td>{formatFormatLabel(asset.package_format)}</td></tr>
+                        <tr><td style={{ color: 'var(--text-muted)' }}>{photo ? 'File format' : 'Package Format'}</td><td>{formatFormatLabel(asset.package_format)}</td></tr>
+                        {photoSpecs.filter(([key]) => photoFields?.[key] != null).map(([key, label]) => (
+                          <tr key={key}><td style={{ color: 'var(--text-muted)' }}>{label}</td><td>{String(photoFields?.[key])}</td></tr>
+                        ))}
                         <tr><td style={{ color: 'var(--text-muted)' }}>Total Size</td><td className="mono">{formatBytes(asset.total_size_bytes)}</td></tr>
                         <tr><td style={{ color: 'var(--text-muted)' }}>File Count</td><td className="mono">{asset.file_count || '—'}</td></tr>
                         <tr><td style={{ color: 'var(--text-muted)' }}>Relative Path</td><td className="mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{asset.relative_path}</td></tr>
@@ -607,10 +633,10 @@ export const AssetDetailPage: React.FC = () => {
                   onClick={toggleFav}
                 >
                   <Heart size={14} fill={asset.is_favorite ? 'currentColor' : 'none'} />
-                  {asset.is_favorite ? 'Favorited' : 'Favorite'}
+                  {photo && asset.photo_group ? 'Favorite file' : asset.is_favorite ? 'Favorited' : 'Favorite'}
                 </button>
 
-                {user?.role === 'admin' && (
+                        {user?.role === 'admin' && !photo && (
                   <div className="dropdown-wrap" ref={manageRef}>
                     <button
                       type="button"
@@ -642,9 +668,14 @@ export const AssetDetailPage: React.FC = () => {
             )}
 
             {/* Downloads */}
-            <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }}>
+            {(!photo || !asset.photo_group) && <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }}>
               <h2 style={sectionHeadingStyle}>Downloads</h2>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {photo && asset.download_url && (
+                  <a href={asset.download_url} className="btn btn-primary">
+                    <Download size={14} /> Download {asset.original_name}
+                  </a>
+                )}
                 {asset.versions.map((v) => {
                   const fmtLabel = formatFormatLabel(v.package_format);
                   const displayLabel =
@@ -675,10 +706,14 @@ export const AssetDetailPage: React.FC = () => {
                   );
                 })}
               </div>
-            </div>
+            </div>}
+            {photo && asset.photo_group && (
+              <PhotoGroupPanel group={asset.photo_group} selectedId={asset.id} role={asset.photo_role}
+                collections={collections} onChange={loadAsset} />
+            )}
 
             {/* Network Path */}
-            <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
+            {asset.display_path && <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
               <h2 style={sectionHeadingStyle}>Read-Only Network Source Path</h2>
               <div className="path-box">
                 <span style={{ fontSize: 11.5 }}>{asset.display_path}</span>
@@ -686,7 +721,7 @@ export const AssetDetailPage: React.FC = () => {
                   <Copy size={12} /> Copy
                 </button>
               </div>
-            </div>
+            </div>}
 
             {/* Marketplace Links */}
             {marketplaceLinks.length > 0 && (
@@ -743,7 +778,7 @@ export const AssetDetailPage: React.FC = () => {
             {/* Tags */}
             {(asset.tags.length > 0 || !isGuest) && (
               <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
-                <h2 style={sectionHeadingStyle}>Tags</h2>
+                <h2 style={sectionHeadingStyle}>{photo && asset.photo_group ? 'File tags' : 'Tags'}</h2>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: isGuest ? 0 : 8 }}>
                   {asset.tags.map((t) => (
                     <span key={t.id} className="badge badge-cyan" style={isGuest ? undefined : { paddingRight: 3 }}>
@@ -780,7 +815,7 @@ export const AssetDetailPage: React.FC = () => {
             {/* Collections */}
             {(asset.collections.length > 0 || (!isGuest && collections.length > 0)) && (
               <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
-                <h2 style={sectionHeadingStyle}>Collections</h2>
+                <h2 style={sectionHeadingStyle}>{photo && asset.photo_group ? 'File collections' : 'Collections'}</h2>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: isGuest ? 0 : 8 }}>
                   {asset.collections.map((c) => (
                     <span key={c.id} className="badge badge-accent">{c.name}</span>

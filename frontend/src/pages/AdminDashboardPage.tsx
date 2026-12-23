@@ -17,12 +17,13 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { api, formatBytes, formatFormatLabel, formatJobType, formatRelativeTime } from '../api';
 import { useAuth } from '../AuthContext';
 import { ConfirmDialog, PasswordResetModal, RenameModal } from '../components/Modal';
+import { PhotoReviewQueue } from '../components/PhotoReviewQueue';
 import { BackgroundJob, CategorySummary, TagSummary, User } from '../types';
 
-type AdminTab = 'overview' | 'jobs' | 'issues' | 'taxonomy' | 'users' | 'network' | 'settings' | 'audit';
+type AdminTab = 'overview' | 'jobs' | 'issues' | 'taxonomy' | 'users' | 'network' | 'settings' | 'audit' | 'photos';
 type TaxonomySubTab = 'publishers' | 'tags' | 'categories';
 
-const VALID_ADMIN_TABS: AdminTab[] = ['overview', 'jobs', 'issues', 'taxonomy', 'users', 'network', 'settings', 'audit'];
+const VALID_ADMIN_TABS: AdminTab[] = ['overview', 'jobs', 'issues', 'taxonomy', 'users', 'network', 'settings', 'audit', 'photos'];
 const PORT_PRESETS = [8000, 8080, 8888, 3000];
 
 export const AdminDashboardPage: React.FC = () => {
@@ -518,6 +519,7 @@ export const AdminDashboardPage: React.FC = () => {
           ['overview', 'Overview'],
           ['jobs', `Background Jobs (${jobs.filter((j) => j.status === 'running' || j.status === 'queued').length})`],
           ['issues', 'Issue Center'],
+          ['photos', 'Photo Review'],
           ['taxonomy', 'Cleanup & Taxonomy'],
           ['users', 'Users & Roles'],
           ['network', 'Network & LAN'],
@@ -536,6 +538,8 @@ export const AdminDashboardPage: React.FC = () => {
           </button>
         ))}
       </div>
+
+      {tab === 'photos' && <PhotoReviewQueue />}
 
       {tab === 'overview' && dash && (
         <div>

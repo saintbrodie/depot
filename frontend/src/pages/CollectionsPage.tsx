@@ -25,7 +25,7 @@ export const CollectionsPage: React.FC = () => {
     try {
       const [colRes, favRes] = await Promise.all([
         api<{ items: CollectionSummary[] }>('/api/collections'),
-        api<{ items: AssetSummary[] }>('/api/favorites'),
+        api<{ items: AssetSummary[] }>('/api/favorites?group_photos=true'),
       ]);
       setCollections(colRes.items);
       setFavorites(favRes.items);
@@ -102,30 +102,26 @@ export const CollectionsPage: React.FC = () => {
     }
   };
 
-  const toggleFavorite = async (id: string) => {
+  const cardKey = (asset: AssetSummary) => asset.photo_group?.id ?? asset.id;
+
+  const toggleFavorite = async (asset: AssetSummary) => {
     try {
-      const res = await api<{ is_favorite: boolean }>(`/api/favorites/${id}`, { method: 'POST' });
-      setActiveAssets((prev) =>
-        activeId === '__favorites__' && !res.is_favorite
-          ? prev.filter((a) => a.id !== id)
-          : prev.map((a) => (a.id === id ? { ...a, is_favorite: res.is_favorite } : a))
-      );
-      if (activeId === '__favorites__' && !res.is_favorite) {
-        setFavorites((prev) => prev.filter((a) => a.id !== id));
-      } else {
-        setFavorites((prev) => prev.map((a) => (a.id === id ? { ...a, is_favorite: res.is_favorite } : a)));
-      }
+      const url = asset.photo_group ? `/api/photos/${asset.photo_group.id}/favorite` : `/api/favorites/${asset.id}`;
+      const res = await api<{ is_favorite: boolean }>(url, { method: 'POST' });
+      await loadAll();
       notify(res.is_favorite ? 'Added to favorites' : 'Removed from favorites', 'success');
     } catch (err: any) {
       notify(err.message || 'Failed to update favorite', 'error');
     }
   };
 
-  const removeFromCollection = async (assetId: string) => {
+  const removeFromCollection = async (asset: AssetSummary) => {
     if (!activeMeta) return;
     try {
-      await api(`/api/collections/${activeMeta.id}/assets/${assetId}`, { method: 'DELETE' });
-      setActiveAssets((prev) => prev.filter((a) => a.id !== assetId));
+      const url = asset.photo_group ? `/api/photos/${asset.photo_group.id}/collections/${activeMeta.id}`
+        : `/api/collections/${activeMeta.id}/assets/${asset.id}`;
+      await api(url, { method: 'DELETE' });
+      setActiveAssets((prev) => prev.filter((a) => cardKey(a) !== cardKey(asset)));
       setCollections((prev) =>
         prev.map((c) => (c.id === activeMeta.id ? { ...c, asset_count: Math.max(0, (c.asset_count || 1) - 1) } : c))
       );
@@ -229,12 +225,12 @@ export const CollectionsPage: React.FC = () => {
             <div className="asset-grid size-md">
               {activeAssets.map((a) => (
                 <AssetCard
-                  key={a.id}
+                  key={cardKey(a)}
                   asset={a}
                   showSelect={false}
-                  onToggleFavorite={isGuest ? undefined : toggleFavorite}
+                  onToggleFavorite={isGuest ? undefined : () => toggleFavorite(a)}
                   onCopyPath={copyPath}
-                  onRemoveFromCollection={!isGuest && activeMeta ? removeFromCollection : undefined}
+                  onRemoveFromCollection={!isGuest && activeMeta ? () => removeFromCollection(a) : undefined}
                 />
               ))}
             </div>

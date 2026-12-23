@@ -1491,3 +1491,72 @@ a:focus-visible {
   margin-bottom: 8px;
   font-size: 12.5px;
 }
+
+.photo-group-panel {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 14px;
+  margin-top: 14px;
+}
+
+.photo-group-panel h2,
+.photo-organization h3 {
+  font-size: 13px;
+  margin: 0 0 8px;
+}
+
+.photo-files {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.photo-files li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+.photo-files li div:first-child {
+  min-width: 0;
+}
+
+.photo-files li div:first-child > span,
+.photo-preview-credit {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.photo-organization {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.photo-organization > div {
+  width: 100%;
+  min-width: 0;
+}
+
+.photo-control-row,
+.photo-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.photo-control-row .input {
+  flex: 1 1 145px;
+  min-width: 0;
+}
+
+.photo-tags:not(:empty) {
+  margin-bottom: 6px;
+}
