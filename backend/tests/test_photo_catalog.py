@@ -76,6 +76,28 @@ def _tiff(path):
         image.save(path, format="TIFF")
 
 
+def test_original_download_supports_unicode_filenames_and_ranges(app_client, tmp_path):
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "Photo originals"
+    root.mkdir()
+    original = root / "夜明け.jpg"
+    write_jpeg(original)
+    library_id = _library(client, root)
+    _scan(factory, library_id)
+    asset_id = _files(factory, library_id)[original.name]
+    url = f"/api/downloads/assets/{asset_id}"
+
+    full = client.get(url)
+    assert full.status_code == 200
+    assert full.headers["Content-Disposition"] == "attachment; filename*=utf-8''%E5%A4%9C%E6%98%8E%E3%81%91.jpg"
+    assert full.content == original.read_bytes()
+    partial = client.get(url, headers={"Range": "bytes=4-11"})
+    assert partial.status_code == 206
+    assert partial.headers["Content-Range"] == f"bytes 4-11/{len(full.content)}"
+    assert partial.content == full.content[4:12]
+
+
 def test_mixed_photography_pilot_preserves_unreal_covers_and_distinct_edits(app_client, tmp_path):
     client, factory, _ = app_client
     _login(client)

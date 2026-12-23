@@ -1416,9 +1416,18 @@ a:focus-visible {
   }
   .topbar-nav {
     order: 2;
-    overflow-x: auto;
+    flex-wrap: wrap;
     max-width: 100%;
     padding-bottom: 2px;
+  }
+  .topbar-nav .nav-link {
+    padding-inline: 8px;
+  }
+  .asset-detail-tabs {
+    flex-wrap: wrap;
+  }
+  .asset-detail-tabs .tab-btn {
+    padding-inline: 8px;
   }
   .topbar-search {
     order: 3;

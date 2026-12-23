@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import stat
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -28,6 +30,12 @@ from app.services.schema import CatalogSchemaError
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
 
 STREAM_CHUNK = 1024 * 1024  # 1 MiB
+
+
+def attachment_header(filename: str) -> str:
+    if all(32 <= ord(char) < 127 and char not in '"\\' for char in filename):
+        return f'attachment; filename="{filename}"'
+    return f"attachment; filename*=utf-8''{quote(filename, safe='')}"
 
 
 def _stream_file_range(file_path: Path, start: int, end: int):
@@ -68,25 +76,25 @@ async def download_asset(
     rel_path = version.relative_path if version else asset.relative_path
     try:
         source_path = library_reader(library.id, library.root_path).resolve_path(rel_path)
+        source_mode = source_path.stat().st_mode
     except (PathSecurityError, CatalogSchemaError) as exc:
         raise HTTPException(status_code=403, detail="Source path is outside the read-only library scope") from exc
     except OSError as exc:
         raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage") from exc
 
-    if not source_path.exists():
-        raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage")
-
     delivery_mode = "direct"
-    if source_path.is_dir():
+    if stat.S_ISDIR(source_mode):
         # Build/reuse cached ZIP inside Depot's separate archive cache (never writes to source!)
         sem = get_compression_semaphore()
         async with sem:
             served_path = await asyncio.to_thread(build_cached_zip_for_directory, source_path, asset, version)
         download_name = f"{source_path.name}.zip"
         delivery_mode = "zip_cache"
-    else:
+    elif stat.S_ISREG(source_mode):
         served_path = source_path
         download_name = source_path.name
+    else:
+        raise HTTPException(status_code=403, detail="Source is not a regular file or directory")
 
     file_size = served_path.stat().st_size
     content_type = mimetypes.guess_type(download_name)[0] or "application/octet-stream"
@@ -98,7 +106,7 @@ async def download_asset(
     status_code = 200
     headers = {
         "Accept-Ranges": "bytes",
-        "Content-Disposition": f'attachment; filename="{download_name}"',
+        "Content-Disposition": attachment_header(download_name),
         "X-Depot-Delivery-Mode": delivery_mode,
     }
 

@@ -1,6 +1,6 @@
 # Depot development status
 
-**M0–M3 are verified on synthetic fixtures and ready for foundation review.** The development branch is `feature/universal-catalog` from `a3827a1`. Begin M4 only after that review. The approved discovery-first and local context expansion is now planned in M5–M9; do not interpret this documentation change as implementation or verification. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**M0–M3 passed the independent foundation review on synthetic fixtures.** Continue with M4 ordinary component delivery on `feature/universal-catalog`. The branch incorporates the discovery-first and local context plan at `e0acf94`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -29,7 +29,7 @@
 | M1 | Verified on fixtures | Migration and backup rehearsal, source-context permissions, typed handlers and regression suite passed. |
 | M2 | Verified on fixtures | Shared discovery paths, Unreal visual replay, interrupted scans and source integrity passed |
 | M3 | Verified on fixtures | Photography, RAW and XMP, group and file organization, reviewed links, desktop and narrow workflows |
-| M4 | Awaiting foundation review | Exact folder and archive membership, rights, export and cache behavior |
+| M4 | Pending | Exact folder and archive membership, rights, export and cache behavior |
 | M5 | Pending | Representative L1 inventory across all target families, automatic mixed discovery, safe unknown fallback and disorganized-library fixtures |
 | M6 | Pending | Operation-specific L2 visual and metadata checks, safe derivatives for diverse creative files |
 | M7 | Pending | Independent host controls, incremental local context, semantic/visual matching, exact duplicate evidence, review and outbound privacy |
@@ -77,6 +77,13 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - Next safe action and prerequisites. Update [the plan](IMPLEMENTATION_PLAN.md) and linked contracts when decisions change. A documentation update does not certify the application.
 
 ## Execution log
+
+### Independent foundation review (2026-12-23)
+
+- **M0.1.** Fetched the remote and fast-forwarded from `4e6ca71` to the requested `e0acf94`. This advanced only the six planning documents. Git showed a clean worktree, no stash and a single worktree.
+- **M0.2, M1–M3.** From a disposable source copy without project environment files, ran `npm run build` with Node 20.20.2 and `python -m pytest tests -v -ra` with Python 3.12.13, pytest 8.4.2 and outbound HTTP transports blocked. Reused the isolated dependency install. The upstream revision passed 64 tests, zero skipped. The fixes passed 65 tests, zero skipped. One existing Starlette TestClient deprecation warning remains.
+- **Foundation fixes.** Original downloads encode attachment names outside safe ASCII and retain exact bytes and Range responses. A Unicode JPEG regression test verifies both forms. Downloads reject special filesystem objects. The primary navigation and asset detail tabs wrap at narrow widths.
+- **M0.3, M2.1, M3.2–M3.4.** Replayed Unreal and photography in loopback Chromium with Playwright 1.58.2 at 1440×900 and 390×844. Verified saved Unreal filters, favorite persistence, a 640-pixel preview, scan preview and job, exact Unreal ZIP, RAW delivery via a JPEG thumbnail, group and file organization, and persistent review decisions. Visually checked the previously clipped labels and confirmed no horizontal page overflow. Private synthetic captures and command logs are in `foundation-resume-evidence`. Production and real libraries were outside the review.
 
 ### Baseline at `a3827a1`
 

@@ -417,7 +417,7 @@ export const AssetDetailPage: React.FC = () => {
 
           {/* Tabs below gallery */}
           <div style={{ marginTop: 24 }}>
-            <div className="tabs" role="tablist">
+            <div className="tabs asset-detail-tabs" role="tablist">
               <button
                 type="button"
                 role="tab"
