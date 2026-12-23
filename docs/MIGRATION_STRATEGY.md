@@ -1,0 +1,56 @@
+# Additive migration and recovery strategy
+
+[Execution plan](IMPLEMENTATION_PLAN.md) · [Contracts](ARCHITECTURE_CONTRACTS.md) · [Acceptance](MILESTONES.md)
+
+This is a design for the execution phase. No migration was applied during planning. Use disposable databases and generated fixtures throughout development. Production cutover is a separate deployment decision after evidence exists.
+
+## Why the first migration needs care
+
+- [Revision 0001](../backend/alembic/versions/0001_initial_schema.py) calls `Base.metadata.create_all` with live models. A fresh upgrade can therefore already contain newer tables before later revisions execute. Its downgrade drops the schema and is unsafe for recovery.
+- [Startup schema creation](../backend/app/services/seed.py) also uses `create_all` and FTS5. Some working databases may have no Alembic version table. `create_all` does not upgrade columns on existing tables.
+- [Alembic](../backend/alembic/env.py) gets its URL from application settings. [Settings](../backend/app/config.py) can load more than one environment file and create directories. The database uses SQLite WAL and foreign keys. Do not assume a command points to a test store from the working directory alone.
+- `Asset` has a unique library and relative path pair. `AssetEmbedding.asset_id` is unique. Reusing a path for a virtual group or putting a second modality in the old embedding row would break data or identity.
+
+## Before changing models
+
+1. Capture the baseline schema from the reviewed commit on isolated storage. Include tables, columns, types, defaults, indexes, foreign keys, uniqueness, FTS definition and revision. Keep sanitized schema expectations and a synthetic fixture generator in tests. A baseline fixture must not import future ORM definitions to generate its old schema.
+2. Generate a representative legacy catalog. Include multiple libraries, an Unreal package with versions and a preview, tags, notes of different visibility, favorites from two users, collections, user edits, links, download history, a job and an old vector. Record reference IDs and expected associations.
+3. Capture deterministic comparisons of protected records keyed by stable ID, excluding only documented volatile fields. Counts alone cannot detect reassigned tags. Save FTS queries and expected visible results. Check both `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on each test database.
+4. Rehearse backup and recovery before migration. Stop all writers, workers and schedulers. Take a consistent SQLite backup with the SQLite backup API or an equivalent tested snapshot aware of WAL. Never copy only a live main file. Validate a restored copy in a new isolated directory. Protect backups like the original catalog.
+
+## One controlled upgrade path
+
+Preflight schema state before seeding, importing a mutating startup path or starting workers. Take an exclusive application maintenance lock. Validate resolved DB and data paths, storage capacity, backup, schema version and integrity. Fail closed if another writer is active, there is unexpected schema drift, a revision is newer than supported or a destination overlaps a source.
+
+| Starting condition | Handling on an isolated copy |
+| --- | --- |
+| Empty database | Run the revision chain to head. Ensure each new revision compares any structures already created by live metadata against the expected definition. |
+| Exact versioned baseline | Run forward additive revisions from `0001_initial_schema`. Preserve the ledger. |
+| Known unversioned startup schema | Verify the complete frozen baseline signature including FTS and constraints. Only then record the matching baseline revision and run forward. Never blindly stamp head. |
+| Previously migrated, at head | Verify schema and data. A second run changes no records or associations. |
+| Partial, unknown, inconsistent or newer | Stop and report a redacted difference. Rehearse repair on a separate copy before resuming. Do not guess a version. |
+
+Keep published revision history intact. For later revisions, create missing objects explicitly and accept an existing object only after exact compatibility checks. A simple existence guard can hide drift. Route fresh installs and legacy upgrades through one tested bootstrap path. Keep runtime startup from creating a mixed schema or writing to an unupgraded store. Preserve test fixture initialization with equivalent validation.
+
+## Staged additions
+
+The names below identify responsibilities. The integration owner freezes concrete table names and revision IDs with each implementation slice. Use explicit SQLAlchemy or Alembic definitions, indexed foreign keys and uniqueness checks. Prefer side tables over rebuilding populated SQLite tables.
+
+| Change set | Additions and compatibility rules |
+| --- | --- |
+| M1 core | Add the item registry, source occurrence mappings, handler and revision, format and application links, rights and provenance, capabilities, scan coverage and relationship evidence. Register each legacy asset with its existing UUID. Leave existing path and version keys intact. |
+| M2–M3 grouping | Add stable group IDs, membership roles, reviewer decisions and group-scoped tag, favorite and collection links. Retain file rows. Store original field provenance and sidecar revisions. Never promote a file tag to a group merely because a pair is discovered. |
+| M4 delivery | Add explicit member manifests, per-source policy references, job owner and grant context, revision-aware result records and active request uniqueness. Keep credentials out of jobs. Preserve authorized legacy direct and package download records. |
+| M5–M6 formats | Extend handler registrations, technical fields and derivative profiles. Keep unsupported attributes nullable. Preserve namespaced Unreal metadata and current previews during transition. |
+| M7 AI | Add inference host policy references, per-modality vectors, model generation, job leases, suggestions and review history. Keep the legacy single-vector table readable. Copy a compatible vector only when its provenance and dimensions are known. Otherwise retain it and schedule a new eligible embedding. |
+| M8 clients | Normalize legacy grants at read time. Add scope policy and auditing without duplicating raw tokens. Support old session, tool and saved search representations. New indexes must respect source and user visibility. |
+
+For each change set, add schema before switching readers. Use bounded, checkpointed and restartable backfills keyed by immutable IDs. Keep incomplete rows out of active reads. Write consistently to any retained legacy representation needed by old clients. Compare old and new reads, then enable the feature behind a reversible switch. Rebuild derived FTS and vector indexes in isolation and validate coverage before switching. Do not drop legacy data, hard-delete unmatched rows or repurpose existing IDs.
+
+## Verification and recovery
+
+- Test all starting conditions and both startup and migration entry points. Run each upgrade twice. Interrupt a backfill and a schema step separately. Resume only after verifying the actual schema and checkpoint. Prove that retry creates no duplicate items or grants.
+- Require integrity output `ok`, zero foreign key violations, matching protected ID sets and associations, readable pre-existing downloads, identical legacy permissions and expected search visibility. Test a legacy user edit, moved root and unavailable share. Migration itself must require no library traversal or external provider.
+- Compare preflight and postflight sizes, durations and disk headroom. Keep the rehearsal report private where it contains deployment data. Commit only sanitized fixture evidence and acceptance IDs.
+- For a failed feature rollout, disable new work and use compatible legacy readers only after verifying their safety. For a failed migration, stop writes, retain the failed database and logs separately and restore the verified backup to an isolated target. Validate integrity, protected records, schema and application version before routing traffic. Never invoke the initial downgrade. If writes occurred after the snapshot, preserve and reconcile them before any cutover.
+- Keep production unchanged until recovery has been rehearsed, a deployment window and operator exist, and the deployment is specifically authorized. Record actual production verification separately. A successful rehearsal is not a live migration.
