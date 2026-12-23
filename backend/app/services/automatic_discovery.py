@@ -40,6 +40,8 @@ def _under(path: str, parent: str) -> bool:
 class AutomaticOptions:
     exclude_paths: tuple[str, ...]
     allow_software: bool
+    hint: str
+    subtree_hints: tuple[tuple[str, str], ...]
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> AutomaticOptions:
@@ -52,13 +54,31 @@ class AutomaticOptions:
         allow_software = config.get("allow_software", False)
         if not isinstance(allow_software, bool):
             raise ValueError("The software inventory option must be true or false.")
-        return cls(normalized, allow_software)
+        hint = config.get("discovery_hint", "automatic")
+        raw_hints = config.get("subtree_hints", {})
+        if hint not in ("automatic", "unreal") or not isinstance(raw_hints, dict) or len(raw_hints) > 64:
+            raise ValueError("Choose Automatic or Unreal discovery hints for up to 64 source-relative subtrees.")
+        hints = {}
+        for path, mode in raw_hints.items():
+            if not isinstance(path, str):
+                raise ValueError("Subtree hints must use source-relative text paths.")
+            relative = normalize_relative_path(path)
+            if not relative or mode not in ("automatic", "unreal") or len(relative) > 1024:
+                raise ValueError("Each subtree hint needs a valid relative path and discovery mode.")
+            key = _match_key(relative)
+            if key in hints:
+                raise ValueError("Subtree hints must use distinct source-relative paths.")
+            hints[key] = (relative, mode)
+        return cls(normalized, allow_software, hint, tuple(sorted(hints.values(), key=lambda rule: -len(rule[0]))))
 
     def excludes(self, relative: str) -> bool:
         return any(_under(relative, path) for path in self.exclude_paths)
 
     def has_excluded_descendant(self, relative: str) -> bool:
         return any(_under(path, relative) for path in self.exclude_paths)
+
+    def hint_for(self, relative: str) -> str:
+        return next((hint for path, hint in self.subtree_hints if _under(relative, path)), self.hint)
 
 
 def _recognize_unreal_zip(path: Path) -> bool:
@@ -228,6 +248,26 @@ class AutomaticDiscoveryHandler(AssetHandler):
                     )
                     append(replace(item, handler_id="unreal", applications=("unreal",)))
                     return
+                if self.options.hint_for(relative) == "unreal" and not dirs and files and all(
+                    Path(entry.name).suffix.casefold() in {".uasset", ".umap", ".uexp", ".ubulk"}
+                    for entry in files
+                ):
+                    # Treat a leaf of Unreal payload files as a package only with a matching header.
+                    def has_unreal_header(entry: os.DirEntry) -> bool:
+                        if Path(entry.name).suffix.casefold() not in {".uasset", ".umap"}:
+                            return False
+                        header = scoped_reader.read_header(Path(entry.path).relative_to(root).as_posix(), 4)
+                        return header in {b"\xc1\x83\x2a\x9e", b"\x9e\x2a\x83\xc1"}
+
+                    if any(has_unreal_header(entry) for entry in files):
+                        if target is not None and target != relative:
+                            traversal.exclude(directory, "inside_other_package")
+                            return
+                        item = _build_asset_from_directory(
+                            root, directory, relative.split("/"), None, [], "unreal_payload_hint", config, warnings,
+                        )
+                        append(replace(item, handler_id="unreal", applications=("unreal",)))
+                        return
 
             archives, loose = _group_files_and_archives(files)
             for _, paths in archives:

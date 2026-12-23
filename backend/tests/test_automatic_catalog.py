@@ -193,6 +193,104 @@ def test_automatic_software_inventory_is_explicit_and_legacy_conversion_is_guard
     }).status_code == 422
 
 
+def test_reviewed_policy_conversion_and_subtree_hints_preserve_existing_catalog(app_client, tmp_path):
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "Policy fixture"
+    hinted = root / "Packages" / "Loose Payload"
+    bypass = root / "Override" / "Another Payload"
+    for folder in (hinted, bypass):
+        folder.mkdir(parents=True)
+        (folder / "Fixture.uasset").write_bytes(b"\xc1\x83\x2a\x9e synthetic asset header")
+    with Image.new("RGB", (20, 10), "red") as image:
+        image.save(root / "Original.jpg")
+    photo = client.post("/api/libraries", json={
+        "name": root.name, "root_path": str(root), "library_type": "photography",
+    })
+    assert photo.status_code == 201
+    library_id = photo.json()["id"]
+    with factory() as db:
+        assert scan_library(db, library_id)["status"] == "completed"
+        before = db.scalar(select(Asset).where(Asset.library_id == library_id)).id
+    title = client.patch(f"/api/assets/{before}", json={"title": "Manual photo title"})
+    assert title.status_code == 200
+    body = {"discovery_config": {"discovery_hint": "unreal", "subtree_hints": {"Override": "automatic"}}}
+    endpoint = f"/api/libraries/{library_id}/discovery-policy"
+    dry = client.post(endpoint + "/preview", json=body)
+    assert dry.status_code == 200, dry.text
+    report = dry.json()
+    assert report["current_mode"] == "photography" and report["matched_count"] == 1
+    assert report["new_count"] == 2 and report["can_apply"]
+    # Any change in the observed input invalidates the confirmation.
+    (root / "Late.txt").write_bytes(b"new synthetic reference")
+    rejected = client.post(endpoint + "/apply", json={**body, "confirmation": report["confirmation"]})
+    assert rejected.status_code == 409
+    with factory() as db:
+        assert db.get(Library, library_id).library_type == "photography"
+    report = client.post(endpoint + "/preview", json=body).json()
+    applied = client.post(endpoint + "/apply", json={**body, "confirmation": report["confirmation"]})
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["library_type"] == "automatic"
+    with factory() as db:
+        assert db.scalars(select(Asset.id).where(Asset.library_id == library_id)).all() == [before]
+        assert scan_library(db, library_id)["status"] == "completed"
+        by_path = {asset.relative_path: asset for asset in db.scalars(select(Asset).where(Asset.library_id == library_id))}
+        assert by_path["Original.jpg"].id == before and by_path["Original.jpg"].title == "Manual photo title"
+        assert "Packages/Loose Payload" in by_path
+        assert "Override/Another Payload/Fixture.uasset" in by_path
+        assert "Override/Another Payload" not in by_path
+
+
+def test_exclusion_policy_takes_effect_before_scan_and_keeps_source_identity(app_client, tmp_path):
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "Exclusion fixture"
+    (root / "Restricted").mkdir(parents=True)
+    source = root / "Restricted" / "Notes.txt"
+    source.write_bytes(b"read-only fixture")
+    library_id = _create(client, root)
+    with factory() as db:
+        assert scan_library(db, library_id)["status"] == "completed"
+        source_id = db.scalar(select(Asset.id).where(Asset.library_id == library_id))
+    body = {"discovery_config": {"exclude_paths": ["Restricted"]}}
+    endpoint = f"/api/libraries/{library_id}/discovery-policy"
+    report = client.post(endpoint + "/preview", json=body).json()
+    assert report["existing_without_match"] == 1 and report["observed_count"] == 0
+    assert client.get(f"/api/downloads/assets/{source_id}").status_code == 200
+    applied = client.post(endpoint + "/apply", json={**body, "confirmation": report["confirmation"]})
+    assert applied.status_code == 200, applied.text
+    assert client.get(f"/api/downloads/assets/{source_id}").status_code == 404
+    assert client.get(f"/api/assets/{source_id}").status_code == 404
+    with factory() as db:
+        assert scan_library(db, library_id)["status"] == "completed"
+        assert db.get(Asset, source_id).availability_status == "available"
+    assert source.read_bytes() == b"read-only fixture"
+
+
+def test_policy_preview_refuses_overlapping_existing_package_boundaries(app_client, tmp_path):
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "Boundary fixtures"
+    project = root / "Project"
+    project.mkdir(parents=True)
+    (project / "Project.uproject").write_text('{"FileVersion":3,"EngineAssociation":"5.4"}', encoding="utf-8")
+    with Image.new("RGB", (20, 10)) as image:
+        image.save(project / "Prior standalone.jpg")
+    lib = client.post("/api/libraries", json={
+        "name": root.name, "root_path": str(root), "library_type": "photography",
+    })
+    assert lib.status_code == 201
+    library_id = lib.json()["id"]
+    with factory() as db:
+        assert scan_library(db, library_id)["discovered"] == 1
+    preview = client.post(f"/api/libraries/{library_id}/discovery-policy/preview", json={})
+    assert preview.status_code == 200
+    report = preview.json()
+    assert report["boundary_conflicts"] == 1
+    assert report["boundary_conflict_samples"] == ["Project/Prior standalone.jpg"]
+    assert report["confirmation"] is None
+
+
 @pytest.mark.parametrize(("name", "kind", "app"), [
     ("set.unity", "unity_project", "unity"),
     ("shot.aep", "motion_project", "adobe-after-effects"),

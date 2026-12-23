@@ -18,6 +18,7 @@ import {
 import { api, formatBytes, formatRelativeTime } from '../api';
 import { useAuth } from '../AuthContext';
 import { ConfirmDialog, Modal } from '../components/Modal';
+import DiscoveryPolicyDialog from '../components/DiscoveryPolicyDialog';
 import { BackgroundJob, Library } from '../types';
 
 const CRON_PRESETS: { label: string; value: string }[] = [
@@ -52,6 +53,7 @@ export const StorageLibrariesPage: React.FC = () => {
   const [editUnc, setEditUnc] = useState('');
   const [editCron, setEditCron] = useState('');
   const [editConc, setEditConc] = useState(4);
+  const [policyTarget, setPolicyTarget] = useState<Library | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<Library | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -468,6 +470,12 @@ export const StorageLibrariesPage: React.FC = () => {
                           <button type="button" className="dropdown-item" role="menuitem" onClick={() => openEditLibrary(lib)}>
                             <Edit3 size={14} /> Edit Settings
                           </button>
+                          <button type="button" className="dropdown-item" role="menuitem" onClick={() => {
+                            setOpenMenuId(null);
+                            setPolicyTarget(lib);
+                          }}>
+                            <SearchCode size={14} /> Automatic Discovery Policy
+                          </button>
                           <button
                             type="button"
                             className="dropdown-item"
@@ -718,6 +726,13 @@ export const StorageLibrariesPage: React.FC = () => {
           </div>
         </form>
       </Modal>
+
+      {policyTarget && <DiscoveryPolicyDialog key={policyTarget.id} library={policyTarget}
+        onClose={() => setPolicyTarget(null)} onApply={() => {
+          setPolicyTarget(null);
+          load();
+          notify('Discovery policy updated', 'success');
+        }} />}
 
       {/* Dry-Run Modal */}
       <Modal

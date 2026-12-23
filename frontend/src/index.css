@@ -1429,6 +1429,9 @@ a:focus-visible {
   .asset-detail-tabs .tab-btn {
     padding-inline: 8px;
   }
+  .modal-footer {
+    flex-wrap: wrap;
+  }
   .topbar-search {
     order: 3;
     flex: 1 1 100%;

@@ -13,7 +13,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_client_ip, require_admin, require_search, request_token, serialize_library, token_allows
+from app.api.deps import (
+    get_client_ip, require_admin, require_operation, require_search, request_token, serialize_library, token_allows,
+)
 from app.core.path_guard import PathSecurityError, check_library_accessibility
 from app.core.security import log_audit
 from app.database import get_db
@@ -24,6 +26,9 @@ from app.models.user import User
 from app.services.automatic_discovery import AutomaticOptions
 from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.discovery import describe_discovery
+from app.services.discovery_policy import (
+    DiscoveryPolicyError, apply_policy, issue_confirmation, normalized_discovery_config, review_policy,
+)
 from app.services.handler_contracts import DiscoveryRequest
 from app.services.handlers import library_reader, observe_library
 from app.services.indexer import apply_library_relocation, preview_library_relocation
@@ -63,6 +68,14 @@ class TestPathRequest(BaseModel):
 class DryRunRequest(BaseModel):
     compute_dir_sizes: bool = False
     max_items: int | None = Field(default=None, ge=1, le=20000)
+
+
+class AutomaticPolicyRequest(BaseModel):
+    discovery_config: dict[str, Any] = Field(default_factory=dict)
+
+
+class ApplyAutomaticPolicyRequest(AutomaticPolicyRequest):
+    confirmation: str = Field(min_length=1, max_length=80)
 
 
 class ScanRequest(BaseModel):
@@ -320,6 +333,49 @@ def dry_run_library(
     }
 
 
+def _review_subject(
+    db: Session, library_id: str, admin: User, request: Request,
+) -> tuple[Library, str]:
+    require_operation(request, Operation.SEARCH)
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Connection not available")
+    token = request_token(request)
+    return lib, f"{admin.id}:{token.id if token else 'session'}"
+
+
+@router.post("/{library_id}/discovery-policy/preview")
+def preview_discovery_policy(
+    library_id: str, body: AutomaticPolicyRequest, request: Request,
+    admin: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    lib, principal = _review_subject(db, library_id, admin, request)
+    config = _validated_discovery_config("automatic", body.discovery_config)
+    try:
+        review = review_policy(db, lib, admin.id, config)
+    except DiscoveryPolicyError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    return {**review.report, "confirmation": issue_confirmation(review, principal)}
+
+
+@router.post("/{library_id}/discovery-policy/apply")
+def confirm_discovery_policy(
+    library_id: str, body: ApplyAutomaticPolicyRequest, request: Request,
+    admin: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    lib, principal = _review_subject(db, library_id, admin, request)
+    config = _validated_discovery_config("automatic", body.discovery_config)
+    try:
+        review = review_policy(db, lib, admin.id, config)
+        apply_policy(db, lib, admin.id, principal, review, body.confirmation)
+    except DiscoveryPolicyError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    log_audit(db, "library_discovery_policy_applied", "library", library_id, user=admin,
+              details={"mode": "automatic", "observed_count": review.report["observed_count"]},
+              ip_address=get_client_ip(request))
+    return serialize_library(db.get(Library, library_id))
+
+
 def _validate_source_root(root: str, unc: str | None = None) -> None:
     try:
         for source in (root.strip(), (unc or "").strip()):
@@ -330,13 +386,10 @@ def _validate_source_root(root: str, unc: str | None = None) -> None:
 
 
 def _validated_discovery_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
-    if kind != "automatic":
-        return config
     try:
-        options = AutomaticOptions.from_config(config)
+        return normalized_discovery_config(kind, config)
     except (PathSecurityError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {**config, "exclude_paths": list(options.exclude_paths), "allow_software": options.allow_software}
 
 
 @router.post("/{library_id}/scan")

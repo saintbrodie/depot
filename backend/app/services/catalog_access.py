@@ -90,31 +90,36 @@ def relationship_allows(operation: Operation):
     return or_(allowed.is_(None), _operation_in_json(allowed, operation))
 
 
-def asset_access(user_id: str, operation: Operation = Operation.SEARCH):
+def asset_access(user_id: str, operation: Operation = Operation.SEARCH, *, apply_discovery_policy: bool = True):
     """SQL predicate for a physical asset. Apply it before counting or paging."""
     occurrence = aliased(CatalogOccurrence)
     root = and_(occurrence.container_asset_id == Asset.id, occurrence.member_key == "")
     allowed = exists(select(1).where(root, occurrence_access(occurrence, operation)))
     if operation != Operation.EXPORT:
         allowed = or_(~exists(select(1).where(root)), allowed)
-    return and_(
-        library_access(Asset.library_id, user_id, operation), allowed,
-        _no_restricted_aliases(operation), _automatic_path_access(operation),
-    )
+    discovery = _automatic_path_access() if apply_discovery_policy else literal(True)
+    return and_(library_access(Asset.library_id, user_id, operation), allowed,
+                _no_restricted_aliases(operation), discovery)
 
 
-def _automatic_path_access(operation: Operation):
+def _automatic_path_access():
     config = case((func.json_valid(Library.discovery_config_json) == 1, Library.discovery_config_json), else_="{}")
     excluded = func.json_each(func.json_extract(config, "$.exclude_paths")).table_valued("value")
     path, blocked = Asset.relative_path, excluded.c.value
     if os.name == "nt":
         path, blocked = func.lower(path), func.lower(blocked)
-    rules = [path == blocked, func.substr(path, 1, func.length(blocked) + 1) == blocked + "/"]
-    if operation == Operation.DOWNLOAD:
-        rules.append(func.substr(blocked, 1, func.length(path) + 1) == path + "/")
+    rules = [
+        path == blocked, func.substr(path, 1, func.length(blocked) + 1) == blocked + "/",
+        func.substr(blocked, 1, func.length(path) + 1) == path + "/",
+    ]
     matches = exists(select(1).select_from(excluded).where(or_(*rules)).correlate(Asset, Library))
+    software = exists(select(1).where(
+        CatalogItem.asset_id == Asset.id, CatalogItem.kind == "software",
+    ).correlate(Asset))
+    software_disabled = func.coalesce(func.json_extract(config, "$.allow_software"), 0) != 1
     return ~exists(select(1).where(
-        Library.id == Asset.library_id, Library.library_type == "automatic", matches,
+        Library.id == Asset.library_id, Library.library_type == "automatic",
+        or_(matches, and_(software_disabled, software)),
     ).correlate(Asset))
 
 
