@@ -1,9 +1,9 @@
-"""Supervised launcher for Depot that supports live LAN/localhost bind switching.
+"""Supervised launcher for Depot that supports live LAN/localhost and port switching.
 
-When an administrator toggles "Expose to Network (LAN)" in the Depot UI, the API
-persists `expose_to_lan` to SQLite and exits with code 42. This launcher detects
-that exit code, re-reads the configured bind address, waits briefly for the port
-to release, and respawns uvicorn cleanly.
+When an administrator updates "Expose to Network (LAN)" or "Server Port" in the
+Depot UI, the API persists the settings to SQLite and exits with code 42. This
+launcher detects that exit code, re-reads the configured host and port, waits
+briefly for the previous port to release, and respawns uvicorn cleanly.
 """
 
 from __future__ import annotations
@@ -28,22 +28,39 @@ from app.config import get_settings  # noqa: E402
 RESTART_EXIT_CODE = 42
 
 
-def _read_expose_lan_from_db(db_file: Path) -> bool | None:
+def _read_setting_from_db(db_file: Path, key: str):
     if not db_file.is_file():
         return None
     try:
         conn = sqlite3.connect(str(db_file), timeout=3.0)
         try:
             row = conn.execute(
-                "SELECT value_json FROM app_settings WHERE key = 'expose_to_lan'"
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (key,),
             ).fetchone()
             if row and row[0] is not None:
-                return bool(json.loads(row[0]))
+                return json.loads(row[0])
         finally:
             conn.close()
     except (sqlite3.Error, ValueError, TypeError):
         return None
     return None
+
+
+def _read_expose_lan_from_db(db_file: Path) -> bool | None:
+    val = _read_setting_from_db(db_file, "expose_to_lan")
+    return bool(val) if val is not None else None
+
+
+def _read_port_from_db(db_file: Path) -> int | None:
+    val = _read_setting_from_db(db_file, "server_port")
+    if val is None:
+        return None
+    try:
+        port = int(val)
+        return port if 1 <= port <= 65535 else None
+    except (ValueError, TypeError):
+        return None
 
 
 def _wait_for_port_free(port: int, timeout_sec: float = 8.0) -> None:
@@ -80,11 +97,25 @@ def _resolve_bind_host(
     return settings_host or "127.0.0.1"
 
 
+def _resolve_bind_port(
+    settings_port: int,
+    db_file: Path,
+    cli_port: int | None,
+    first_boot: bool,
+) -> int:
+    if first_boot and cli_port is not None:
+        return cli_port
+    db_port = _read_port_from_db(db_file)
+    if db_port is not None:
+        return db_port
+    return settings_port or 8000
+
+
 def main() -> int:
     settings = get_settings()
-    parser = argparse.ArgumentParser(description="Run Depot server with live LAN bind reload")
+    parser = argparse.ArgumentParser(description="Run Depot server with live LAN/port bind reload")
     parser.add_argument("--host", default=None, help="Explicit initial bind host override")
-    parser.add_argument("--port", type=int, default=settings.port, help="TCP port to bind")
+    parser.add_argument("--port", type=int, default=None, help="Explicit initial TCP port override")
     parser.add_argument(
         "--expose-lan",
         action="store_true",
@@ -113,11 +144,17 @@ def main() -> int:
             cli_expose_lan=args.expose_lan,
             first_boot=first_boot,
         )
+        port = _resolve_bind_port(
+            settings_port=settings.port,
+            db_file=settings.db_file,
+            cli_port=args.port,
+            first_boot=first_boot,
+        )
         first_boot = False
 
         env = os.environ.copy()
         env["DEPOT_EFFECTIVE_HOST"] = host
-        env["DEPOT_EFFECTIVE_PORT"] = str(args.port)
+        env["DEPOT_EFFECTIVE_PORT"] = str(port)
         env["DEPOT_MANAGED_BY_LAUNCHER"] = "1"
 
         cmd = [
@@ -128,9 +165,9 @@ def main() -> int:
             "--host",
             host,
             "--port",
-            str(args.port),
+            str(port),
         ]
-        print(f"[depot-launcher] Starting uvicorn on {host}:{args.port} ...", flush=True)
+        print(f"[depot-launcher] Starting uvicorn on {host}:{port} ...", flush=True)
         child = subprocess.Popen(cmd, cwd=str(BACKEND_DIR), env=env)
         try:
             code = child.wait()
@@ -145,7 +182,7 @@ def main() -> int:
                 "[depot-launcher] Network bind setting updated; restarting uvicorn ...",
                 flush=True,
             )
-            _wait_for_port_free(args.port)
+            _wait_for_port_free(port)
             continue
 
         print(f"[depot-launcher] uvicorn exited with code {code}", flush=True)

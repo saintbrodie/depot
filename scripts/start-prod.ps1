@@ -5,7 +5,7 @@
 #>
 param(
     [string]$BindHost = "",
-    [int]$Port = 8000,
+    [int]$Port = 0,
     [switch]$ExposeLan,
     [switch]$RebuildFrontend
 )
@@ -30,15 +30,19 @@ Write-Host "Applying database migrations..." -ForegroundColor Cyan
 Push-Location $Backend
 & $Py -m alembic upgrade head
 
-$LauncherArgs = @("run_server.py", "--port", "$Port")
+$LauncherArgs = @("run_server.py")
+if ($Port -gt 0) {
+    $LauncherArgs += @("--port", "$Port")
+}
+$PortLabel = if ($Port -gt 0) { "$Port" } else { "saved port" }
 if ($BindHost) {
     $LauncherArgs += @("--host", $BindHost)
-    Write-Host "Starting Depot server on $BindHost`:$Port ..." -ForegroundColor Green
+    Write-Host "Starting Depot server on $BindHost ($PortLabel) ..." -ForegroundColor Green
 } elseif ($ExposeLan) {
     $LauncherArgs += "--expose-lan"
-    Write-Host "Starting Depot server exposed to LAN (0.0.0.0:$Port) ..." -ForegroundColor Green
+    Write-Host "Starting Depot server exposed to LAN (0.0.0.0, $PortLabel) ..." -ForegroundColor Green
 } else {
-    Write-Host "Starting Depot server (using saved LAN setting, port $Port) ..." -ForegroundColor Green
+    Write-Host "Starting Depot server (using saved LAN and port settings) ..." -ForegroundColor Green
 }
 
 & $Py @LauncherArgs

@@ -46,6 +46,7 @@ DEFAULT_APP_SETTINGS = {
     "no_login_role": ("user", "Visitor access level in No-Login Mode: 'user' (read-only visitors, admin locked behind password) or 'admin' (open admin for solo use)"),
     "allow_self_registration": (False, "Show 'New User' self-registration tab on the sign-in screen"),
     "expose_to_lan": (False, "Bind server to 0.0.0.0 so other devices on your LAN can access Depot"),
+    "server_port": (8000, "TCP port Depot listens on (1-65535; recommended 1024-65535)"),
 }
 
 FTS5_SQL = """
@@ -98,6 +99,10 @@ def seed_defaults(db: Session) -> None:
     existing_keys = {s.key for s in db.scalars(select(AppSetting)).all()}
     for key, (val, desc) in DEFAULT_APP_SETTINGS.items():
         if key not in existing_keys:
+            if key == "server_port":
+                val = settings.port
+            elif key == "expose_to_lan":
+                val = settings.expose_lan
             db.add(AppSetting(key=key, value_json=json.dumps(val), description=desc))
 
     # 3. Initial Admin User

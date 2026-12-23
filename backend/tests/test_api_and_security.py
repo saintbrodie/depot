@@ -255,12 +255,13 @@ def test_admin_network_lan_settings(app_client):
     assert client.get("/api/admin/network").status_code == 403
     assert client.patch("/api/admin/network", json={"expose_to_lan": True, "auto_restart": False}).status_code == 403
 
-    # Admin can inspect and toggle LAN exposure safely without restarting test process
+    # Admin can inspect and toggle LAN exposure and port safely without restarting test process
     assert client.post("/api/auth/login", json={"username": "admin", "password": "test-admin-pass-123"}).status_code == 200
     get_res = client.get("/api/admin/network")
     assert get_res.status_code == 200
     net = get_res.json()
     assert net["expose_to_lan"] is False
+    assert "configured_port" in net and "effective_port" in net
     assert isinstance(net["lan_urls"], list) and len(net["lan_urls"]) >= 1
     assert "New-NetFirewallRule" in net["firewall_command"]
 
@@ -271,13 +272,36 @@ def test_admin_network_lan_settings(app_client):
     assert on_data["restarting"] is False
     assert on_data["restart_required"] is True
 
-    # Persists on subsequent GET
-    assert client.get("/api/admin/network").json()["expose_to_lan"] is True
+    # Invalid ports rejected (422)
+    assert client.patch("/api/admin/network", json={"port": 0, "auto_restart": False}).status_code == 422
+    assert client.patch("/api/admin/network", json={"port": 70000, "auto_restart": False}).status_code == 422
 
-    # Toggle back off
-    patch_off = client.patch("/api/admin/network", json={"expose_to_lan": False, "auto_restart": False})
+    # Occupied port rejected (409)
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+        blocker.bind(("0.0.0.0", 0))
+        blocker.listen(1)
+        busy_port = blocker.getsockname()[1]
+        assert client.patch("/api/admin/network", json={"port": busy_port, "auto_restart": False}).status_code == 409
+
+    # Valid port change persists and updates firewall command
+    patch_port = client.patch("/api/admin/network", json={"port": 8085, "auto_restart": False})
+    assert patch_port.status_code == 200
+    p_data = patch_port.json()
+    assert p_data["configured_port"] == 8085
+    assert p_data["restart_required"] is True
+    assert "-LocalPort 8085" in p_data["firewall_command"]
+
+    # Persists on subsequent GET
+    latest = client.get("/api/admin/network").json()
+    assert latest["expose_to_lan"] is True
+    assert latest["configured_port"] == 8085
+
+    # Toggle back off and restore default port
+    patch_off = client.patch("/api/admin/network", json={"expose_to_lan": False, "port": 8000, "auto_restart": False})
     assert patch_off.status_code == 200
     assert patch_off.json()["expose_to_lan"] is False
+    assert patch_off.json()["configured_port"] == 8000
 
 
 def test_admin_lockout_guard_link_fixes_and_spa_asset_route(app_client):

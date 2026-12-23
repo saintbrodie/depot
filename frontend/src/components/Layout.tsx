@@ -299,7 +299,7 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
         <div className="topbar-right">
           {!isGuest && user?.role === 'admin' && lanExposed && (
             <Link
-              to="/admin?tab=users"
+              to="/admin?tab=network"
               className="badge badge-cyan"
               title="Depot is exposed on your local network (0.0.0.0) — click to manage"
               style={{ padding: '4px 9px', cursor: 'pointer' }}

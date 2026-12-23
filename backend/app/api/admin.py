@@ -92,11 +92,29 @@ class SettingsUpdateRequest(BaseModel):
 
 
 class NetworkSettingsRequest(BaseModel):
-    expose_to_lan: bool
+    expose_to_lan: bool | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
     auto_restart: bool = True
 
 
 RESTART_EXIT_CODE = 42
+
+
+def _check_port_available(host: str, port: int) -> None:
+    """Verify a TCP port can be bound before persisting a live port switch."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((host, port))
+        except PermissionError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Permission denied binding port {port}. Try a port between 1024 and 65535.",
+            )
+        except OSError:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Port {port} is already in use by another application. Choose a different port.",
+            )
 
 
 def _detect_lan_urls(port: int) -> dict[str, Any]:
@@ -160,14 +178,26 @@ def _read_network_state(db: Session) -> dict[str, Any]:
     except ValueError:
         effective_port = settings.port
 
+    port_row = db.get(AppSetting, "server_port")
+    configured_port = effective_port
+    if port_row is not None:
+        try:
+            parsed = int(json.loads(port_row.value_json or str(effective_port)))
+            if 1 <= parsed <= 65535:
+                configured_port = parsed
+        except (ValueError, TypeError):
+            configured_port = effective_port
+
     desired_host = "0.0.0.0" if expose_to_lan else "127.0.0.1"
     is_exposed_now = effective_host in ("0.0.0.0", "::", "")
     can_auto_restart = os.environ.get("DEPOT_MANAGED_BY_LAUNCHER") == "1"
-    restart_required = (expose_to_lan != is_exposed_now) if expose_to_lan else (effective_host != desired_host)
+    host_restart_needed = (expose_to_lan != is_exposed_now) if expose_to_lan else (effective_host != desired_host)
+    restart_required = host_restart_needed or (configured_port != effective_port)
 
-    info = _detect_lan_urls(effective_port)
+    info = _detect_lan_urls(configured_port)
     return {
         "expose_to_lan": expose_to_lan,
+        "configured_port": configured_port,
         "effective_host": effective_host,
         "effective_port": effective_port,
         "is_exposed_now": is_exposed_now,
@@ -189,18 +219,43 @@ def update_network_settings(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    val_json = json.dumps(bool(body.expose_to_lan))
-    row = db.get(AppSetting, "expose_to_lan")
-    if row:
-        row.value_json = val_json
-    else:
-        db.add(
-            AppSetting(
-                key="expose_to_lan",
-                value_json=val_json,
-                description="Bind server to 0.0.0.0 so other devices on your LAN can access Depot",
+    current = _read_network_state(db)
+    if body.expose_to_lan is None and body.port is None:
+        return {**current, "restarting": False}
+
+    if body.port is not None and body.port != current["effective_port"]:
+        target_expose = body.expose_to_lan if body.expose_to_lan is not None else current["expose_to_lan"]
+        target_host = "0.0.0.0" if target_expose else "127.0.0.1"
+        _check_port_available(target_host, body.port)
+
+    if body.expose_to_lan is not None:
+        val_json = json.dumps(bool(body.expose_to_lan))
+        row = db.get(AppSetting, "expose_to_lan")
+        if row:
+            row.value_json = val_json
+        else:
+            db.add(
+                AppSetting(
+                    key="expose_to_lan",
+                    value_json=val_json,
+                    description="Bind server to 0.0.0.0 so other devices on your LAN can access Depot",
+                )
             )
-        )
+
+    if body.port is not None:
+        port_json = json.dumps(int(body.port))
+        port_row = db.get(AppSetting, "server_port")
+        if port_row:
+            port_row.value_json = port_json
+        else:
+            db.add(
+                AppSetting(
+                    key="server_port",
+                    value_json=port_json,
+                    description="TCP port Depot listens on (1-65535; recommended 1024-65535)",
+                )
+            )
+
     db.commit()
 
     state = _read_network_state(db)
@@ -212,7 +267,9 @@ def update_network_settings(
         user=admin,
         details={
             "expose_to_lan": state["expose_to_lan"],
+            "configured_port": state["configured_port"],
             "effective_host": state["effective_host"],
+            "effective_port": state["effective_port"],
             "restart_required": state["restart_required"],
             "auto_restart": body.auto_restart,
         },
