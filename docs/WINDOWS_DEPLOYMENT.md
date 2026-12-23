@@ -13,7 +13,7 @@ Depot is engineered for **native Windows Server deployment** so it can reliably 
 
 ```powershell
 # Clone Depot to your preferred application directory (e.g. C:\Depot or D:\Depot)
-git clone <your-repo-url> depot
+git clone https://github.com/saintbrodie/depot.git depot
 cd depot
 
 # Copy example config and customize secrets
@@ -40,7 +40,7 @@ Initialize database & run production build:
 .\scripts\start-prod.ps1 -RebuildFrontend
 ```
 
-`scripts\start-prod.ps1` runs Depot through `backend\run_server.py`, a lightweight supervised launcher that supports live `127.0.0.1` ↔ `0.0.0.0` bind switching from **Admin → Users & Roles → Network & LAN Access**.
+`scripts\start-prod.ps1` runs Depot through `backend\run_server.py`, a lightweight supervised launcher that supports live `127.0.0.1` ↔ `0.0.0.0` bind and HTTP server port switching from **Admin → Network & LAN**.
 
 ## 3. Exposing Depot on a Local Network (LAN)
 
@@ -50,7 +50,7 @@ Either pass `-ExposeLan` on startup:
 .\scripts\start-prod.ps1 -ExposeLan
 ```
 
-or toggle **Enable LAN Access** live in **Admin → Users & Roles**.
+or toggle **Enable LAN Access** (and optionally change the server port) live in **Admin → Network & LAN**.
 
 If other computers on your LAN cannot connect, create the inbound Windows Defender Firewall rule once from an **Administrator PowerShell** prompt:
 

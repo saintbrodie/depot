@@ -51,13 +51,18 @@ Under **Admin → Issue Center**, broken or blocked marketplace links include **
 ## Archive Cache & Concurrency
 When users download extracted asset folders, Depot generates a ZIP inside `<DEPOT_DATA_DIR>/archive_cache/` (never inside the source directory). Configure maximum cache size (`archive_cache_max_gb`), compression level (`archive_compression_level`), and simultaneous compression limit (`max_concurrent_compressions`) under **Admin → Cache & Settings**. LRU cleanup runs automatically after cache writes, or clear immediately with **Clear Cache** on the Overview tab.
 
-## Users, Access Policies & LAN Sharing
+## Users & Access Policies
 Under **Admin → Users & Roles**:
 - **Require Login:** Require account sign-in or enable **No-Login Mode** for frictionless internal LAN browsing.
 - **No-Login Visitor Access:**
   - **Read-Only Visitors (default):** Visitors can browse, search, copy paths, and download assets without signing in, while editing, collections, storage, and backend settings remain hidden behind the admin password (`Admin Sign-In` in the topbar).
   - **Open Admin (Solo):** Optional single-user convenience mode where visitors open straight into full Admin. Switching from Open Admin back to Read-Only Visitors keeps your current browser unlocked automatically via a session cookie.
 - **"New User" Sign-Up:** Toggle self-registration on the sign-in screen (new accounts always receive the standard `user` role).
-- **Network & LAN Access:** Toggle live binding between `127.0.0.1` and `0.0.0.0` (when running via `backend/run_server.py` or `scripts/start-prod.ps1`), copy detected LAN URLs, and copy the Windows Firewall inbound rule command.
 - **API / MCP Tokens:** Signed-in users can generate personal Bearer API tokens via the profile menu for scripts or MCP clients.
 - **Export:** Export the entire catalog anytime via **Admin → Export JSON / Export CSV**.
+
+## Network & LAN
+Under **Admin → Network & LAN**:
+- **Expose to Network (LAN):** Toggle live binding between `127.0.0.1` and `0.0.0.0` (when running via `backend/run_server.py` or `scripts/start-prod.ps1`).
+- **Server Port:** Change the HTTP server port live using quick presets or a custom port, with pre-bind port-availability validation before restarting and automatic browser redirect.
+- **Detected LAN URLs & Firewall:** Copy detected LAN access URLs and the Windows Defender Firewall inbound rule command (`scripts/allow-lan-firewall.ps1`).

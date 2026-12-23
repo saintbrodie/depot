@@ -27,7 +27,7 @@ Depot turns an existing folder of Unreal Engine archives and extracted projects 
 - **Fast Search & Persistent Preferences:** SQLite FTS5 full-text search with BM25 relevance ranking, collapsible faceted filters, URL-shareable queries, and `localStorage`-persisted grid size, view mode, sort order, page size, and filters.
 - **Streaming Downloads & Bounded Cache:** Resumable HTTP `Range` direct downloads for archives, plus bounded LRU-cleaned on-demand ZIP generation for extracted folders.
 - **Virtual Organization & Taxonomy Cleanup:** Favorites, personal/team/project collections, custom tags, role-scoped notes, bulk actions, and an Admin **Cleanup & Taxonomy** tab for merging duplicate publishers, tags, and categories.
-- **Flexible Access & LAN Sharing:** PBKDF2-SHA256 passwords, `HttpOnly` sessions, Bearer API tokens, `admin`/`user` RBAC, optional self-registration toggle, **No-Login Mode** (defaults to **Read-Only Visitors** with an admin password gate, plus an optional **Open Admin** toggle for solo workstations), and a live **Expose to Network (LAN)** toggle with Windows Firewall helper script.
+- **Flexible Access & LAN Sharing:** PBKDF2-SHA256 passwords, `HttpOnly` sessions, Bearer API tokens, `admin`/`user` RBAC, optional self-registration toggle, **No-Login Mode** (defaults to **Read-Only Visitors** with an admin password gate, plus an optional **Open Admin** toggle for solo workstations), and a dedicated **Admin → Network & LAN** tab with live **Expose to Network (LAN)** and HTTP port switching plus a Windows Firewall helper script.
 - **MCP Ready:** Includes an authenticated JSON-RPC 2.0 MCP stdio server (`backend/app/mcp_server/server.py`) exposing 7 catalog tools under the same authorization boundaries.
 
 ## Screenshots
@@ -43,7 +43,7 @@ Depot turns an existing folder of Unreal Engine archives and extracted projects 
 ### Windows (Recommended for SMB / UNC Shares)
 
 ```powershell
-git clone <your-repo-url> depot
+git clone https://github.com/saintbrodie/depot.git depot
 cd depot
 Copy-Item .env.example .env
 
@@ -63,7 +63,7 @@ Pop-Location
 .\scripts\start-prod.ps1 -RebuildFrontend
 ```
 
-Pass `-ExposeLan` to `.\scripts\start-prod.ps1` (or toggle **Enable LAN Access** inside **Admin → Users & Roles**) to expose Depot on `0.0.0.0:8000`. On Windows, run `.\scripts\allow-lan-firewall.ps1` in an elevated PowerShell prompt if LAN clients cannot reach port `8000`.
+Pass `-ExposeLan` to `.\scripts\start-prod.ps1` (or open **Admin → Network & LAN** to toggle **Enable LAN Access** and configure the HTTP port live) to expose Depot on `0.0.0.0`. On Windows, run `.\scripts\allow-lan-firewall.ps1` in an elevated PowerShell prompt if LAN clients cannot reach the configured port (default `8000`).
 
 For local development (FastAPI auto-reload + Vite HMR):
 
