@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import stat
 import subprocess
 import time
 import zipfile
@@ -19,8 +20,15 @@ from app.config import get_settings
 from app.core.path_guard import safe_resolve_under_root
 from app.models.asset import Asset, AssetFileManifest, AssetVersion
 from app.models.library import Library
+from app.services.handlers import library_reader
 
 logger = logging.getLogger(__name__)
+
+
+def _regular_source(path: Path, *, directory: bool = False) -> bool:
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    return expected(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 _compression_semaphore: asyncio.Semaphore | None = None
 
@@ -134,12 +142,11 @@ def _list_dir_manifest(dir_path: Path, max_entries: int, timeout_sec: float = 4.
                         truncated = True
                         break
                     try:
-                        if entry.is_symlink():
-                            continue
+                        path = Path(entry.path)
                         rel = os.path.relpath(entry.path, root_str).replace("\\", "/")
-                        if entry.is_dir(follow_symlinks=False):
+                        if _regular_source(path, directory=True):
                             stack.append(entry.path)
-                        elif entry.is_file(follow_symlinks=False):
+                        elif _regular_source(path):
                             total += 1
                             if len(entries) < max_entries:
                                 entries.append(
@@ -152,9 +159,9 @@ def _list_dir_manifest(dir_path: Path, max_entries: int, timeout_sec: float = 4.
                             else:
                                 truncated = True
                     except OSError:
-                        continue
+                        truncated = True
         except OSError:
-            continue
+            truncated = True
     entries.sort(key=lambda e: e["path"].lower())
     return entries, total, truncated
 
@@ -171,8 +178,10 @@ def get_or_build_manifest(db: Session, asset: Asset, library: Library, refresh: 
         }
 
     settings = get_settings()
-    target = safe_resolve_under_root(library.root_path, asset.relative_path)
-    if not target.exists():
+    reader = library_reader(library.id, library.root_path)
+    try:
+        target = reader.resolve_path(asset.relative_path)
+    except OSError:
         return {"asset_id": asset.id, "entry_count": 0, "truncated": False, "entries": [], "error": "Source unavailable"}
 
     entries: list[dict[str, Any]] = []
@@ -183,7 +192,7 @@ def get_or_build_manifest(db: Session, asset: Asset, library: Library, refresh: 
         # If wrapper dir contains a primary archive, inspect that archive instead
         primary_ver = next((v for v in asset.versions if v.is_primary), None)
         if primary_ver and primary_ver.package_format in ("zip", "7z", "rar", "multipart_7z", "multipart_zip", "multipart_rar"):
-            arch = safe_resolve_under_root(library.root_path, primary_ver.relative_path)
+            arch = reader.resolve_path(primary_ver.relative_path)
             if arch.is_file():
                 if primary_ver.package_format == "zip":
                     entries, total, truncated = _list_zip_manifest(arch, settings.max_manifest_entries)
@@ -311,15 +320,17 @@ def build_cached_zip_for_directory(
 
     try:
         with zipfile.ZipFile(tmp_path, "w", compression=comp_method, compresslevel=comp_level, allowZip64=True) as zf:
-            for dirpath, _dirnames, filenames in os.walk(str(source_dir)):
+            for dirpath, dirnames, filenames in os.walk(str(source_dir), followlinks=False):
+                dirnames[:] = [name for name in dirnames if _regular_source(Path(dirpath, name), directory=True)]
                 for fname in filenames:
                     if fname in (".DS_Store", "Thumbs.db") or fname.startswith("._"):
                         continue
                     full_p = Path(dirpath) / fname
-                    if full_p.is_symlink():
-                        continue
                     try:
+                        if not _regular_source(full_p):
+                            continue
                         rel_inside = os.path.relpath(str(full_p), str(source_dir))
+                        safe_resolve_under_root(str(source_dir), rel_inside)
                         arcname = f"{arc_root}/{rel_inside}".replace("\\", "/")
                         zf.write(str(full_p), arcname=arcname)
                     except OSError:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -12,7 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_client_ip, require_admin, require_search, request_token, serialize_library, token_allows
-from app.core.path_guard import check_library_accessibility
+from app.core.path_guard import PathSecurityError, check_library_accessibility
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
@@ -20,9 +22,12 @@ from app.models.job import BackgroundJob
 from app.models.library import Library, LibraryRelocationLog
 from app.models.user import User
 from app.services.catalog_access import Operation, asset_access, library_access
-from app.services.discovery import run_dry_run_discovery
+from app.services.discovery import describe_discovery
+from app.services.handler_contracts import DiscoveryRequest
+from app.services.handlers import library_reader, observe_library
 from app.services.indexer import apply_library_relocation, preview_library_relocation
 from app.services.jobs import enqueue_job
+from app.services.schema import CatalogSchemaError
 
 router = APIRouter(prefix="/api/libraries", tags=["libraries"])
 
@@ -130,6 +135,7 @@ def create_library(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
+    _validate_source_root(body.root_path, body.unc_path)
     access = check_library_accessibility(body.root_path)
     lib = Library(
         name=body.name.strip(),
@@ -176,6 +182,7 @@ def update_library(
     if body.library_type is not None:
         lib.library_type = body.library_type.strip()
     if body.unc_path is not None:
+        _validate_source_root(lib.root_path, body.unc_path)
         lib.unc_path = body.unc_path.strip() or None
     if body.enabled is not None:
         lib.enabled = body.enabled
@@ -269,13 +276,14 @@ def dry_run_library(
     lib = db.get(Library, library_id)
     if lib is None:
         raise HTTPException(status_code=404, detail="Library not found")
-    access = check_library_accessibility(lib.root_path)
-    if not access.accessible:
-        raise HTTPException(status_code=503, detail=access.error or "Library path is offline")
-
     override = json.loads(lib.discovery_config_json or "{}")
     override["compute_dir_sizes"] = body.compute_dir_sizes
-    report = run_dry_run_discovery(lib.root_path, config_override=override, max_items=body.max_items)
+    started = time.perf_counter()
+    _validate_source_root(lib.root_path, lib.unc_path)
+    result = observe_library(lib, DiscoveryRequest(), options=override, max_items=body.max_items)
+    if result.coverage.status in {"offline", "failed"}:
+        raise HTTPException(status_code=503, detail="Unable to read the selected library.")
+    report = describe_discovery(lib.root_path, result, started)
     return {
         "library_id": lib.id,
         "root_path": report.root_path,
@@ -293,7 +301,17 @@ def dry_run_library(
         "assets_with_descriptors": report.assets_with_descriptors,
         "warnings": report.warnings,
         "sample_assets": report.sample_assets,
+        "coverage": asdict(result.coverage),
     }
+
+
+def _validate_source_root(root: str, unc: str | None = None) -> None:
+    try:
+        for source in (root.strip(), (unc or "").strip()):
+            if source:
+                library_reader("", source)
+    except (OSError, PathSecurityError, CatalogSchemaError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/{library_id}/scan")
@@ -368,6 +386,7 @@ def relocate_preview(
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
+    _validate_source_root(body.new_root_path, body.new_unc_path)
     try:
         return preview_library_relocation(db, library_id, body.new_root_path)
     except ValueError as exc:
@@ -382,6 +401,7 @@ def relocate_apply(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
+    _validate_source_root(body.new_root_path, body.new_unc_path)
     try:
         result = apply_library_relocation(
             db,

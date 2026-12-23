@@ -13,7 +13,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_client_ip, require_asset, require_download
-from app.core.path_guard import PathSecurityError, safe_resolve_under_root
+from app.core.path_guard import PathSecurityError
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset, AssetVersion
@@ -22,6 +22,8 @@ from app.models.library import Library
 from app.models.user import User
 from app.services.archives import build_cached_zip_for_directory, get_compression_semaphore
 from app.services.catalog_access import Operation, asset_access
+from app.services.handlers import library_reader
+from app.services.schema import CatalogSchemaError
 
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
 
@@ -65,9 +67,11 @@ async def download_asset(
 
     rel_path = version.relative_path if version else asset.relative_path
     try:
-        source_path = safe_resolve_under_root(library.root_path, rel_path)
-    except PathSecurityError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+        source_path = library_reader(library.id, library.root_path).resolve_path(rel_path)
+    except (PathSecurityError, CatalogSchemaError) as exc:
+        raise HTTPException(status_code=403, detail="Source path is outside the read-only library scope") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage") from exc
 
     if not source_path.exists():
         raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage")

@@ -6,6 +6,7 @@ import copy
 import fnmatch
 import hashlib
 import os
+import stat
 import re
 import time
 from collections import Counter
@@ -14,6 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from app.core.path_guard import normalize_relative_path
+from app.services.handler_contracts import (
+    CoverageGap, DiscoveryRequest, DiscoveryResult, ScanCoverage, ScanExclusion, ScanStatus,
+)
 from app.services.descriptors import (
     DescriptorInfo,
     clean_asset_title,
@@ -239,6 +243,59 @@ class DryRunReport:
     warnings: list[str]
     sample_assets: list[dict[str, Any]]
     assets: list[DiscoveredAsset] = field(default_factory=list)
+    coverage: ScanCoverage | None = None
+
+
+class TraversalStopped(Exception):
+    def __init__(self, status: ScanStatus):
+        self.status = status
+
+
+class DiscoveryTraversal:
+    """Record filesystem observations for one scan, including failed or omitted paths."""
+
+    def __init__(self, root: Path, request: DiscoveryRequest):
+        self.root = root
+        self.request = request
+        self.started = time.monotonic()
+        self.entries = 0
+        self.gaps: dict[str, str] = {}
+        self.exclusions: dict[str, str] = {}
+        self.status = ScanStatus.COMPLETE
+        self.last_cancellation_check = float("-inf")
+
+    def check(self, path: Path, *, entry: bool = False) -> None:
+        now = time.monotonic()
+        if not entry or now - self.last_cancellation_check >= 0.25:
+            self.last_cancellation_check = now
+            if self.request.cancelled():
+                self.gap(path, "cancelled")
+                raise TraversalStopped(ScanStatus.CANCELLED)
+        limits = self.request.limits
+        if limits.timeout_seconds is not None and now - self.started > limits.timeout_seconds:
+            self.gap(path, "timeout")
+            raise TraversalStopped(ScanStatus.PARTIAL)
+        if entry:
+            self.entries += 1
+            if limits.max_entries is not None and self.entries > limits.max_entries:
+                self.gap(path, "entry_limit")
+                raise TraversalStopped(ScanStatus.PARTIAL)
+
+    def gap(self, path: Path, reason: str) -> None:
+        self.gaps.setdefault(normalize_relative_path(os.path.relpath(path, self.root)), reason)
+
+    def exclude(self, path: Path, reason: str) -> None:
+        self.exclusions.setdefault(normalize_relative_path(os.path.relpath(path, self.root)), reason)
+
+    def coverage(self) -> ScanCoverage:
+        status = self.status
+        if status == ScanStatus.COMPLETE and self.gaps:
+            status = ScanStatus.PARTIAL
+        return ScanCoverage(
+            status=status, subtree=self.request.subtree,
+            gaps=tuple(CoverageGap(path, reason) for path, reason in self.gaps.items()),
+            exclusions=tuple(ScanExclusion(path, reason) for path, reason in self.exclusions.items()),
+        )
 
 
 def _is_ignored(name: str, cfg: dict[str, Any]) -> bool:
@@ -307,7 +364,9 @@ def _group_files_and_archives(
     return groups, other_files
 
 
-def _fast_scandir_size(dir_path: Path, timeout_sec: float = 2.5) -> tuple[int, int, bool]:
+def _fast_scandir_size(
+    dir_path: Path, timeout_sec: float = 2.5, traversal: DiscoveryTraversal | None = None,
+) -> tuple[int, int, bool]:
     """Bounded read-only recursive size calculation so huge directories never stall scans."""
     t0 = time.monotonic()
     total_bytes = 0
@@ -320,14 +379,20 @@ def _fast_scandir_size(dir_path: Path, timeout_sec: float = 2.5) -> tuple[int, i
             truncated = True
             break
         cur = stack.pop()
+        if traversal:
+            traversal.check(Path(cur))
         try:
             with os.scandir(cur) as it:
                 for entry in it:
+                    if traversal:
+                        traversal.check(Path(entry.path), entry=True)
                     if time.monotonic() - t0 > timeout_sec:
                         truncated = True
                         break
                     try:
-                        if entry.is_symlink():
+                        if _unsafe_source_entry(entry):
+                            if traversal:
+                                traversal.exclude(Path(entry.path), "linked_or_unsafe_source")
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
@@ -335,9 +400,11 @@ def _fast_scandir_size(dir_path: Path, timeout_sec: float = 2.5) -> tuple[int, i
                             total_bytes += entry.stat(follow_symlinks=False).st_size
                             file_count += 1
                     except OSError:
-                        continue
+                        if traversal:
+                            traversal.gap(Path(entry.path), "entry_unreadable")
         except OSError:
-            continue
+            if traversal:
+                traversal.gap(Path(cur), "directory_unreadable")
     return total_bytes, file_count, truncated
 
 
@@ -365,25 +432,48 @@ def _resolve_category_and_subcat(rel_parts: list[str], cfg: dict[str, Any]) -> t
     return cat_slug, subcat
 
 
+def _unsafe_source_entry(entry: os.DirEntry) -> bool:
+    if entry.is_symlink():
+        return True
+    if os.name != "nt":
+        return "\\" in entry.name
+    return bool(
+        ":" in entry.name or entry.name.rstrip(" .") != entry.name
+        or entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def _scan_dir_children(dir_path: Path, cfg: dict[str, Any]) -> tuple[list[os.DirEntry], list[os.DirEntry]]:
     dirs: list[os.DirEntry] = []
     files: list[os.DirEntry] = []
+    traversal: DiscoveryTraversal | None = cfg.get("_traversal")
+    if traversal:
+        traversal.check(dir_path)
     try:
         with os.scandir(str(dir_path)) as it:
             for entry in it:
+                path = Path(entry.path)
+                if traversal:
+                    traversal.check(path, entry=True)
                 if _is_ignored(entry.name, cfg):
+                    if traversal:
+                        traversal.exclude(path, "ignored_by_library")
                     continue
                 try:
-                    if entry.is_symlink():
+                    if _unsafe_source_entry(entry):
+                        if traversal:
+                            traversal.exclude(path, "linked_or_unsafe_source")
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         dirs.append(entry)
                     elif entry.is_file(follow_symlinks=False):
                         files.append(entry)
                 except OSError:
-                    continue
+                    if traversal:
+                        traversal.gap(path, "entry_unreadable")
     except OSError:
-        return [], []
+        if traversal:
+            traversal.gap(dir_path, "directory_unreadable")
     dirs.sort(key=lambda e: e.name.lower())
     files.sort(key=lambda e: e.name.lower())
     return dirs, files
@@ -661,6 +751,8 @@ def _build_asset_from_directory(
     try:
         dir_mtime = dir_path.stat().st_mtime
     except OSError:
+        if traversal := cfg.get("_traversal"):
+            traversal.gap(dir_path, "directory_unreadable")
         dir_mtime = None
 
     versions: list[DiscoveredVersion] = []
@@ -683,7 +775,8 @@ def _build_asset_from_directory(
                     if p_mtime is None or st.st_mtime > p_mtime:
                         p_mtime = st.st_mtime
                 except OSError:
-                    pass
+                    if traversal := cfg.get("_traversal"):
+                        traversal.gap(Path(p.path), "entry_unreadable")
                 p_rels.append(normalize_relative_path(os.path.relpath(p.path, str(root_path))))
             total_size += p_size
             if p_mtime and (latest_mtime is None or p_mtime > latest_mtime):
@@ -710,10 +803,12 @@ def _build_asset_from_directory(
         # Extracted directory (project / plugin / vaultcache / content folder)
         if cfg.get("compute_dir_sizes", True):
             total_size, file_count, size_truncated = _fast_scandir_size(
-                dir_path, timeout_sec=float(cfg.get("dir_size_timeout_sec", 2.5))
+                dir_path, timeout_sec=float(cfg.get("dir_size_timeout_sec", 2.5)), traversal=cfg.get("_traversal"),
             )
             if size_truncated:
                 warnings.append(f"Directory size scan timed out (estimated): {rel_path}")
+                if traversal := cfg.get("_traversal"):
+                    traversal.gap(dir_path, "size_scan_timeout")
         if descriptor:
             if descriptor.descriptor_type == "uproject":
                 pkg_format = "uproject"
@@ -841,41 +936,70 @@ def discover_assets(
     config_override: dict[str, Any] | None = None,
     max_items: int | None = None,
 ) -> tuple[list[DiscoveredAsset], list[str]]:
-    """Recursively discover assets under `root_path` using strictly read-only operations."""
+    """Compatibility entry point for Unreal discovery consumers."""
+    result = discover_unreal(Path(root_path), DiscoveryRequest(), config_override=config_override, max_items=max_items)
+    return list(result.assets), list(result.warnings)
+
+
+def discover_unreal(
+    root: Path,
+    request: DiscoveryRequest,
+    *,
+    config_override: dict[str, Any] | None = None,
+    max_items: int | None = None,
+    target: str | None = None,
+) -> DiscoveryResult:
+    """Observe Unreal boundaries and report whether absence can be reconciled."""
     cfg = merge_discovery_config(config_override)
-    root = Path(root_path)
+    subtree = normalize_relative_path(request.subtree)
+    scoped = root if target is not None else root / subtree
+    traversal = DiscoveryTraversal(root, request)
+    cfg["_traversal"] = traversal
     assets: list[DiscoveredAsset] = []
     warnings: list[str] = []
 
     def _walk(cur_dir: Path, rel_parts: list[str]) -> None:
         if max_items is not None and len(assets) >= max_items:
+            traversal.gap(cur_dir, "sample_limit")
             return
         dirs, files = _scan_dir_children(cur_dir, cfg)
         archive_groups, _other_files = _group_files_and_archives(files)
 
         # At container levels (including root), emit standalone archives / multipart archives as individual assets
         for lead_name, parts in archive_groups:
+            if target is not None and "/".join([*rel_parts, lead_name]) != target:
+                continue
             if max_items is not None and len(assets) >= max_items:
+                traversal.gap(cur_dir, "sample_limit")
                 return
             try:
                 assets.append(_build_asset_from_archive_group(root, lead_name, parts, cfg))
             except OSError as exc:
+                traversal.gap(cur_dir / lead_name, "archive_unreadable")
                 warnings.append(f"Failed inspecting archive {lead_name}: {exc}")
 
         for d in dirs:
+            child_rel = rel_parts + [d.name]
+            child_key = "/".join(child_rel)
+            if target is not None and target != child_key and not target.startswith(child_key + "/"):
+                continue
             if max_items is not None and len(assets) >= max_items:
+                traversal.gap(cur_dir, "sample_limit")
                 return
             child_path = Path(d.path)
-            child_rel = rel_parts + [d.name]
             try:
                 is_asset, descriptor, links, reason = _classify_directory(child_path, child_rel, cfg)
             except OSError as exc:
+                traversal.gap(child_path, "directory_unreadable")
                 warnings.append(f"Failed inspecting directory {'/'.join(child_rel)}: {exc}")
                 continue
 
             if reason == "empty":
                 continue
             if is_asset:
+                if target is not None and child_key != target:
+                    traversal.exclude(child_path, "inside_other_package")
+                    continue
                 try:
                     assets.append(
                         _build_asset_from_directory(
@@ -883,12 +1007,19 @@ def discover_assets(
                         )
                     )
                 except OSError as exc:
+                    traversal.gap(child_path, "package_unreadable")
                     warnings.append(f"Failed indexing asset {'/'.join(child_rel)}: {exc}")
             else:
                 _walk(child_path, child_rel)
 
-    _walk(root, [])
-    return assets, warnings
+    try:
+        _walk(scoped, subtree.split("/") if subtree and target is None else [])
+        traversal.check(scoped)
+    except TraversalStopped as stopped:
+        traversal.status = stopped.status
+    coverage = traversal.coverage()
+    warnings.extend(f"{gap.reason}: {gap.relative_path or '.'}" for gap in coverage.gaps if len(warnings) < 50)
+    return DiscoveryResult(tuple(assets), coverage, tuple(warnings))
 
 
 def run_dry_run_discovery(
@@ -898,9 +1029,16 @@ def run_dry_run_discovery(
     sample_limit: int = 100,
 ) -> DryRunReport:
     """Execute a fast read-only dry-run report without modifying the database or source library."""
-    t0 = time.perf_counter()
-    assets, warnings = discover_assets(root_path, config_override=config_override, max_items=max_items)
-    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    started = time.perf_counter()
+    result = discover_unreal(Path(root_path), DiscoveryRequest(), config_override=config_override, max_items=max_items)
+    return describe_discovery(root_path, result, started, sample_limit)
+
+
+def describe_discovery(
+    root_path: str, result: DiscoveryResult, started: float, sample_limit: int = 100,
+) -> DryRunReport:
+    assets, warnings = list(result.assets), list(result.warnings)
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
 
     cat_counts = Counter(a.category_slug for a in assets)
     fmt_counts = Counter(a.package_format for a in assets)
@@ -946,4 +1084,5 @@ def run_dry_run_discovery(
         warnings=warnings[:50],
         sample_assets=samples,
         assets=assets,
+        coverage=result.coverage,
     )

@@ -33,7 +33,6 @@ def get_engine():
     global _engine
     if _engine is None:
         settings = get_settings()
-        settings.ensure_directories()
         url = settings.resolved_database_url
         connect_args = {"check_same_thread": False, "timeout": 15} if url.startswith("sqlite") else {}
         _engine = create_engine(url, connect_args=connect_args, future=True)

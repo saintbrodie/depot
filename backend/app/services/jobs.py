@@ -81,7 +81,6 @@ class JobWorker:
         if self._stop_event:
             self._stop_event.set()
         if self._task:
-            self._task.cancel()
             try:
                 await self._task
             except asyncio.CancelledError:
@@ -136,6 +135,13 @@ class JobWorker:
                 job.stage = stage[:190]
                 db.commit()
 
+            def _cancelled() -> bool:
+                if self._stop_event is not None and self._stop_event.is_set():
+                    return True
+                # Poll through a separate read session so progress writes cannot mask a cancellation.
+                with factory() as observer:
+                    return observer.scalar(select(BackgroundJob.status).where(BackgroundJob.id == job_id)) == "cancelled"
+
             try:
                 if job.job_type == "scan_library" and job.library_id:
                     result = scan_library(
@@ -144,6 +150,7 @@ class JobWorker:
                         force=bool(payload.get("force", False)),
                         compute_dir_sizes=bool(payload.get("compute_dir_sizes", False)),
                         progress_cb=_progress,
+                        cancelled=_cancelled,
                     )
                 elif job.job_type == "reindex_asset" and job.asset_id:
                     _progress(0, 1, "Reindexing asset")
@@ -227,7 +234,10 @@ class JobWorker:
                 else:
                     raise ValueError(f"Unsupported job type: {job.job_type}")
 
-                job.status = "completed"
+                db.refresh(job)
+                if job.status == "cancelled":
+                    return
+                job.status = "cancelled" if result.get("status") == "cancelled" else "completed"
                 job.result_json = json.dumps(result, default=str)
                 job.stage = result.get("status", "Completed")
                 job.finished_at = _utcnow()

@@ -43,7 +43,9 @@ def check_storage_separation(root: str, database_path: Path, data_path: Path) ->
     if not root.strip():
         return
     root_aliases = {root, detect_windows_unc(root) or root}
-    for output in (database_path, data_path):
+    for output in (
+        database_path, data_path, data_path / "thumbnails", data_path / "archive_cache", data_path / "logs",
+    ):
         value = os.fspath(output)
         aliases = {value, os.fspath(output.resolve()), detect_windows_unc(value) or value}
         if any(_path_overlaps(source, destination) for source in root_aliases for destination in aliases):

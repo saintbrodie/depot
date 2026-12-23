@@ -1,6 +1,6 @@
 # Depot development status
 
-**Resume with M2 Unreal parity and scan coverage.** M0 and the M1 foundation have synthetic verification on `feature/universal-catalog` from `a3827a1`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**Resume with M3 photography.** M0–M2 have synthetic verification on `feature/universal-catalog` from `a3827a1`. Read [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | M0 | Verified | Git, isolated build, backend tests and synthetic desktop and narrow workflows passed. Development branch and handover commit created. |
 | M1 | Verified on fixtures | Migration and backup rehearsal, source-context permissions, typed handlers and regression suite passed. |
-| M2 | Pending | Unreal parity, read-only checks and partial scans |
+| M2 | Verified on fixtures | Shared discovery paths, Unreal visual replay, interrupted scans and source integrity passed |
 | M3 | Pending | Finished photos, RAW, XMP, reviews and file controls |
 | M4 | Pending | Exact folder and archive membership, rights, export and cache behavior |
 | M5 | Pending | Representative L1 inventory across all target families |
@@ -80,4 +80,10 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - **M1.2.** REST and MCP evaluate search, preview and download grants against the owning library and physical occurrence. Search applies the policy before the FTS result limit. Related results, shelves, collection counts, facets, jobs and cached previews respect the same source boundary. A synthetic shared occurrence and identical copy retain separate owners, licenses, provenance and rights. A cached preview was denied after source permission changed. Legacy read maps to search and preview. Token administration requires a browser session, and an invalid bearer never uses guest fallback.
 - **M1.3.** Added typed read-only handler inputs, capabilities, observations, coverage, rights and artifact requests. Fixtures verify L1 discovery without an optional adapter, L2 metadata without native export, bounded reads and refusal to reconcile partial or excluded paths.
 - **Verification.** The isolated Python 3.12.13 regression suite ran `pytest tests -v -ra` with a built frontend, synthetic sources and guarded outbound HTTP. Result was 36 passed and zero skipped, with the existing Starlette dependency warning. No production scans, access policy changes or migrations ran.
-- **Next.** Route the live scan, dry-run, reindex and relocation paths through these contracts for M2. M3 remains pending behind the shared discovery work.
+### Shared discovery and Unreal behavior
+
+- **M2.1.** Dry run, scan, targeted reindex and relocation use the same Unreal boundary rules. The nested multipart test checks matching IDs and part membership through reindex. The relocation test confirms that a missing version retains its ID and receives a missing status after a complete observation. A previously standalone archive keeps its identity and availability when its parent qualifies as a wrapper. The legacy classifier can still show the newly detected wrapper alongside that surviving archive.
+- **M2.2.** Scan coverage records cancellation, timeout, denied enumeration and other gaps. Incomplete observations do not mark unseen assets or versions missing. Complete scans check that an unseen physical source has actually disappeared. Relocation refuses incomplete observations. Tests cover a late interruption and subsequent healthy recovery.
+- **M2.3.** Fixtures checked names, bytes and modification times before and after dry run, preview generation and delivery. A Windows junction was excluded from discovery and from the ZIP, and the sibling it pointed to was untouched. App startup validates output locations before creating cache directories.
+- **Verification.** Ran the complete staged M2 snapshot under Python 3.12.13 with a built frontend and blocked outbound HTTP. The result was 46 passed, zero skipped, and one existing dependency warning. Browser replay at 1440×900 and 390×844 verified dry run, scan job, saved Unreal version filter, favorites, WebP preview and byte-identical authorized download. The baseline narrow navigation and detail-tab clipping remains. Six private screenshots record the replay.
+- **Next.** Integrate and verify the photography pilot. Finish the M3 review before beginning M4.

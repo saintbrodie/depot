@@ -25,6 +25,7 @@ async def lifespan(_app: FastAPI):
     engine = get_engine()
     with catalog_lock(catalog_path(engine)):
         ensure_schema(engine, locked=True)
+        settings.ensure_directories()
         setup_logging(settings.logs_dir, debug=settings.debug)
         factory = get_session_factory()
         with factory() as db:

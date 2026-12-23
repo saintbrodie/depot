@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.services.catalog import sync_physical_item
-
 from app.config import get_settings
-from app.core.path_guard import check_library_accessibility, safe_resolve_under_root
+from app.core.path_guard import PathSecurityError, check_library_accessibility, safe_resolve_under_root
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
+from app.models.catalog import CatalogScanCoverage
 from app.models.library import Library, LibraryRelocationLog
 from app.models.taxonomy import Category
-from app.services.discovery import DiscoveredAsset, discover_assets, merge_discovery_config
+from app.services.catalog import sync_physical_item
+from app.services.discovery import DiscoveredAsset
+from app.services.handler_contracts import CoverageGap, DiscoveryRequest, ResourceLimits, ScanCoverage, ScanStatus
+from app.services.handlers import library_reader, observe_library
 from app.services.search import sync_asset_fts
 
 logger = logging.getLogger(__name__)
@@ -63,6 +67,8 @@ def _upsert_discovered_asset(
     cat_map: dict[str, Category],
     disc: DiscoveredAsset,
     force: bool = False,
+    coverage: ScanCoverage | None = None,
+    reconcile_versions: bool = True,
 ) -> str:
     """Upsert a discovered asset incrementally. Returns 'added' | 'updated' | 'skipped'."""
     existing = db.scalar(
@@ -74,11 +80,11 @@ def _upsert_discovered_asset(
     now = _utcnow()
 
     if existing is not None:
-        was_offline = existing.availability_status != "available"
         unchanged = (
             not force
             and existing.content_fingerprint == disc.content_fingerprint
             and existing.availability_status == "available"
+            and (coverage is None or coverage.covers(disc.relative_path))
         )
         if unchanged:
             sync_physical_item(db, library, existing)
@@ -112,7 +118,7 @@ def _upsert_discovered_asset(
         existing.availability_status = "available"
         existing.indexed_at = now
         asset = existing
-        outcome = "updated" if not was_offline else "updated"
+        outcome = "updated"
     else:
         cat = cat_map.get(disc.category_slug) or cat_map.get("miscellaneous")
         asset = Asset(
@@ -172,9 +178,8 @@ def _upsert_discovered_asset(
                     availability_status="available",
                 )
             )
-    for rel_p, ev in existing_vers.items():
-        if rel_p not in seen_ver_paths:
-            ev.availability_status = "missing"
+    if reconcile_versions:
+        _reconcile_versions(asset, seen_ver_paths, coverage)
 
     # Sync links (never overwrite status of already-checked links)
     existing_urls = {lnk.normalized_url for lnk in asset.links}
@@ -231,12 +236,30 @@ def _upsert_discovered_asset(
     return outcome
 
 
+def _reconcile_versions(asset: Asset, seen: set[str], coverage: ScanCoverage | None) -> None:
+    for version in asset.versions:
+        if version.relative_path in seen:
+            continue
+        paths = [version.relative_path, *json.loads(version.part_paths_json or "[]")]
+        if coverage is None or all(coverage.covers(path) for path in paths):
+            version.availability_status = "missing"
+
+
+def _record_scan_coverage(db: Session, library: Library, coverage: ScanCoverage) -> None:
+    db.add(CatalogScanCoverage(
+        id=str(uuid4()), library_id=library.id, handler_id=library.library_type,
+        status=coverage.status.value, coverage_json=json.dumps(asdict(coverage)), finished_at=_utcnow().isoformat(),
+    ))
+
+
 def scan_library(
     db: Session,
     library_id: str,
     force: bool = False,
     compute_dir_sizes: bool | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
+    limits: ResourceLimits | None = None,
 ) -> dict[str, Any]:
     """Perform an incremental, offline-safe, non-destructive scan of a library."""
     library = db.get(Library, library_id)
@@ -246,7 +269,8 @@ def scan_library(
     if progress_cb:
         progress_cb(0, 0, "Checking read-only storage health")
 
-    access = check_library_accessibility(library.root_path)
+    reader = library_reader(library.id, library.root_path)
+    access = check_library_accessibility(str(reader.configured_root))
     library.last_health_check_at = _utcnow()
     if access.resolved_unc and not library.unc_path:
         library.unc_path = access.resolved_unc
@@ -258,9 +282,11 @@ def scan_library(
         existing_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
         for a in existing_assets:
             a.availability_status = "offline"
+        _record_scan_coverage(db, library, ScanCoverage(ScanStatus.OFFLINE))
         db.commit()
         return {
             "status": "offline",
+            "coverage": asdict(ScanCoverage(ScanStatus.OFFLINE)),
             "error": access.error,
             "preserved_assets": len(existing_assets),
             "added": 0,
@@ -284,7 +310,10 @@ def scan_library(
     if progress_cb:
         progress_cb(0, 0, f"Discovering assets under {library.root_path}")
 
-    discovered, warnings = discover_assets(library.root_path, config_override=override)
+    result = observe_library(
+        library, DiscoveryRequest(limits=limits or ResourceLimits(), cancelled=cancelled), options=override,
+    )
+    discovered, warnings, coverage = result.assets, list(result.warnings), result.coverage
     total = len(discovered)
 
     cat_map = {c.slug: c for c in db.scalars(select(Category)).all()}
@@ -293,9 +322,18 @@ def scan_library(
     skipped = 0
     seen_rel_paths: set[str] = set()
 
+    # Commit positive observations first. No version reconciliation runs during this pass.
+    if coverage.status == ScanStatus.CANCELLED:
+        discovered = ()
     for idx, disc in enumerate(discovered, start=1):
+        if cancelled():
+            coverage = replace(coverage, status=ScanStatus.CANCELLED)
+            break
         seen_rel_paths.add(disc.relative_path)
-        res = _upsert_discovered_asset(db, library, cat_map, disc, force=force)
+        res = _upsert_discovered_asset(
+            db, library, cat_map, disc, force=force, coverage=coverage,
+            reconcile_versions=False,
+        )
         if res == "added":
             added += 1
         elif res == "updated":
@@ -308,26 +346,53 @@ def scan_library(
             if progress_cb:
                 progress_cb(idx, total, f"Indexed {idx}/{total} assets ({added} new, {updated} updated)")
 
-    # Mark assets no longer present on this healthy online share as 'missing' (never auto-delete!)
+    if cancelled():
+        coverage = replace(coverage, status=ScanStatus.CANCELLED)
+    elif coverage.can_reconcile:
+        checked = check_library_accessibility(str(reader.configured_root))
+        if not checked.accessible or checked.entry_count != access.entry_count:
+            coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(CoverageGap("", "root_changed_during_scan"),))
+    # Only complete coverage can mark an unseen version or asset missing.
     marked_missing = 0
     all_lib_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
+    by_path = {disc.relative_path: disc for disc in discovered}
+    confirmed_absent: set[str] = set()
     for a in all_lib_assets:
-        if a.relative_path not in seen_rel_paths and not a.is_demo:
+        if a.is_demo or a.relative_path in seen_rel_paths or not coverage.covers(a.relative_path):
+            continue
+        try:
+            reader.resolve_path(a.relative_path)
+        except FileNotFoundError:
+            confirmed_absent.add(a.relative_path)
+        except (OSError, PathSecurityError):
+            coverage = replace(coverage, status=ScanStatus.PARTIAL,
+                               gaps=(*coverage.gaps, CoverageGap(a.relative_path, "absence_unverified")))
+            break
+    for a in all_lib_assets:
+        if not coverage.covers(a.relative_path) or a.is_demo:
+            continue
+        if a.relative_path in confirmed_absent:
             if a.availability_status != "missing":
                 a.availability_status = "missing"
                 marked_missing += 1
+            _reconcile_versions(a, set(), coverage)
+        elif a.relative_path in seen_rel_paths:
+            _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
 
     # Recompute rollup stats
-    library.last_scan_at = _utcnow()
+    if coverage.can_reconcile:
+        library.last_scan_at = _utcnow()
     library.asset_count = db.scalar(select(func.count(Asset.id)).where(Asset.library_id == library.id)) or 0
     library.total_size_bytes = (
         db.scalar(select(func.coalesce(func.sum(Asset.total_size_bytes), 0)).where(Asset.library_id == library.id))
         or 0
     )
+    _record_scan_coverage(db, library, coverage)
     db.commit()
 
     return {
-        "status": "completed",
+        "status": "completed" if coverage.can_reconcile else coverage.status.value,
+        "coverage": asdict(coverage),
         "discovered": total,
         "added": added,
         "updated": updated,
@@ -348,7 +413,8 @@ def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
     if library is None:
         raise ValueError("Library not found")
 
-    access = check_library_accessibility(library.root_path)
+    reader = library_reader(library.id, library.root_path)
+    access = check_library_accessibility(str(reader.configured_root))
     if not access.accessible:
         asset.availability_status = "offline"
         library.health_status = "offline"
@@ -356,53 +422,39 @@ def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
         db.commit()
         return {"status": "offline", "error": access.error}
 
-    try:
-        abs_path = safe_resolve_under_root(library.root_path, asset.relative_path)
-    except Exception as exc:
-        return {"status": "error", "error": str(exc)}
-
-    if not abs_path.exists():
+    request = DiscoveryRequest(subtree=asset.relative_path)
+    observation = observe_library(library, request, target=asset.relative_path)
+    checked = check_library_accessibility(str(reader.configured_root))
+    if observation.coverage.can_reconcile and (not checked.accessible or checked.entry_count != access.entry_count):
+        return {"status": "partial", "warnings": ["Library changed during reindex."]}
+    if not observation.coverage.covers(asset.relative_path):
+        return {"status": "partial" if observation.coverage.can_reconcile else observation.coverage.status.value,
+                "coverage": asdict(observation.coverage), "warnings": list(observation.warnings)}
+    if not observation.assets:
+        try:
+            reader.resolve_path(asset.relative_path)
+        except FileNotFoundError:
+            pass
+        except (OSError, PathSecurityError):
+            return {"status": "partial", "warnings": ["Unable to verify source availability."]}
+        else:
+            return {"status": "partial", "warnings": ["Source still exists outside the current package boundaries."]}
         asset.availability_status = "missing"
+        _reconcile_versions(asset, set(), observation.coverage)
         db.commit()
-        return {"status": "missing"}
-
-    cfg = merge_discovery_config(json.loads(library.discovery_config_json or "{}"))
-    cat_map = {c.slug: c for c in db.scalars(select(Category)).all()}
-    warnings: list[str] = []
-
-    from app.services.discovery import (
-        _build_asset_from_archive_group,
-        _build_asset_from_directory,
-        _classify_directory,
+        return {"status": "missing", "coverage": asdict(observation.coverage)}
+    categories = {c.slug: c for c in db.scalars(select(Category)).all()}
+    outcome = _upsert_discovered_asset(
+        db, library, categories, observation.assets[0], force=True, coverage=observation.coverage,
     )
-
-    if abs_path.is_dir():
-        rel_parts = asset.relative_path.split("/")
-        _, descriptor, links, reason = _classify_directory(abs_path, rel_parts, cfg)
-        disc = _build_asset_from_directory(
-            Path(library.root_path), abs_path, rel_parts, descriptor, links, reason, cfg, warnings
-        )
-    else:
-        class _FakeEntry:
-            def __init__(self, p: Path):
-                self.name = p.name
-                self.path = str(p)
-            def stat(self, follow_symlinks=False):
-                return abs_path.stat()
-        disc = _build_asset_from_archive_group(Path(library.root_path), abs_path.name, [_FakeEntry(abs_path)], cfg)  # type: ignore[arg-type]
-
-    outcome = _upsert_discovered_asset(db, library, cat_map, disc, force=True)
     db.commit()
-    return {"status": "completed", "outcome": outcome, "warnings": warnings}
+    return {"status": "completed", "outcome": outcome, "warnings": list(observation.warnings)}
 
 
-def preview_library_relocation(db: Session, library_id: str, new_root_path: str) -> dict[str, Any]:
+def _inspect_relocation(db: Session, library: Library, new_root_path: str):
     """Verify a proposed new library root path and reconcile against existing relative paths."""
-    library = db.get(Library, library_id)
-    if library is None:
-        raise ValueError("Library not found")
-
-    access = check_library_accessibility(new_root_path)
+    reader = library_reader(library.id, new_root_path)
+    access = check_library_accessibility(str(reader.configured_root))
     if not access.accessible:
         return {
             "accessible": False,
@@ -413,31 +465,39 @@ def preview_library_relocation(db: Session, library_id: str, new_root_path: str)
             "matched_count": 0,
             "missing_count": 0,
             "new_count": 0,
-        }
+        }, set(), ScanCoverage(ScanStatus.OFFLINE)
 
     existing_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
     existing_rels = {a.relative_path for a in existing_assets}
 
-    matched = 0
-    missing_samples: list[str] = []
-    for a in existing_assets:
-        try:
-            cand = safe_resolve_under_root(new_root_path, a.relative_path)
-            if cand.exists():
-                matched += 1
-            else:
-                if len(missing_samples) < 25:
-                    missing_samples.append(a.relative_path)
-        except Exception:
-            if len(missing_samples) < 25:
-                missing_samples.append(a.relative_path)
-
     cfg = json.loads(library.discovery_config_json or "{}")
     cfg["compute_dir_sizes"] = False
-    discovered, _ = discover_assets(new_root_path, config_override=cfg)
-    new_paths = [d.relative_path for d in discovered if d.relative_path not in existing_rels]
+    observation = observe_library(library, DiscoveryRequest(), root=new_root_path, options=cfg)
+    observed = {item.relative_path: item for item in observation.assets}
+    coverage = observation.coverage
+    checked = check_library_accessibility(str(reader.configured_root))
+    if not checked.accessible or checked.entry_count != access.entry_count:
+        coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(*coverage.gaps, CoverageGap("", "root_changed_during_scan")))
+    missing: list[str] = []
+    for path in sorted(existing_rels - observed.keys()):
+        if not coverage.covers(path):
+            continue
+        try:
+            reader.resolve_path(path)
+        except FileNotFoundError:
+            missing.append(path)
+        except (OSError, PathSecurityError):
+            coverage = replace(
+                coverage, status=ScanStatus.PARTIAL, gaps=(*coverage.gaps, CoverageGap(path, "absence_unverified")),
+            )
+            missing.clear()
+            break
+        else:
+            # The file is still present even if the handler now classifies its parent as a package.
+            observed[path] = None
+    matched = len(observed.keys() & existing_rels)
 
-    return {
+    return ({
         "accessible": True,
         "latency_ms": access.latency_ms,
         "old_root_path": library.root_path,
@@ -445,11 +505,21 @@ def preview_library_relocation(db: Session, library_id: str, new_root_path: str)
         "resolved_unc": access.resolved_unc,
         "total_existing": len(existing_assets),
         "matched_count": matched,
-        "missing_count": len(existing_assets) - matched,
-        "new_count": len(new_paths),
-        "missing_samples": missing_samples,
-        "new_samples": new_paths[:25],
-    }
+        "missing_count": len(missing),
+        "unknown_count": len(existing_assets) - matched - len(missing),
+        "new_count": len(observed.keys() - existing_rels),
+        "missing_samples": missing[:25],
+        "new_samples": sorted(observed.keys() - existing_rels)[:25],
+        "coverage": asdict(coverage),
+    }, observed, coverage)
+
+
+def preview_library_relocation(db: Session, library_id: str, new_root_path: str) -> dict[str, Any]:
+    library = db.get(Library, library_id)
+    if library is None:
+        raise ValueError("Library not found")
+    report, _, _ = _inspect_relocation(db, library, new_root_path)
+    return report
 
 
 def apply_library_relocation(
@@ -464,9 +534,11 @@ def apply_library_relocation(
     if library is None:
         raise ValueError("Library not found")
 
-    preview = preview_library_relocation(db, library_id, new_root_path)
+    preview, observed, coverage = _inspect_relocation(db, library, new_root_path)
     if not preview["accessible"]:
         raise ValueError(f"New path is not accessible: {preview.get('error')}")
+    if not coverage.can_reconcile or preview["unknown_count"]:
+        raise ValueError("Relocation requires complete coverage of existing assets.")
 
     old_root = library.root_path
     old_unc = library.unc_path
@@ -481,11 +553,19 @@ def apply_library_relocation(
     # Update availability of existing assets without touching IDs, tags, collections, notes, previews, or history
     existing_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
     for a in existing_assets:
-        try:
-            cand = safe_resolve_under_root(library.root_path, a.relative_path)
-            a.availability_status = "available" if cand.exists() else "missing"
-        except Exception:
+        if a.relative_path in observed:
+            a.availability_status = "available"
+            discovery = observed[a.relative_path]
+            if discovery is None:
+                continue
+            versions = {version.relative_path for version in discovery.versions}
+            _reconcile_versions(a, versions, coverage)
+            for version in a.versions:
+                if version.relative_path in versions:
+                    version.availability_status = "available"
+        elif coverage.covers(a.relative_path) and not a.is_demo:
             a.availability_status = "missing"
+            _reconcile_versions(a, set(), coverage)
 
     log = LibraryRelocationLog(
         library_id=library.id,

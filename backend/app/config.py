@@ -129,6 +129,4 @@ class Settings(BaseSettings):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    settings = Settings()
-    settings.ensure_directories()
-    return settings
+    return Settings()
