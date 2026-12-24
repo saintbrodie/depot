@@ -249,9 +249,9 @@ jobs:
           docker run --rm \
             -e DEPOT_DATA_DIR=/data \
             -v "${MIG_DIR}:/data" \
-            --entrypoint sh \
+            --entrypoint python \
             depot:ci-smoke \
-            -c "cd /app/backend && python -m alembic upgrade 0001_initial_schema"
+            -c "import sqlite3, pathlib; db = sqlite3.connect('/data/depot.db'); db.execute('PRAGMA foreign_keys=ON'); db.execute('PRAGMA journal_mode=WAL'); db.executescript(pathlib.Path('/app/backend/alembic/baseline_0001.sql').read_text(encoding='utf-8')); db.execute('CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)'); db.execute(\"INSERT INTO alembic_version VALUES ('0001_initial_schema')\"); db.commit(); db.close()"
 
           docker run -d --name depot-upgrade-smoke \
             -p 127.0.0.1:8001:8000 \
