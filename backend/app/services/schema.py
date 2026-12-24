@@ -24,6 +24,7 @@ FOLDER_DELIVERY = "0004_folder_delivery"
 ZIP_EXPORT = "0005_zip_exports"
 LOCAL_AI = "0006_local_ai"
 UNIVERSAL_UI = "0007_universal_ui"
+CATALOG_PERFORMANCE = "0008_catalog_performance"
 MIGRATIONS = PROJECT_ROOT / "backend" / "alembic"
 _SCHEMA_FILES = {
     BASELINE: "baseline_0001.sql",
@@ -33,6 +34,7 @@ _SCHEMA_FILES = {
     ZIP_EXPORT: "zip_exports_0005.sql",
     LOCAL_AI: "local_ai_0006.sql",
     UNIVERSAL_UI: "universal_ui_0007.sql",
+    CATALOG_PERFORMANCE: "catalog_perf_0008.sql",
 }
 
 

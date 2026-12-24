@@ -512,6 +512,144 @@ def _compute_facets(
     visible = asset_access(viewer_id) if viewer_id is not None else true()
     scoped_visible = and_(visible, Asset.library_id == library_id) if library_id else visible
     visible_library = library_access(Library.id, viewer_id) if viewer_id is not None else true()
+
+    def _ver_sort(pair: tuple[str, int]):
+        try:
+            a, b = pair[0].split(".")
+            return (int(a), int(b))
+        except Exception:
+            return (0, 0)
+
+    if not group_photos:
+        # Single-pass O(N) aggregation over authorized rows (evaluates asset_access once).
+        rows = db.execute(
+            select(
+                Asset.id,
+                Asset.library_id,
+                Asset.category_id,
+                Asset.package_format,
+                Asset.publisher,
+                Asset.ue_versions_json,
+                Asset.relative_path,
+            ).where(scoped_visible)
+        ).all()
+
+        cat_counts: dict[str, int] = {}
+        lib_counts: dict[str, int] = {}
+        fmt_counts: dict[str, int] = {}
+        pub_counts: dict[str, int] = {}
+        ver_counts: dict[str, int] = {}
+        folder_counts: dict[str, int] = {}
+
+        for _aid, lid, cid, fmt, pub, vjson, rel_path in rows:
+            if cid is not None:
+                cat_counts[cid] = cat_counts.get(cid, 0) + 1
+            lib_counts[lid] = lib_counts.get(lid, 0) + 1
+            if fmt is not None:
+                fmt_counts[fmt] = fmt_counts.get(fmt, 0) + 1
+            if pub:
+                pub_counts[pub] = pub_counts.get(pub, 0) + 1
+            if vjson and vjson != "[]":
+                try:
+                    for v in json.loads(vjson):
+                        ver_counts[v] = ver_counts.get(v, 0) + 1
+                except Exception:
+                    pass
+            if rel_path:
+                for parent in PurePosixPath(rel_path).parents:
+                    prefix = parent.as_posix()
+                    if prefix in ("", "."):
+                        continue
+                    folder_counts[prefix] = folder_counts.get(prefix, 0) + 1
+
+        cats = [
+            {"slug": slug, "name": name, "color": color, "count": cat_counts.get(cid, 0)}
+            for cid, slug, name, color in db.execute(
+                select(Category.id, Category.slug, Category.name, Category.color)
+                .order_by(Category.sort_order, Category.name)
+            ).all()
+        ]
+        if library_id is not None:
+            lib_counts = dict(
+                db.execute(
+                    select(Asset.library_id, func.count(Asset.id))
+                    .where(visible)
+                    .group_by(Asset.library_id)
+                ).all()
+            )
+        libs = [
+            {"id": lid, "name": name, "health_status": hs, "count": lib_counts.get(lid, 0)}
+            for lid, name, hs in db.execute(
+                select(Library.id, Library.name, Library.health_status)
+                .where(visible_library)
+                .order_by(Library.name)
+            ).all()
+        ]
+        formats = [
+            {"value": f, "count": c}
+            for f, c in sorted(fmt_counts.items(), key=lambda item: (-item[1], item[0]))
+        ]
+        publishers = [
+            {"value": p, "count": c}
+            for p, c in sorted(pub_counts.items(), key=lambda item: (-item[1], item[0]))[:40]
+        ]
+        ue_versions = [
+            {"value": v, "count": c}
+            for v, c in sorted(ver_counts.items(), key=_ver_sort, reverse=True)
+        ]
+        folders = [
+            {"value": prefix, "count": cnt}
+            for prefix, cnt in sorted(folder_counts.items(), key=lambda item: item[0].casefold())[:100]
+        ]
+
+        if rows:
+            scoped_cte = select(Asset.id.label("asset_id")).where(scoped_visible).cte("scoped_visible_ids")
+            tags = [
+                {"slug": slug, "name": name, "color": color, "count": cnt}
+                for slug, name, color, cnt in db.execute(
+                    select(Tag.slug, Tag.name, Tag.color, func.count(AssetTag.id))
+                    .join(AssetTag, AssetTag.tag_id == Tag.id)
+                    .join(scoped_cte, scoped_cte.c.asset_id == AssetTag.asset_id)
+                    .group_by(Tag.id)
+                    .order_by(desc(func.count(AssetTag.id)), Tag.name)
+                    .limit(50)
+                ).all()
+            ]
+            kinds = [
+                {"value": kind, "count": cnt}
+                for kind, cnt in db.execute(
+                    select(CatalogItem.kind, func.count(CatalogItem.asset_id))
+                    .join(scoped_cte, scoped_cte.c.asset_id == CatalogItem.asset_id)
+                    .group_by(CatalogItem.kind)
+                    .order_by(CatalogItem.kind)
+                ).all()
+            ]
+            applications = [
+                {"value": name, "count": cnt}
+                for name, cnt in db.execute(
+                    select(CatalogApplication.application, func.count(func.distinct(CatalogApplication.item_id)))
+                    .join(scoped_cte, scoped_cte.c.asset_id == CatalogApplication.item_id)
+                    .group_by(CatalogApplication.application)
+                    .order_by(CatalogApplication.application)
+                ).all()
+            ]
+        else:
+            tags = []
+            kinds = []
+            applications = []
+
+        return {
+            "categories": cats,
+            "formats": formats,
+            "kinds": kinds,
+            "applications": applications,
+            "folders": folders,
+            "publishers": publishers,
+            "libraries": libs,
+            "tags": tags,
+            "ue_versions": ue_versions,
+        }
+
     category_counts = (
         select(Category.slug, Category.name, Category.color, func.count(Asset.id))
         .outerjoin(Asset, and_(Asset.category_id == Category.id, scoped_visible))
@@ -525,9 +663,9 @@ def _compute_facets(
         .group_by(Library.id)
         .order_by(Library.name)
     )
+    membership = photo_membership(viewer_id).subquery() if viewer_id is not None else None
     facet_cards = select(Asset.id.label("asset_id"), Asset.id.label("card_id")).where(scoped_visible).subquery()
-    if group_photos and viewer_id is not None:
-        membership = photo_membership(viewer_id).subquery()
+    if membership is not None:
         accepted = select(
             membership.c.asset_id, func.min(membership.c.group_id).label("group_id"),
         ).group_by(membership.c.asset_id).having(func.count(func.distinct(membership.c.group_id)) == 1).subquery()
@@ -581,8 +719,7 @@ def _compute_facets(
         .order_by(desc(func.count(AssetTag.id)), Tag.name)
         .limit(50)
     ).all()
-    if group_photos and viewer_id is not None:
-        membership = photo_membership(viewer_id).subquery()
+    if membership is not None:
         visible_groups = (
             select(membership.c.group_id)
             .join(Asset, Asset.id == membership.c.asset_id)
@@ -600,7 +737,7 @@ def _compute_facets(
         tags = [(slug, *values) for slug, values in sorted(merged.items(), key=lambda item: (-item[1][2], item[1][0]))[:50]]
 
     # Aggregate UE versions from JSON strings
-    ver_counts: dict[str, int] = {}
+    ver_counts = {}
     for (vjson,) in db.execute(select(Asset.ue_versions_json).where(scoped_visible)).all():
         try:
             for v in json.loads(vjson or "[]"):
@@ -608,20 +745,13 @@ def _compute_facets(
         except Exception:
             continue
 
-    def _ver_sort(pair: tuple[str, int]):
-        try:
-            a, b = pair[0].split(".")
-            return (int(a), int(b))
-        except Exception:
-            return (0, 0)
-
     ue_versions = [
         {"value": v, "count": c}
         for v, c in sorted(ver_counts.items(), key=_ver_sort, reverse=True)
     ]
 
     formats = [{"value": f, "count": c} for f, c in fmts]
-    if group_photos and (raw_count := sum(count for fmt, count in fmts if fmt in RAW_FORMATS)):
+    if raw_count := sum(count for fmt, count in fmts if fmt in RAW_FORMATS):
         formats.insert(0, {"value": "raw", "count": raw_count})
     unique_cards = func.count(func.distinct(facet_cards.c.card_id))
     kinds = db.execute(select(CatalogItem.kind, unique_cards)

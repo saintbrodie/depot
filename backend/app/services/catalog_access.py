@@ -64,24 +64,90 @@ def occurrence_access(occurrence, operation: Operation):
 
 
 def _no_restricted_aliases(operation: Operation):
-    """Keep rights when the same local path gains a different package boundary."""
-    source = aliased(Asset)
-    occurrence = aliased(CatalogOccurrence)
-    filename, container = source.relative_path, Asset.relative_path
-    if os.name == "nt":
-        filename, container = func.lower(filename), func.lower(container)
-    prefix = container + "/"
-    version = aliased(AssetVersion)
-    version_path = func.lower(version.relative_path) if os.name == "nt" else version.relative_path
-    version_match = exists(select(1).where(version.asset_id == Asset.id, version_path == filename).correlate(Asset, source))
-    return ~exists(
-        select(1).select_from(source).join(
-            occurrence, and_(occurrence.container_asset_id == source.id, occurrence.member_key == ""),
-        ).where(
-            source.id != Asset.id, source.library_id == Asset.library_id,
-            or_(filename == container, func.substr(filename, 1, func.length(prefix)) == prefix, version_match),
-            ~occurrence_access(occurrence, operation),
+    """Keep rights when the same local path gains a different package boundary.
+
+    Uses an uncorrelated fast-path guard plus separate B-Tree indexable exact,
+    child-range, and AssetVersion alias checks (live SQL, zero permission caching).
+    """
+    occ_check = aliased(CatalogOccurrence)
+    no_restricted_anywhere = ~exists(
+        select(1).select_from(occ_check).where(
+            occ_check.member_key == "",
+            ~occurrence_access(occ_check, operation),
         )
+    )
+
+    source_exact = aliased(Asset)
+    occ_exact = aliased(CatalogOccurrence)
+    fn_exact = func.lower(source_exact.relative_path) if os.name == "nt" else source_exact.relative_path
+    container = func.lower(Asset.relative_path) if os.name == "nt" else Asset.relative_path
+    exact_alias = (
+        select(1)
+        .select_from(source_exact)
+        .join(
+            occ_exact,
+            and_(occ_exact.container_asset_id == source_exact.id, occ_exact.member_key == ""),
+        )
+        .where(
+            source_exact.library_id == Asset.library_id,
+            fn_exact == container,
+            source_exact.id != Asset.id,
+            ~occurrence_access(occ_exact, operation),
+        )
+    )
+
+    source_child = aliased(Asset)
+    occ_child = aliased(CatalogOccurrence)
+    fn_child = func.lower(source_child.relative_path) if os.name == "nt" else source_child.relative_path
+    # ASCII '0' == chr(ord('/') + 1), giving an exact B-Tree prefix range for container + "/..."
+    child_alias = (
+        select(1)
+        .select_from(source_child)
+        .join(
+            occ_child,
+            and_(occ_child.container_asset_id == source_child.id, occ_child.member_key == ""),
+        )
+        .where(
+            Asset.relative_path != "",
+            source_child.library_id == Asset.library_id,
+            fn_child >= container + "/",
+            fn_child < container + "0",
+            source_child.id != Asset.id,
+            ~occurrence_access(occ_child, operation),
+        )
+    )
+
+    source_ver = aliased(Asset)
+    occ_ver = aliased(CatalogOccurrence)
+    version = aliased(AssetVersion)
+    fn_ver = func.lower(source_ver.relative_path) if os.name == "nt" else source_ver.relative_path
+    ver_path = func.lower(version.relative_path) if os.name == "nt" else version.relative_path
+    version_alias = (
+        select(1)
+        .select_from(version)
+        .where(
+            version.asset_id == Asset.id,
+            exists(
+                select(1)
+                .select_from(source_ver)
+                .join(
+                    occ_ver,
+                    and_(occ_ver.container_asset_id == source_ver.id, occ_ver.member_key == ""),
+                )
+                .where(
+                    source_ver.library_id == Asset.library_id,
+                    fn_ver == ver_path,
+                    source_ver.id != Asset.id,
+                    ~occurrence_access(occ_ver, operation),
+                )
+                .correlate(Asset, version)
+            ),
+        )
+    )
+
+    return or_(
+        no_restricted_anywhere,
+        and_(~exists(exact_alias), ~exists(child_alias), ~exists(version_alias)),
     )
 
 
@@ -103,6 +169,8 @@ def asset_access(user_id: str, operation: Operation = Operation.SEARCH, *, apply
 
 
 def _automatic_path_access():
+    lib_check = aliased(Library)
+    no_auto_libs = ~exists(select(1).select_from(lib_check).where(lib_check.library_type == "automatic"))
     config = case((func.json_valid(Library.discovery_config_json) == 1, Library.discovery_config_json), else_="{}")
     excluded = func.json_each(func.json_extract(config, "$.exclude_paths")).table_valued("value")
     path, blocked = Asset.relative_path, excluded.c.value
@@ -117,10 +185,13 @@ def _automatic_path_access():
         CatalogItem.asset_id == Asset.id, CatalogItem.kind == "software",
     ).correlate(Asset))
     software_disabled = func.coalesce(func.json_extract(config, "$.allow_software"), 0) != 1
-    return ~exists(select(1).where(
-        Library.id == Asset.library_id, Library.library_type == "automatic",
-        or_(matches, and_(software_disabled, software)),
-    ).correlate(Asset))
+    return or_(
+        no_auto_libs,
+        ~exists(select(1).where(
+            Library.id == Asset.library_id, Library.library_type == "automatic",
+            or_(matches, and_(software_disabled, software)),
+        ).correlate(Asset)),
+    )
 
 
 def visible_asset(db: Session, asset_id: str, user_id: str, operation: Operation = Operation.SEARCH) -> Asset | None:

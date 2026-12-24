@@ -46,6 +46,8 @@ export const StorageLibrariesPage: React.FC = () => {
   const [newConc, setNewConc] = useState(4);
   const [newExclusions, setNewExclusions] = useState('');
   const [newAllowSoftware, setNewAllowSoftware] = useState(false);
+  const [newExcludeRuntimeDirs, setNewExcludeRuntimeDirs] = useState(true);
+  const [newExcludeDirNames, setNewExcludeDirNames] = useState('');
 
   const [editTarget, setEditTarget] = useState<Library | null>(null);
   const [editName, setEditName] = useState('');
@@ -248,6 +250,8 @@ export const StorageLibrariesPage: React.FC = () => {
           discovery_config: newType === 'automatic' ? {
             exclude_paths: newExclusions.split(/\r?\n/).map(path => path.trim()).filter(Boolean),
             allow_software: newAllowSoftware,
+            exclude_runtime_dirs: newExcludeRuntimeDirs,
+            exclude_dir_names: newExcludeDirNames.split(',').map(s => s.trim()).filter(Boolean),
           } : undefined,
         }),
       });
@@ -621,6 +625,15 @@ export const StorageLibrariesPage: React.FC = () => {
                 <textarea id="add-lib-exclusions" className="textarea mono" rows={2}
                   placeholder="One source-relative path per line" value={newExclusions}
                   onChange={event => setNewExclusions(event.target.value)} />
+              </div>
+              <label>
+                <input type="checkbox" checked={newExcludeRuntimeDirs}
+                  onChange={event => setNewExcludeRuntimeDirs(event.target.checked)} /> Exclude dev &amp; runtime folders (__pycache__, node_modules, site-packages, .venv, caches)
+              </label>
+              <div className="field">
+                <label htmlFor="add-lib-exclude-names">Extra excluded folder names (comma-separated, optional)</label>
+                <input id="add-lib-exclude-names" className="input mono" placeholder="e.g. build, dist, target"
+                  value={newExcludeDirNames} onChange={event => setNewExcludeDirNames(event.target.value)} />
               </div>
               <label>
                 <input type="checkbox" checked={newAllowSoftware}

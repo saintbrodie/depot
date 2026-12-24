@@ -17,7 +17,7 @@ from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.services.creative_formats import classify_file, file_extension, software_extension
 from app.services.descriptors import parse_ue_descriptor, slugify
 from app.services.discovery import (
-    DEFAULT_DISCOVERY_CONFIG, DESCRIPTOR_EXTENSIONS, MULTIPART_CONT_RE, RAR_PART_CONT_RE, DiscoveryTraversal,
+    DEFAULT_DISCOVERY_CONFIG, DEFAULT_RUNTIME_EXCLUDE_NAMES, DESCRIPTOR_EXTENSIONS, MULTIPART_CONT_RE, RAR_PART_CONT_RE, DiscoveryTraversal,
     DiscoveredAsset, DiscoveredVersion, TraversalStopped, _build_asset_from_archive_group,
     _build_asset_from_directory, _compute_fingerprint, _group_files_and_archives, _scan_dir_children,
     merge_discovery_config,
@@ -102,6 +102,8 @@ class AutomaticOptions:
     allow_software: bool
     hint: str
     subtree_hints: tuple[tuple[str, str], ...]
+    exclude_runtime_dirs: bool = True
+    exclude_dir_names: tuple[str, ...] = ()
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> AutomaticOptions:
@@ -114,6 +116,18 @@ class AutomaticOptions:
         allow_software = config.get("allow_software", False)
         if not isinstance(allow_software, bool):
             raise ValueError("The software inventory option must be true or false.")
+        exclude_runtime_dirs = config.get("exclude_runtime_dirs", True)
+        if not isinstance(exclude_runtime_dirs, bool):
+            raise ValueError("The runtime folder exclusion option must be true or false.")
+        raw_dir_names = config.get("exclude_dir_names", [])
+        if not isinstance(raw_dir_names, list) or len(raw_dir_names) > 64 or any(not isinstance(n, str) for n in raw_dir_names):
+            raise ValueError("Excluded folder names must be a list of up to 64 names.")
+        clean_dir_names: list[str] = []
+        for entry in raw_dir_names:
+            name = entry.strip()
+            if not name or "/" in name or "\\" in name or name in (".", "..") or len(name) > 128:
+                raise ValueError("Each excluded folder name must be a single path segment.")
+            clean_dir_names.append(name)
         hint = config.get("discovery_hint", "automatic")
         raw_hints = config.get("subtree_hints", {})
         if hint not in ("automatic", "unreal") or not isinstance(raw_hints, dict) or len(raw_hints) > 64:
@@ -129,10 +143,21 @@ class AutomaticOptions:
             if key in hints:
                 raise ValueError("Subtree hints must use distinct source-relative paths.")
             hints[key] = (relative, mode)
-        return cls(normalized, allow_software, hint, tuple(sorted(hints.values(), key=lambda rule: -len(rule[0]))))
+        return cls(
+            normalized, allow_software, hint,
+            tuple(sorted(hints.values(), key=lambda rule: -len(rule[0]))),
+            exclude_runtime_dirs=exclude_runtime_dirs,
+            exclude_dir_names=tuple(dict.fromkeys(clean_dir_names)),
+        )
 
     def excludes(self, relative: str) -> bool:
         return any(_under(relative, path) for path in self.exclude_paths)
+
+    def excludes_dir_name(self, name: str) -> bool:
+        folded = name.casefold()
+        if self.exclude_runtime_dirs and any(folded == item.casefold() for item in DEFAULT_RUNTIME_EXCLUDE_NAMES):
+            return True
+        return any(folded == item.casefold() for item in self.exclude_dir_names)
 
     def has_excluded_descendant(self, relative: str) -> bool:
         return any(_under(path, relative) for path in self.exclude_paths)
@@ -438,6 +463,9 @@ class AutomaticDiscoveryHandler(AssetHandler):
                 child_path = Path(child.path)
                 child_relative = child_path.relative_to(root).as_posix()
                 if target is not None and not _under(target, child_relative):
+                    continue
+                if self.options.excludes_dir_name(child.name):
+                    traversal.exclude(child_path, "excluded_runtime_dir")
                     continue
                 if software_extension(child.name) and not self.options.allow_software:
                     traversal.exclude(child_path, "software_disabled")

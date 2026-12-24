@@ -58,6 +58,8 @@ These are planned capabilities, distinct from claiming a decoder or a supported 
 | Smart collections, folder browsing, health, bulk catalog actions | M8.5: authorization, owner visibility, current counts, no source writes |
 | Compact human/agent shared retrieval, progressive detail | M8.6: bounded context API and MCP, compatibility, budget and scope checks |
 | Retrieval quality and context-efficiency | M9.5: measured relevance, bytes/tokens, latency and model/cache work on a representative fixture; no fixed savings assumption |
+| Catalog scalability & runtime folder exclusions | M10.1–M10.4: indexed live SQL authorization (`0008_catalog_performance`), 1k/5k/10k+ warm benchmarks, configurable dev/runtime exclusions |
+| Cross-platform deployment (Windows, Linux Docker/Compose, Linux, macOS Apple Silicon) | M11.1–M11.6: multi-OS scripts, container stack, per-library case sensitivity, cross-OS relocation, remote LAN inference, multi-OS CI |
 
 ## Evidence model
 

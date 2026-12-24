@@ -96,6 +96,41 @@ UE_CONTENT_SUBDIRS = {
     "plugins",
 }
 
+DEFAULT_RUNTIME_EXCLUDE_NAMES: tuple[str, ...] = (
+    "__pycache__",
+    "node_modules",
+    "site-packages",
+    "dist-packages",
+    ".venv",
+    "venv",
+    ".virtualenv",
+    ".git",
+    ".hg",
+    ".svn",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".gradle",
+    ".cache",
+)
+
+OPTIONAL_BUILD_CACHE_EXCLUDE_NAMES: tuple[str, ...] = (
+    "build",
+    "dist",
+    "target",
+    "obj",
+    "out",
+    "DerivedDataCache",
+    "Intermediate",
+    "Saved",
+)
+
 DEFAULT_DISCOVERY_CONFIG: dict[str, Any] = {
     "ignore_names": [".DS_Store", "Thumbs.db", "desktop.ini", "__MACOSX"],
     "ignore_globs": ["._*"],

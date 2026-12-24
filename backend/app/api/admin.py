@@ -75,20 +75,37 @@ def get_catalog_health(
     conds = [asset_access(user.id, Operation.SEARCH)]
     if library_id:
         conds.append(Asset.library_id == library_id)
-    visible_assets = list(db.scalars(select(Asset).where(*conds).order_by(Asset.title)).all())
+    cat_slugs = dict(db.execute(select(Category.id, Category.slug)).all())
+    visible_assets = list(db.execute(
+        select(
+            Asset.id,
+            Asset.title,
+            Asset.relative_path,
+            Asset.package_format,
+            Asset.category_id,
+            Asset.technical_metadata_json,
+            Asset.availability_status,
+        ).where(*conds).order_by(Asset.title)
+    ).all())
     visible_asset_ids = [a.id for a in visible_assets]
 
-    items_by_id: dict[str, CatalogItem] = {}
+    items_by_id: dict[str, str] = {}
     if visible_asset_ids:
-        for item in db.scalars(select(CatalogItem).where(CatalogItem.asset_id.in_(visible_asset_ids))).all():
-            if item.asset_id:
-                items_by_id[item.asset_id] = item
+        for asset_id, kind in db.execute(
+            select(CatalogItem.asset_id, CatalogItem.kind).where(
+                CatalogItem.asset_id.is_not(None),
+                CatalogItem.asset_id.in_(select(Asset.id).where(*conds)),
+            )
+        ).all():
+            items_by_id[asset_id] = kind
 
     preview_asset_ids: set[str] = set()
     if visible_asset_ids:
         preview_asset_ids = set(
             db.scalars(
-                select(AssetPreview.asset_id).where(AssetPreview.asset_id.in_(visible_asset_ids)).distinct()
+                select(AssetPreview.asset_id).where(
+                    AssetPreview.asset_id.in_(select(Asset.id).where(*conds))
+                ).distinct()
             ).all()
         )
 
@@ -99,9 +116,8 @@ def get_catalog_health(
     offline_or_missing_count = 0
 
     for a in visible_assets:
-        cat_slug = a.category.slug if a.category else None
-        ci = items_by_id.get(a.id)
-        kind = ci.kind if ci is not None else "unknown"
+        cat_slug = cat_slugs.get(a.category_id) if a.category_id else None
+        kind = items_by_id.get(a.id, "unknown")
         is_unknown_fmt = (a.package_format == "unknown") or (kind == "unknown")
         if is_unknown_fmt:
             unknown_format_count += 1

@@ -106,6 +106,26 @@ Each ID is an acceptance scenario to execute or automate. These are specificatio
 
 - **M9.5** Establish a repeatable retrieval and context-efficiency benchmark with a fixed sanitized mixed-library fixture, task queries and human-labeled relevant assets. Compare authorized keyword-only baseline, hybrid/local-enriched search and bounded agent context against ordinary detail-by-detail retrieval or full authorized catalog dumps for the same tasks and result constraints. Report hit/recall at k, rank quality (e.g. MRR), selected correct asset rate, visible bytes and input token counts using a compatible tokenizer where available (otherwise explicitly estimated), calls to Depot/detail/preview, local-model job counts, cache hit rates, cold and warm latency, and quality/budget tradeoffs. Distinguish local provider doubles from actual model runs. No synthetic data or real user assets need to be submitted to a frontier model; optional downstream trials must be separately authorized and use sanitized data, the same model/task and documented token methodology. Report any accuracy regression or higher usage honestly; set deployment targets from evidence rather than asserting guaranteed savings.
 
+## M10 · Catalog performance and scalability
+
+**Depends on M0–M9.** Keep all authorization checks live and non-cached; preserve source integrity and existing migrations.
+
+- **M10.1** Profile affected queries with SQLite `EXPLAIN QUERY PLAN`. Replace quadratic `_no_restricted_aliases()` full-table scans with additive indexes (`0008_catalog_performance`) and index-seekable exact, child-range, and `AssetVersion` alias lookups. Verify every restricted alias, containment, and live-mutation invariant remains enforced.
+- **M10.2** Benchmark warm catalog listing, keyword search, facets, compact agent context, and catalog health on disposable synthetic catalogs at `1,000`, `5,000`, and `10,000+` items (both `0` and `50` restricted occurrences). Target sub-second warm catalog and keyword search responses; record actual timings, hardware, SQLite version, and limitations.
+- **M10.3** Add configurable embedded dev/runtime/cache folder exclusions (`__pycache__`, `node_modules`, `site-packages`, `.venv`, `venv`, `.pytest_cache`, `.next`, `.cache`, etc.) defaulting on for Automatic discovery, with explicit opt-out and custom `exclude_dir_names` plus UI controls. Excluded dirs are reported cleanly and never marked missing.
+- **M10.4** Re-run the authorized isolated read-only real-library subset test after optimization. Confirm dramatic latency reduction, clean runtime folder exclusion, and unchanged originals. Never commit private paths or filenames.
+
+## M11 · Cross-platform development and deployment
+
+**Depends on M10.** Maintain one shared codebase supporting Native Windows, Linux Docker/Compose, Native Linux, and Native macOS (including Apple Silicon).
+
+- **M11.1** Update production Linux Dockerfile and Compose with FFmpeg/ffprobe, archive tools (`p7zip-full`), imaging dependencies, local persistent data/cache volumes separate from read-only multi-library mounts, configurable HTTP port/LAN binding, health check, graceful shutdown, restart recovery, secure env template, and optional reverse-proxy guidance. No GPU required in the Depot container. Add a separate optional development Compose file with hot reload and isolated state.
+- **M11.2** Provide Native Linux and macOS (incl. Apple Silicon) documentation and POSIX shell scripts covering dependency setup, dev startup, prod startup, DB init/migrations, backup/restore, and upgrades without PowerShell or Windows-only paths. Verify on real macOS hardware when available; otherwise mark clearly as implemented but unverified.
+- **M11.3** Review and harden cross-platform filesystem/path handling: Windows drives/UNC, Linux SMB/NFS, macOS volumes, Docker bind mounts, per-library filesystem case sensitivity (never inferred solely from host OS), Unicode filenames, symlinks/junctions, disconnected mount guard, and cross-OS library relocation preserving stable IDs, tags, collections, and metadata.
+- **M11.4** Verify Linux Depot connecting to remote macOS/Windows LM Studio or Ollama hosts with independent schedules, concurrency limits, and capabilities, preserving keyword search and ordinary asset retrieval when inference hosts are offline.
+- **M11.5** Extend GitHub Actions CI across Windows, Linux, and macOS (where available) on feature branches and pull requests, including Docker image build and container smoke tests (fresh DB init, read-only mount, preview check, existing DB migration safety).
+- **M11.6** Document versioned releases, upgrades, rollback procedures, optional GHCR container publishing guide, and honest verified / implemented-unverified / unsupported platform claims.
+
 ## S1 · Optional specialist integration per format
 
 **Deferred beyond initial completion.** Start only after broad coverage and reliable ordinary extraction, for a named format with a safe tool, usage rights and representative examples. Require a known native component, dependencies and attribution, isolated tool execution, verified fidelity, exact selected content, unchanged originals, failure recovery, provenance and authorized delivery. If the required guarantees cannot be met, retain L1 or L2 and mark that native operation unsupported.

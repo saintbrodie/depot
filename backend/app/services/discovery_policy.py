@@ -45,6 +45,7 @@ def normalized_discovery_config(kind: str, config: dict[str, Any]) -> dict[str, 
     options = AutomaticOptions.from_config(config)
     return {
         **config, "exclude_paths": list(options.exclude_paths), "allow_software": options.allow_software,
+        "exclude_runtime_dirs": options.exclude_runtime_dirs, "exclude_dir_names": list(options.exclude_dir_names),
         "discovery_hint": options.hint, "subtree_hints": dict(options.subtree_hints),
     }
 
