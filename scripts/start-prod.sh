@@ -44,6 +44,10 @@ if [ ! -x "${PY}" ]; then
   exit 1
 fi
 
+# shellcheck source=scripts/banner.sh
+source "${ROOT_DIR}/scripts/banner.sh"
+depot_print_banner "PRODUCTION"
+
 if [ "${REBUILD_FRONTEND}" -eq 1 ] || [ ! -d "${FRONTEND_DIR}/dist" ]; then
   echo "[depot-start] Building production frontend bundle..."
   (cd "${FRONTEND_DIR}" && npm run build)

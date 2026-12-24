@@ -6,6 +6,9 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Py = Join-Path $Root "backend\.venv\Scripts\python.exe"
 
+. (Join-Path $PSScriptRoot "banner.ps1")
+Show-DepotBanner -Mode "DEVELOPMENT"
+
 if (-not (Test-Path $Py)) {
     throw "Backend virtualenv not found at $Py. Create it and run: pip install -r backend\requirements.txt"
 }

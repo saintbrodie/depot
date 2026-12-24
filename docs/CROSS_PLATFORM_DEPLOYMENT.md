@@ -34,6 +34,18 @@ All three installers are **idempotent**, **never overwrite an existing `.env`** 
 
 `scripts/install-docker.sh` also refuses to place a bind-mounted `/data` directory inside `--asset-dir`, ensuring SQLite always stays on local host SSD storage.
 
+## Unified Start Scripts (with Colored ASCII Wordmark)
+
+Every launcher displays the shaded orange-and-white retro ASCII Depot wordmark (`scripts/banner.ps1` and `scripts/banner.sh`). Pass `-NoBanner` / `--no-banner`, set `DEPOT_NO_BANNER=1` to hide the banner, or set `NO_COLOR=1` to disable ANSI color codes:
+
+| Script | Target | Key Options |
+| --- | --- | --- |
+| [`scripts/start.ps1`](../scripts/start.ps1) | Native Windows | `-Dev`, `-BindHost`, `-Port`, `-ExposeLan`, `-RebuildFrontend`, `-Open`, `-NoBanner` |
+| [`scripts/start-docker.sh`](../scripts/start-docker.sh) | Linux Docker home server | `--dev`, `--build`, `--pull`, `--logs`, `--restart`, `--stop`, `--status`, `--no-banner` |
+| [`scripts/start.sh`](../scripts/start.sh) | Native Linux & macOS (Apple Silicon) | `--dev`, `--host`, `--port`, `--expose-lan`, `--rebuild-frontend`, `--no-banner` |
+
+Existing helper scripts (`start-prod.ps1`, `dev.ps1`, `start-prod.sh`, `dev.sh`) also display the same banner automatically.
+
 ---
 
 ## Recommended Workflow: Windows Dev → Linux Docker Server

@@ -446,12 +446,15 @@ def test_m11_docker_scripts_and_ci_artifacts_integrity():
     """Verify M11 Docker, Compose, POSIX shell scripts, and CI/release workflows exist with clean LF endings."""
     expected_scripts = [
         PROJECT_ROOT / "docker" / "entrypoint.sh",
+        PROJECT_ROOT / "scripts" / "banner.sh",
         PROJECT_ROOT / "scripts" / "setup.sh",
         PROJECT_ROOT / "scripts" / "install.sh",
         PROJECT_ROOT / "scripts" / "install-docker.sh",
         PROJECT_ROOT / "scripts" / "init-db.sh",
         PROJECT_ROOT / "scripts" / "dev.sh",
+        PROJECT_ROOT / "scripts" / "start.sh",
         PROJECT_ROOT / "scripts" / "start-prod.sh",
+        PROJECT_ROOT / "scripts" / "start-docker.sh",
         PROJECT_ROOT / "scripts" / "backup.sh",
         PROJECT_ROOT / "scripts" / "restore.sh",
         PROJECT_ROOT / "scripts" / "update.sh",
@@ -487,6 +490,12 @@ def test_m11_docker_scripts_and_ci_artifacts_integrity():
     for token in ("alembic upgrade head", ".env.example", "DEPOT_SECRET_KEY", "requirements.txt"):
         assert token in install_ps1, f"Missing {token!r} in scripts/install.ps1"
 
+    banner_ps1 = (PROJECT_ROOT / "scripts" / "banner.ps1").read_text(encoding="utf-8")
+    assert "Show-DepotBanner" in banner_ps1
+    start_ps1 = (PROJECT_ROOT / "scripts" / "start.ps1").read_text(encoding="utf-8")
+    for token in ("Show-DepotBanner", "alembic upgrade head", "run_server.py"):
+        assert token in start_ps1, f"Missing {token!r} in scripts/start.ps1"
+
     # Guard against accidental hardcoded secrets or private Windows UNC paths in deployment artifacts.
     forbidden = re.compile(r"(\\\\[a-zA-Z0-9._-]+\\!Assets|X:\\!Assets|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,})")
     for rel in (
@@ -496,8 +505,13 @@ def test_m11_docker_scripts_and_ci_artifacts_integrity():
         ".github/workflows/ci.yml",
         ".github/workflows/release-container.yml",
         ".env.example",
+        "scripts/banner.ps1",
+        "scripts/banner.sh",
         "scripts/install.ps1",
         "scripts/install.sh",
         "scripts/install-docker.sh",
+        "scripts/start.ps1",
+        "scripts/start.sh",
+        "scripts/start-docker.sh",
     ):
         assert not forbidden.search((PROJECT_ROOT / rel).read_text(encoding="utf-8")), f"Forbidden pattern in {rel}"

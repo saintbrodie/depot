@@ -15,6 +15,9 @@ $Backend = Join-Path $Root "backend"
 $Frontend = Join-Path $Root "frontend"
 $Py = Join-Path $Backend ".venv\Scripts\python.exe"
 
+. (Join-Path $PSScriptRoot "banner.ps1")
+Show-DepotBanner -Mode $(if ($ExposeLan) { "PRODUCTION :: LAN" } else { "PRODUCTION" })
+
 if (-not (Test-Path $Py)) {
     throw "Backend virtualenv not found at $Py"
 }

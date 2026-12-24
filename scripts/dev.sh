@@ -14,6 +14,10 @@ if [ ! -x "${PY}" ]; then
   exit 1
 fi
 
+# shellcheck source=scripts/banner.sh
+source "${ROOT_DIR}/scripts/banner.sh"
+depot_print_banner "DEVELOPMENT"
+
 BACKEND_PID=""
 FRONTEND_PID=""
 

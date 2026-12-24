@@ -46,10 +46,11 @@ Depot turns disorganized, read-only creative asset libraries (Unreal Engine pack
 ```powershell
 git clone https://github.com/saintbrodie/depot.git depot
 cd depot
+# Install once (creates venv, builds UI, generates .env & secrets, migrates DB)
 .\scripts\install.ps1
 
-# Start production server at http://127.0.0.1:8000
-.\scripts\start-prod.ps1
+# Start production server at http://127.0.0.1:8000 (or add -Dev, -ExposeLan, -Open)
+.\scripts\start.ps1
 ```
 
 Pass `-ExposeLan`, `-Port 8000`, or `-InstallOptionalTools` (installs FFmpeg / 7-Zip via `winget`) to `.\scripts\install.ps1` as needed. It preserves any existing `.env`, generates a strong `DEPOT_SECRET_KEY`, builds the frontend, applies Alembic migrations, and seeds defaults.
@@ -59,7 +60,7 @@ Pass `-ExposeLan` to `.\scripts\start-prod.ps1` (or open **Admin → Network & L
 For local development (FastAPI auto-reload + Vite HMR):
 
 ```powershell
-.\scripts\dev.ps1
+.\scripts\start.ps1 -Dev -Open
 ```
 
 ### Docker & Cross-Platform (Linux, macOS Apple Silicon, Windows)
@@ -68,14 +69,17 @@ For local development (FastAPI auto-reload + Vite HMR):
 
 ```bash
 ./scripts/install-docker.sh --asset-dir /path/to/your/assets --bind-ip 0.0.0.0
+./scripts/start-docker.sh --logs
 ```
 
 **Native Linux / macOS (including Apple Silicon):**
 
 ```bash
 ./scripts/install.sh --install-deps
-./scripts/start-prod.sh
+./scripts/start.sh
 ```
+
+All start scripts display the retro colored ASCII Depot wordmark (disable with `--no-banner` / `-NoBanner`, `DEPOT_NO_BANNER=1`, or `NO_COLOR=1`).
 
 The asset directory is mounted strictly read-only (`:ro`) while `/data` stays on local host SSD storage. See [Cross-Platform Development & Deployment](docs/CROSS_PLATFORM_DEPLOYMENT.md) for install script flags, optional dev hot-reload Compose (`docker/docker-compose.dev.yml`), NAS mount safeguards, remote LAN inference, and verified multi-OS CI results.
 

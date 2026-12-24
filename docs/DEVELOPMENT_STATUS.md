@@ -116,6 +116,9 @@ Record a dated entry with the following fields. Keep the latest resume instructi
   - [install.sh](../scripts/install.sh) (Native Linux & macOS Apple Silicon: optional `--install-deps`, calls `setup.sh`, build, safe mode-`600` `.env` bootstrap, calls `init-db.sh`).
   - [install-docker.sh](../scripts/install-docker.sh) (Linux Docker home server: verifies Docker/Compose, protects `/data` from living inside `--asset-dir`, safe mode-`600` `.env` bootstrap, Compose validation, builds/pulls & starts container, waits for `/api/health`).
   - Added PowerShell AST syntax validation in [ci.yml](../.github/workflows/ci.yml) and integrity assertions in [test_m11_cross_platform.py](../backend/tests/test_m11_cross_platform.py).
+- **Unified start scripts & retro colored ASCII wordmark added.**
+  - Shared banner helpers [banner.ps1](../scripts/banner.ps1) and [banner.sh](../scripts/banner.sh) (256-color orange hangar icon + white/slate `Depot`, respects `NO_COLOR` / `DEPOT_NO_BANNER=1`).
+  - Unified launchers [start.ps1](../scripts/start.ps1), [start.sh](../scripts/start.sh), and [start-docker.sh](../scripts/start-docker.sh), plus banner integration in `start-prod.ps1`, `dev.ps1`, `start-prod.sh`, and `dev.sh`.
 - **Still unverified separately.** M9.3 full real-library subset review, live external MisoMaker client integration, and live multi-host LAN model quality benchmarks.
 
 ### M11 cross-platform development and deployment (2026-12-23)
