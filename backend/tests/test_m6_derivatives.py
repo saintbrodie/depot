@@ -282,7 +282,7 @@ def test_m62_models_textures_hdri_fonts_and_blender_isolation(app_client, tmp_pa
     sys_font = next((p for p in font_candidates if p.is_file()), None)
     has_font = sys_font is not None
     if has_font:
-        shutil.copy2(sys_font, root / "Sample.ttf")
+        shutil.copyfile(sys_font, root / "Sample.ttf")
     before = _snapshot(root)
 
     _login(client)
