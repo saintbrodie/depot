@@ -62,27 +62,25 @@ if ($Port -lt 1 -or $Port -gt 65535) {
 
 Write-Host "[depot-install] Repository root: $Root" -ForegroundColor Cyan
 
-# 1. Verify Python 3.11+
-$PythonCmd = $null
+# 1. Verify Python 3.11+ and resolve concrete python.exe (avoids PowerShell 5.1 array-splat quirks with `py -3`)
+$PyExe = $null
 if (Get-Command "py" -ErrorAction SilentlyContinue) {
-    & py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $PythonCmd = @("py", "-3")
+    $ResolvedPy = (& py -3 -c "import sys; print(sys.executable if sys.version_info >= (3, 11) else '')" 2>$null | Select-Object -Last 1)
+    if ($LASTEXITCODE -eq 0 -and $ResolvedPy -and (Test-Path -LiteralPath $ResolvedPy.Trim())) {
+        $PyExe = $ResolvedPy.Trim()
     }
 }
-if (-not $PythonCmd -and (Get-Command "python" -ErrorAction SilentlyContinue)) {
-    & python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $PythonCmd = @("python")
+if (-not $PyExe -and (Get-Command "python" -ErrorAction SilentlyContinue)) {
+    $ResolvedPy = (& python -c "import sys; print(sys.executable if sys.version_info >= (3, 11) else '')" 2>$null | Select-Object -Last 1)
+    if ($LASTEXITCODE -eq 0 -and $ResolvedPy -and (Test-Path -LiteralPath $ResolvedPy.Trim())) {
+        $PyExe = $ResolvedPy.Trim()
     }
 }
-if (-not $PythonCmd) {
+if (-not $PyExe) {
     throw "Python 3.11+ is required but was not found. Install from https://www.python.org/downloads/ (or: winget install Python.Python.3.12)"
 }
-$PyExe = $PythonCmd[0]
-$PyArgs = if ($PythonCmd.Length -gt 1) { $PythonCmd[1..($PythonCmd.Length - 1)] } else { @() }
-$PyVer = & $PyExe @PyArgs --version
-Write-Host "[depot-install] Using Python: $PyVer" -ForegroundColor Green
+$PyVer = & $PyExe --version
+Write-Host "[depot-install] Using Python: $PyVer ($PyExe)" -ForegroundColor Green
 
 # 2. Verify Node.js 20+ and npm
 if (-not (Get-Command "node" -ErrorAction SilentlyContinue) -or -not (Get-Command "npm" -ErrorAction SilentlyContinue)) {
@@ -145,7 +143,7 @@ if (-not $SevenZipPath) {
 # 4. Create backend virtualenv & install Python dependencies
 if (-not (Test-Path -LiteralPath $VenvPy)) {
     Write-Host "[depot-install] Creating Python virtual environment at $VenvDir..." -ForegroundColor Cyan
-    & $PyExe @PyArgs -m venv $VenvDir
+    & $PyExe -m venv $VenvDir
     if ($LASTEXITCODE -ne 0) { throw "Failed to create Python virtual environment." }
 }
 
