@@ -16,7 +16,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import desc, exists, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_client_ip, require_admin, require_search, serialize_library, token_allows
@@ -75,76 +75,103 @@ def get_catalog_health(
     conds = [asset_access(user.id, Operation.SEARCH)]
     if library_id:
         conds.append(Asset.library_id == library_id)
-    cat_slugs = dict(db.execute(select(Category.id, Category.slug)).all())
-    visible_assets = list(db.execute(
+    visible_ids_subq = select(Asset.id).where(*conds).correlate(None)
+    total_assets = int(db.scalar(select(func.count(Asset.id)).where(*conds)) or 0)
+
+    unknown_cond = or_(
+        Asset.package_format == "unknown",
+        CatalogItem.kind.is_(None),
+        CatalogItem.kind == "unknown",
+    )
+    unknown_format_count = int(
+        db.scalar(
+            select(func.count(Asset.id))
+            .outerjoin(CatalogItem, CatalogItem.asset_id == Asset.id)
+            .where(*conds, unknown_cond)
+        )
+        or 0
+    )
+
+    uncat_cond = or_(
+        Asset.category_id.is_(None),
+        Category.slug == "uncategorized",
+        CatalogItem.kind.is_(None),
+        CatalogItem.kind == "unknown",
+    )
+    uncat_base = (
         select(
             Asset.id,
             Asset.title,
             Asset.relative_path,
             Asset.package_format,
-            Asset.category_id,
-            Asset.technical_metadata_json,
-            Asset.availability_status,
-        ).where(*conds).order_by(Asset.title)
-    ).all())
-    visible_asset_ids = [a.id for a in visible_assets]
-
-    items_by_id: dict[str, str] = {}
-    if visible_asset_ids:
-        for asset_id, kind in db.execute(
-            select(CatalogItem.asset_id, CatalogItem.kind).where(
-                CatalogItem.asset_id.is_not(None),
-                CatalogItem.asset_id.in_(select(Asset.id).where(*conds)),
-            )
-        ).all():
-            items_by_id[asset_id] = kind
-
-    preview_asset_ids: set[str] = set()
-    if visible_asset_ids:
-        preview_asset_ids = set(
-            db.scalars(
-                select(AssetPreview.asset_id).where(
-                    AssetPreview.asset_id.in_(select(Asset.id).where(*conds))
-                ).distinct()
-            ).all()
+            func.coalesce(CatalogItem.kind, "unknown").label("kind"),
         )
+        .outerjoin(Category, Category.id == Asset.category_id)
+        .outerjoin(CatalogItem, CatalogItem.asset_id == Asset.id)
+        .where(*conds, uncat_cond)
+    )
+    uncategorized_count = int(
+        db.scalar(
+            select(func.count(Asset.id))
+            .outerjoin(Category, Category.id == Asset.category_id)
+            .outerjoin(CatalogItem, CatalogItem.asset_id == Asset.id)
+            .where(*conds, uncat_cond)
+        )
+        or 0
+    )
+    uncategorized_items = [
+        {
+            "id": row.id,
+            "title": row.title,
+            "relative_path": row.relative_path,
+            "package_format": row.package_format,
+            "kind": row.kind,
+        }
+        for row in db.execute(uncat_base.order_by(Asset.title).limit(50)).all()
+    ]
 
-    uncategorized_items: list[dict[str, Any]] = []
-    missing_preview_items: list[dict[str, Any]] = []
-    unknown_format_count = 0
+    no_preview_cond = ~exists(
+        select(1).where(AssetPreview.asset_id == Asset.id).correlate(Asset)
+    )
+    missing_preview_count = int(
+        db.scalar(select(func.count(Asset.id)).where(*conds, no_preview_cond)) or 0
+    )
+    missing_preview_items = [
+        {
+            "id": row.id,
+            "title": row.title,
+            "relative_path": row.relative_path,
+            "package_format": row.package_format,
+        }
+        for row in db.execute(
+            select(Asset.id, Asset.title, Asset.relative_path, Asset.package_format)
+            .where(*conds, no_preview_cond)
+            .order_by(Asset.title)
+            .limit(50)
+        ).all()
+    ]
+
     stale_previews_count = 0
-    offline_or_missing_count = 0
-
-    for a in visible_assets:
-        cat_slug = cat_slugs.get(a.category_id) if a.category_id else None
-        kind = items_by_id.get(a.id, "unknown")
-        is_unknown_fmt = (a.package_format == "unknown") or (kind == "unknown")
-        if is_unknown_fmt:
-            unknown_format_count += 1
-        if a.category_id is None or cat_slug == "uncategorized" or kind == "unknown":
-            uncategorized_items.append({
-                "id": a.id,
-                "title": a.title,
-                "relative_path": a.relative_path,
-                "package_format": a.package_format,
-                "kind": kind,
-            })
-        if a.id not in preview_asset_ids:
-            missing_preview_items.append({
-                "id": a.id,
-                "title": a.title,
-                "relative_path": a.relative_path,
-                "package_format": a.package_format,
-            })
+    for (tech_json,) in db.execute(
+        select(Asset.technical_metadata_json).where(
+            *conds,
+            Asset.technical_metadata_json.like('%"media"%'),
+        )
+    ).all():
         try:
-            tech = json.loads(a.technical_metadata_json or "{}")
+            tech = json.loads(tech_json or "{}")
             media = tech.get("media") if isinstance(tech, dict) and isinstance(tech.get("media"), dict) else {}
             if media.get("status") == "error" or media.get("stale") is True:
                 stale_previews_count += 1
         except (TypeError, ValueError):
             pass
-        if a.availability_status != "available":
-            offline_or_missing_count += 1
+
+    offline_or_missing_count = int(
+        db.scalar(
+            select(func.count(Asset.id)).where(*conds, Asset.availability_status != "available")
+        )
+        or 0
+    )
 
     exact_dups = find_exact_duplicates(db, user.id, library_id=library_id)
 
@@ -157,14 +184,13 @@ def get_catalog_health(
         ),
         or_(
             BackgroundJob.asset_id.is_(None),
-            BackgroundJob.asset_id.in_(visible_asset_ids or ["__none__"]),
+            BackgroundJob.asset_id.in_(visible_ids_subq),
         ),
     )
     failed_jobs_count = int(db.scalar(failed_jobs_stmt) or 0)
 
     pending_reviews: dict[str, int] | None = None
     if user.role == "admin" and token_allows(request, Operation.ADMIN):
-        visible_ids_subq = select(Asset.id).where(*conds).correlate(None)
         parent_asset = aliased(Asset)
         child_asset = aliased(Asset)
         rel_pending = int(
@@ -215,20 +241,20 @@ def get_catalog_health(
     return {
         "library_id": library_id,
         "denominators": {
-            "total_assets": len(visible_assets),
+            "total_assets": total_assets,
             "total_libraries": len(visible_libs),
             "online_libraries": sum(1 for lib in visible_libs if lib.health_status in ("online", "degraded")),
             "offline_libraries": sum(1 for lib in visible_libs if lib.health_status == "offline"),
             "excluded_rules_count": excluded_rules_count,
         },
         "uncategorized": {
-            "count": len(uncategorized_items),
-            "items": uncategorized_items[:50],
+            "count": uncategorized_count,
+            "items": uncategorized_items,
         },
         "unknown_format_count": unknown_format_count,
         "missing_previews": {
-            "count": len(missing_preview_items),
-            "items": missing_preview_items[:50],
+            "count": missing_preview_count,
+            "items": missing_preview_items,
         },
         "stale_previews_count": stale_previews_count,
         "offline_or_missing_count": offline_or_missing_count,

@@ -51,8 +51,12 @@ def _generate_local_thumbnail(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / f"{preview_id}.webp"
     try:
+        Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
         with Image.open(source_path) as img:
             w, h = img.size
+            if w <= 0 or h <= 0 or w * h > settings.max_image_pixels:
+                logger.debug("Skipping local thumbnail exceeding pixel limit (%dx%d) for %s", w, h, source_path)
+                return None, None, None
             if img.mode not in ("RGB", "RGBA"):
                 img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
             if w > max_width:
@@ -67,8 +71,10 @@ def _generate_local_thumbnail(
         return None, None, None
 
 
-def _refresh_photo_preview(db: Session, library: Library, asset: Asset, disc: DiscoveredAsset) -> None:
-    photo_previews = [preview for preview in asset.previews if preview.origin == "photography"]
+def _refresh_photo_preview(
+    db: Session, library: Library, asset: Asset, disc: DiscoveredAsset, *, is_new: bool = False,
+) -> None:
+    photo_previews = [] if is_new else [preview for preview in asset.previews if preview.origin == "photography"]
     preview = photo_previews[0] if photo_previews else None
     cached_path = f"{asset.id}/{disc.content_fingerprint}.webp"
     cache_root = get_settings().thumbnails_dir
@@ -118,6 +124,7 @@ def _upsert_discovered_asset(
     )
     now = _utcnow()
 
+    is_new = existing is None
     if existing is not None:
         photo_status_changed = False
         if disc.handler_id == "photography":
@@ -150,9 +157,12 @@ def _upsert_discovered_asset(
             existing.description = disc.description
         if "publisher" not in overrides and disc.publisher and not existing.publisher:
             existing.publisher = disc.publisher
+        resolved_cat = None
         if "category_id" not in overrides:
-            cat = cat_map.get(disc.category_slug) or cat_map.get("miscellaneous")
-            existing.category_id = cat.id if cat else None
+            resolved_cat = cat_map.get(disc.category_slug) or cat_map.get("miscellaneous")
+            existing.category_id = resolved_cat.id if resolved_cat else None
+        elif existing.category_id:
+            resolved_cat = next((c for c in cat_map.values() if c.id == existing.category_id), None)
         if "subcategory" not in overrides:
             existing.subcategory = disc.subcategory
 
@@ -171,10 +181,13 @@ def _upsert_discovered_asset(
         existing.availability_status = "available"
         existing.indexed_at = now
         asset = existing
+        cat_name = resolved_cat.name if resolved_cat else ""
         outcome = "updated"
     else:
         cat = cat_map.get(disc.category_slug) or cat_map.get("miscellaneous")
+        cat_name = cat.name if cat else ""
         asset = Asset(
+            id=str(uuid4()),
             library_id=library.id,
             relative_path=disc.relative_path,
             slug=disc.slug,
@@ -199,13 +212,13 @@ def _upsert_discovered_asset(
         db.flush()
         outcome = "added"
 
-    _sync_item_observation(db, library, asset, disc)
+    _sync_item_observation(db, library, asset, disc, is_new=is_new)
     if library.library_type == "automatic" and disc.handler_id == "automatic" and disc.package_format == "zip":
         cfg = json.loads(library.discovery_config_json or "{}")
         sync_zip_member_items(db, library, asset, allow_software=bool(cfg.get("allow_software", False)))
 
-    # Sync versions
-    existing_vers = {v.relative_path: v for v in asset.versions}
+    # Sync versions (skip lazy SELECT on brand-new assets)
+    existing_vers = {} if is_new else {v.relative_path: v for v in asset.versions}
     seen_ver_paths: set[str] = set()
     for dv in disc.versions:
         seen_ver_paths.add(dv.relative_path)
@@ -234,88 +247,110 @@ def _upsert_discovered_asset(
                     availability_status="available",
                 )
             )
-    if reconcile_versions:
+    if reconcile_versions and not is_new:
         _reconcile_versions(asset, seen_ver_paths, coverage)
 
-    # Sync links (never overwrite status of already-checked links)
-    existing_urls = {lnk.normalized_url for lnk in asset.links}
-    for dl in disc.links:
-        if dl.normalized_url not in existing_urls:
-            db.add(
-                AssetLink(
-                    asset_id=asset.id,
-                    url=dl.url,
-                    normalized_url=dl.normalized_url,
-                    marketplace=dl.marketplace,
-                    source_file=dl.source_file,
-                    title_hint=dl.title_hint,
-                    status="broken" if dl.suspected_dead else "unchecked",
-                    last_error="Shortcut title suggests listing is no longer found" if dl.suspected_dead else None,
+    # Sync links (never overwrite status of already-checked links; skip lazy SELECT on brand-new assets)
+    if disc.links:
+        existing_urls = set() if is_new else {lnk.normalized_url for lnk in asset.links}
+        for dl in disc.links:
+            if dl.normalized_url not in existing_urls:
+                db.add(
+                    AssetLink(
+                        asset_id=asset.id,
+                        url=dl.url,
+                        normalized_url=dl.normalized_url,
+                        marketplace=dl.marketplace,
+                        source_file=dl.source_file,
+                        title_hint=dl.title_hint,
+                        status="broken" if dl.suspected_dead else "unchecked",
+                        last_error="Shortcut title suggests listing is no longer found" if dl.suspected_dead else None,
+                    )
                 )
-            )
-            existing_urls.add(dl.normalized_url)
+                existing_urls.add(dl.normalized_url)
+
+    version_paths = [dv.relative_path for dv in disc.versions]
 
     # Sync local previews (generate WebP thumbnails into separate Depot cache)
     if disc.handler_id == "photography":
-        _refresh_photo_preview(db, library, asset, disc)
-        sync_asset_fts(db, asset.id)
+        _refresh_photo_preview(db, library, asset, disc, is_new=is_new)
+        sync_asset_fts(
+            db, asset.id, is_new=is_new, asset=asset, cat_name=cat_name, version_paths=version_paths,
+        )
         return outcome
 
-    existing_previews = {
-        p.source_relative_path: p for p in asset.previews if p.source_relative_path
-    }
-    has_primary_img = any(p.is_primary and p.media_type == "image" for p in asset.previews)
-    for idx, dp in enumerate(disc.previews):
-        if dp.relative_path in existing_previews:
-            continue
-        preview = AssetPreview(
-            asset_id=asset.id,
-            media_type=dp.media_type,
-            origin="local",
-            source_relative_path=dp.relative_path,
-            mime_type="video/mp4" if dp.media_type == "video" else "image/webp",
-            is_primary=(dp.is_primary and not has_primary_img),
-            sort_order=idx,
+    if disc.previews:
+        existing_previews = (
+            {}
+            if is_new
+            else {p.source_relative_path: p for p in asset.previews if p.source_relative_path}
         )
-        db.add(preview)
-        db.flush()
-        if dp.media_type == "image":
-            try:
-                abs_img = safe_resolve_under_root(library.root_path, dp.relative_path)
-                if abs_img.is_file():
-                    cached_rel, w, h = _generate_local_thumbnail(abs_img, asset.id, preview.id)
-                    if cached_rel:
-                        preview.cached_filename = cached_rel
-                        preview.width = w
-                        preview.height = h
-                        if preview.is_primary:
-                            has_primary_img = True
-            except Exception:
-                pass
+        has_primary_img = (
+            False
+            if is_new
+            else any(p.is_primary and p.media_type == "image" for p in asset.previews)
+        )
+        for idx, dp in enumerate(disc.previews):
+            if dp.relative_path in existing_previews:
+                continue
+            preview = AssetPreview(
+                asset_id=asset.id,
+                media_type=dp.media_type,
+                origin="local",
+                source_relative_path=dp.relative_path,
+                mime_type="video/mp4" if dp.media_type == "video" else "image/webp",
+                is_primary=(dp.is_primary and not has_primary_img),
+                sort_order=idx,
+            )
+            db.add(preview)
+            db.flush()
+            if dp.media_type == "image":
+                try:
+                    abs_img = safe_resolve_under_root(library.root_path, dp.relative_path)
+                    if abs_img.is_file():
+                        cached_rel, w, h = _generate_local_thumbnail(abs_img, asset.id, preview.id)
+                        if cached_rel:
+                            preview.cached_filename = cached_rel
+                            preview.width = w
+                            preview.height = h
+                            if preview.is_primary:
+                                has_primary_img = True
+                except Exception:
+                    pass
 
-    sync_asset_fts(db, asset.id)
+    sync_asset_fts(
+        db, asset.id, is_new=is_new, asset=asset, cat_name=cat_name, version_paths=version_paths,
+    )
     return outcome
 
 
-def _sync_item_observation(db: Session, library: Library, asset: Asset, disc: DiscoveredAsset) -> None:
+def _sync_item_observation(
+    db: Session, library: Library, asset: Asset, disc: DiscoveredAsset, *, is_new: bool = False,
+) -> None:
     applications = disc.applications if library.library_type == "automatic" else None
     if disc.handler_id == "automatic":
         sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
-                           applications=applications, capabilities={
+                           applications=applications, is_new=is_new, capabilities={
                                "cataloging": "available", "metadata": "unsupported",
                                "preview": "unsupported", "native_export": "unsupported",
                            })
         return
     if disc.handler_id != "photography":
-        sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id, applications=applications)
+        sync_physical_item(
+            db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
+            applications=applications, is_new=is_new,
+        )
         return
     data = disc.technical_metadata["photography"]
-    sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id, applications=applications, capabilities={
-        "cataloging": "available",
-        "metadata": "available" if data.get("provenance") else data.get("metadata_status", "unsupported"),
-        "preview": data["preview_status"],
-        "native_export": "unsupported",
-    })
+    sync_physical_item(
+        db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
+        applications=applications, is_new=is_new, capabilities={
+            "cataloging": "available",
+            "metadata": "available" if data.get("provenance") else data.get("metadata_status", "unsupported"),
+            "preview": data["preview_status"],
+            "native_export": "unsupported",
+        },
+    )
 
 
 def _reconcile_versions(asset: Asset, seen: set[str], coverage: ScanCoverage | None) -> None:
@@ -439,6 +474,7 @@ def scan_library(
     elif "compute_dir_sizes" not in override:
         override["compute_dir_sizes"] = settings.compute_dir_sizes
     override.setdefault("dir_size_timeout_sec", settings.dir_size_timeout_sec)
+    override.setdefault("scan_concurrency", library.scan_concurrency or settings.scan_concurrency)
 
     if details_cb:
         details_cb({
@@ -512,7 +548,7 @@ def scan_library(
         recent_indexed.append(disc.relative_path[:140])
 
         now = time.monotonic()
-        if idx == 1 or idx % 20 == 0 or idx == total or (now - last_index_report >= 0.6):
+        if idx == 1 or idx % 200 == 0 or idx == total or (now - last_index_report >= 1.2):
             last_index_report = now
             elapsed = max(0.01, now - index_started)
             rate = round(idx / elapsed, 1)

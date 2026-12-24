@@ -4,9 +4,13 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  CornerLeftUp,
   Filter,
+  Folder,
   FolderPlus,
+  FolderTree as FolderTreeIcon,
   Heart,
+  Layers,
   LayoutGrid,
   List,
   RefreshCw,
@@ -19,8 +23,17 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { api, formatBytes, formatDate, formatFormatLabel } from '../api';
 import { useAuth } from '../AuthContext';
 import { AssetCard } from '../components/AssetCard';
+import { FolderCard } from '../components/FolderCard';
+import { FolderTree } from '../components/FolderTree';
 import { Modal } from '../components/Modal';
-import { AssetSummary, BulkPreviewResponse, CollectionSummary, Facets } from '../types';
+import {
+  AssetSummary,
+  BulkPreviewResponse,
+  CollectionSummary,
+  Facets,
+  FolderBrowserResponse,
+  FolderTreeNode,
+} from '../types';
 
 interface Props {
   searchQuery: string;
@@ -48,6 +61,7 @@ const VALID_THUMB_SIZES = ['sm', 'md', 'lg'] as const;
 interface LibraryPrefs {
   thumbSize?: 'sm' | 'md' | 'lg';
   view?: 'grid' | 'list';
+  browse?: 'folders' | 'all';
   sort?: string;
   pageSize?: number;
   sidebarOpen?: boolean;
@@ -120,6 +134,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     if (saved.has_preview) next.set('has_preview', saved.has_preview);
     if (saved.sort && saved.sort !== 'recent') next.set('sort', saved.sort);
     if (saved.view === 'list') next.set('view', 'list');
+    if (saved.browse === 'all') next.set('browse', 'all');
     if (saved.pageSize && saved.pageSize !== 36 && VALID_PAGE_SIZES.includes(saved.pageSize)) {
       next.set('page_size', String(saved.pageSize));
     }
@@ -131,6 +146,13 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const [items, setItems] = useState<AssetSummary[]>([]);
   const [facets, setFacets] = useState<Facets | null>(null);
   const facetsLoadedRef = useRef(false);
+  const facetsLibraryIdRef = useRef<string | null>(null);
+  const [folderData, setFolderData] = useState<FolderBrowserResponse | null>(null);
+  const [folderLoading, setFolderLoading] = useState(false);
+  const [folderTree, setFolderTree] = useState<FolderTreeNode[]>([]);
+  const folderTreeLibRef = useRef<string | null>(null);
+  const [folderRefreshNonce, setFolderRefreshNonce] = useState(0);
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const lastSelectedIdRef = useRef<string | null>(null);
   const photoSelectionGroups = useRef(new Map<string, string>());
   const [total, setTotal] = useState(0);
@@ -163,6 +185,13 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       : fallbackPrefs.view === 'list'
         ? 'list'
         : 'grid';
+  const browseParam = searchParams.get('browse');
+  const browseMode: 'folders' | 'all' =
+    browseParam === 'all' || browseParam === 'folders'
+      ? browseParam
+      : fallbackPrefs.browse === 'all'
+        ? 'all'
+        : 'folders';
   const sort = searchParams.get('sort') || fallbackPrefs.sort || 'recent';
   const page = Math.max(1, Number(searchParams.get('page') || 1) || 1);
   const pageSizeUrl = searchParams.get('page_size');
@@ -189,6 +218,22 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const [actualMode, setActualMode] = useState<string>('keyword');
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
 
+  const hasNonFolderFilters = Boolean(
+    searchQuery.trim() ||
+    category ||
+    ueVersion ||
+    pkgFormat ||
+    assetKind ||
+    application ||
+    publisher ||
+    tagSlug ||
+    collectionId ||
+    availability ||
+    hasPreview
+  );
+  const effectiveBrowseMode: 'folders' | 'all' =
+    shelf === 'all' && browseMode === 'folders' && !hasNonFolderFilters ? 'folders' : 'all';
+
   const [openSections, setOpenSections] = useState<Record<FilterSectionKey, boolean>>(() => ({
     libraries: true,
     categories: true,
@@ -196,7 +241,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     formats: Boolean(searchParams.get('package_format')),
     kinds: Boolean(searchParams.get('kind')),
     applications: Boolean(searchParams.get('application')),
-    folders: Boolean(searchParams.get('folder')),
+    folders: true,
     collections: Boolean(searchParams.get('collection_id')),
     publisher: Boolean(searchParams.get('publisher')),
     status: Boolean(searchParams.get('availability') || searchParams.get('has_preview')),
@@ -231,6 +276,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     const payload: LibraryPrefs = {
       thumbSize,
       view: viewMode,
+      browse: browseMode === 'all' ? 'all' : undefined,
       sort,
       pageSize,
       sidebarOpen: isDesktop ? sidebarOpen : prev.sidebarOpen,
@@ -253,6 +299,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   }, [
     thumbSize,
     viewMode,
+    browseMode,
     sort,
     pageSize,
     sidebarOpen,
@@ -303,6 +350,54 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       .catch(() => {});
   }, []);
 
+  // Auto-expand ancestor segments in the Explorer sidebar tree when folder changes
+  useEffect(() => {
+    if (!folder) return;
+    const parts = folder.split('/').filter(Boolean);
+    if (!parts.length) return;
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      let acc = '';
+      for (const seg of parts) {
+        acc = acc ? `${acc}/${seg}` : seg;
+        next.add(acc);
+      }
+      return next;
+    });
+  }, [folder]);
+
+  // Load collapsible Explorer folder tree & current subfolder context cards
+  useEffect(() => {
+    if (!restoredRef.current && pendingRestoreParams) return;
+    if (shelf !== 'all') return;
+    let cancelled = false;
+    setFolderLoading(true);
+    const needTree = folderTreeLibRef.current !== libraryId;
+    const params = new URLSearchParams();
+    if (libraryId) params.set('library_id', libraryId);
+    if (folder) params.set('folder', folder);
+    params.set('include_tree', needTree ? 'true' : 'false');
+
+    api<FolderBrowserResponse>(`/api/assets/folders?${params.toString()}`)
+      .then((res) => {
+        if (cancelled) return;
+        setFolderData(res);
+        if (needTree) {
+          setFolderTree(res.tree || []);
+          folderTreeLibRef.current = libraryId;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFolderData(null);
+      })
+      .finally(() => {
+        if (!cancelled) setFolderLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [libraryId, folder, shelf, folderRefreshNonce, pendingRestoreParams]);
+
   const loadAssets = useCallback(async () => {
     if (!restoredRef.current && pendingRestoreParams) return;
     setLoading(true);
@@ -325,13 +420,16 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           const fRes = await api<{ facets: Facets }>('/api/assets?page_size=1');
           setFacets(fRes.facets);
           facetsLoadedRef.current = true;
+          facetsLibraryIdRef.current = '';
         }
         setLoading(false);
         return;
       }
 
+      const needFacets = !facetsLoadedRef.current || facetsLibraryIdRef.current !== libraryId;
       const params = new URLSearchParams();
       params.set('group_photos', 'true');
+      if (!needFacets) params.set('include_facets', 'false');
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
       if (libraryId) params.set('library_id', libraryId);
       if (category) params.set('category', category);
@@ -340,6 +438,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       if (assetKind) params.set('kind', assetKind);
       if (application) params.set('application', application);
       if (folder) params.set('folder', folder);
+      if (effectiveBrowseMode === 'folders') params.set('folder_recursive', 'false');
       if (publisher) params.set('publisher', publisher);
       if (tagSlug) params.set('tags', tagSlug);
       if (collectionId) params.set('collection_id', collectionId);
@@ -367,10 +466,13 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       setItems(res.items);
       setTotal(res.total);
       setTotalPages(res.total_pages);
-      setFacets(res.facets);
+      if (needFacets) {
+        setFacets(res.facets);
+        facetsLoadedRef.current = true;
+        facetsLibraryIdRef.current = libraryId;
+      }
       setActualMode(res.search_mode_actual || 'keyword');
       setFallbackReason(res.fallback_reason || null);
-      facetsLoadedRef.current = true;
     } catch (err: any) {
       notify(err.message || 'Failed loading assets', 'error');
     } finally {
@@ -392,6 +494,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     hasPreview,
     searchMode,
     shelf,
+    effectiveBrowseMode,
     sort,
     page,
     pageSize,
@@ -454,6 +557,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     const next = new URLSearchParams();
     if (searchQuery.trim()) next.set('q', searchQuery.trim());
     if (viewMode !== 'grid') next.set('view', viewMode);
+    if (browseMode === 'all') next.set('browse', 'all');
     if (sort !== 'recent') next.set('sort', sort);
     if (pageSize !== 36) next.set('page_size', String(pageSize));
     const isDesktop = typeof window === 'undefined' || window.innerWidth > 980;
@@ -461,6 +565,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     const cleared: LibraryPrefs = {
       thumbSize,
       view: viewMode,
+      browse: browseMode === 'all' ? 'all' : undefined,
       sort,
       pageSize,
       sidebarOpen: isDesktop ? sidebarOpen : prev.sidebarOpen,
@@ -492,6 +597,53 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     const list = q ? facets.tags.filter((t) => t.name.toLowerCase().includes(q)) : facets.tags;
     return list.slice(0, 60);
   }, [facets?.tags, tagFilterInput]);
+
+  const quickTypeCategories = useMemo(() => {
+    if (!facets?.categories) return [];
+    const populated = facets.categories
+      .filter((c) => c.count > 0 || c.slug === category)
+      .slice()
+      .sort((a, b) => b.count - a.count);
+    const top = populated.slice(0, 12);
+    if (category && !top.some((c) => c.slug === category)) {
+      const active = populated.find((c) => c.slug === category);
+      if (active) top.push(active);
+    }
+    return top;
+  }, [facets?.categories, category]);
+
+  const toggleExpandFolder = useCallback((path: string) => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+
+  const navigateFolder = useCallback(
+    (nextPath: string | null) => {
+      updateParams({ shelf: null, folder: nextPath });
+    },
+    [updateParams]
+  );
+
+  const switchToFolderBrowse = useCallback(() => {
+    updateParams({
+      shelf: null,
+      browse: null,
+      category: null,
+      ue_version: null,
+      package_format: null,
+      kind: null,
+      application: null,
+      publisher: null,
+      tags: null,
+      collection_id: null,
+      availability: null,
+      has_preview: null,
+    });
+  }, [updateParams]);
 
   const toggleSection = (k: FilterSectionKey) => {
     setOpenSections((prev) => ({ ...prev, [k]: !prev[k] }));
@@ -536,6 +688,9 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       setBulkCollectionId('');
       setBulkPublisherInput('');
       setBulkCategorySlug('');
+      facetsLoadedRef.current = false;
+      folderTreeLibRef.current = null;
+      setFolderRefreshNonce((n) => n + 1);
       loadAssets();
     } catch (err: any) {
       notify(err.message || 'Bulk action failed', 'error');
@@ -548,6 +703,9 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       await api(`/api/assets/bulk/${lastBatchId}/undo`, { method: 'POST' });
       setLastBatchId(null);
       notify('Reverted last bulk edit', 'success');
+      facetsLoadedRef.current = false;
+      folderTreeLibRef.current = null;
+      setFolderRefreshNonce((n) => n + 1);
       loadAssets();
     } catch (err: any) {
       notify(err.message || 'Undo failed', 'error');
@@ -601,10 +759,12 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         method: 'POST',
         body: JSON.stringify(body),
       });
+      const targetLib = facets?.libraries.find((l) => l.id === targetLibId);
+      const isInitialScan = kind === 'scan' && (targetLib ? targetLib.count === 0 : total === 0);
       notify(
         res.already_running
           ? `A ${kind} job is already running`
-          : `${kind === 'scan' ? 'Library rescan' : 'Library enrichment'} started`,
+          : `${kind === 'scan' ? (isInitialScan ? 'Library scan' : 'Library rescan') : 'Library enrichment'} started`,
         res.already_running ? 'info' : 'success'
       );
       window.dispatchEvent(new Event('depot:jobs-changed'));
@@ -662,7 +822,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                       type="button"
                       className={`filter-item ${libraryId === lib.id ? 'active' : ''}`}
                       onClick={() =>
-                        updateParams({ shelf: null, library_id: libraryId === lib.id ? null : lib.id })
+                        updateParams({
+                          shelf: null,
+                          library_id: libraryId === lib.id ? null : lib.id,
+                          folder: null,
+                        })
                       }
                     >
                       <span style={{ display: 'flex', alignItems: 'center', gap: 7, overflow: 'hidden' }}>
@@ -676,6 +840,33 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                     </button>
                   ))}
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* Folders (Collapsible Explorer Tree) */}
+          {folderTree.length > 0 && (
+            <div className="filter-section">
+              <button
+                type="button"
+                className="filter-accordion-btn"
+                aria-expanded={openSections.folders}
+                onClick={() => toggleSection('folders')}
+              >
+                <span>Folders{folder ? ` · ${folder.split('/').pop()}` : ''}</span>
+                <ChevronDown
+                  size={14}
+                  style={{ transform: openSections.folders ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.15s' }}
+                />
+              </button>
+              {openSections.folders && (
+                <FolderTree
+                  nodes={folderTree}
+                  activeFolder={folder}
+                  expanded={expandedFolders}
+                  onToggleExpand={toggleExpandFolder}
+                  onSelectFolder={navigateFolder}
+                />
               )}
             </div>
           )}
@@ -793,12 +984,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           {([
             { key: 'kinds', label: 'Asset kind', parameter: 'kind', value: assetKind, entries: facets?.kinds },
             { key: 'applications', label: 'Application', parameter: 'application', value: application, entries: facets?.applications },
-            { key: 'folders', label: 'Folders', parameter: 'folder', value: folder, entries: facets?.folders },
           ] as const).map(filter => filter.entries?.length ? (
             <div className="filter-section" key={filter.key}>
               <button type="button" className="filter-accordion-btn" aria-expanded={openSections[filter.key]}
                 onClick={() => toggleSection(filter.key)}>
-                <span>{filter.label}{filter.value ? ` · ${filter.key === 'folders' ? filter.value : filter.value.replace(/[_-]/g, ' ')}` : ''}</span>
+                <span>{filter.label}{filter.value ? ` · ${filter.value.replace(/[_-]/g, ' ')}` : ''}</span>
                 <ChevronDown size={14} style={{ transform: openSections[filter.key] ? 'rotate(0deg)' : 'rotate(-90deg)' }} />
               </button>
               {openSections[filter.key] && filter.entries.map(entry => (
@@ -806,7 +996,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                   className={`filter-item ${filter.value === entry.value ? 'active' : ''}`}
                   onClick={() => updateParams({ shelf: null, [filter.parameter]: filter.value === entry.value ? null : entry.value })}>
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {filter.key === 'folders' ? entry.value : entry.value.replace(/[_-]/g, ' ')}
+                    {entry.value.replace(/[_-]/g, ' ')}
                   </span>
                   <span className="filter-count">{entry.count}</span>
                 </button>
@@ -1000,6 +1190,32 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           ))}
         </div>
 
+        {shelf === 'all' && quickTypeCategories.length >= 2 && (
+          <div className="type-tabs" role="navigation" aria-label="Browse by asset type">
+            <button
+              type="button"
+              className={`type-pill ${!category ? 'active' : ''}`}
+              onClick={() => updateParams({ shelf: null, category: null })}
+            >
+              All Types
+            </button>
+            {quickTypeCategories.map((c) => (
+              <button
+                key={c.slug}
+                type="button"
+                className={`type-pill ${category === c.slug ? 'active' : ''}`}
+                onClick={() =>
+                  updateParams({ shelf: null, category: category === c.slug ? null : c.slug })
+                }
+              >
+                <span className="filter-dot" style={{ background: c.color, width: 7, height: 7 }} />
+                <span>{c.name}</span>
+                <span className="type-pill-count">{c.count.toLocaleString()}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="toolbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <button
@@ -1011,8 +1227,76 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
               <Filter size={13} /> {sidebarOpen ? 'Hide Filters' : 'Filters'}
               {activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
             </button>
+            {shelf === 'all' && (folderTree.length > 0 || folder !== '') && (
+              <div
+                style={{
+                  display: 'flex',
+                  border: '1px solid var(--border-default)',
+                  borderRadius: 'var(--radius-sm)',
+                  overflow: 'hidden',
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{
+                    borderRadius: 0,
+                    background: effectiveBrowseMode === 'folders' ? 'var(--bg-hover)' : undefined,
+                    color: effectiveBrowseMode === 'folders' ? 'var(--text-primary)' : undefined,
+                  }}
+                  disabled={Boolean(searchQuery.trim())}
+                  onClick={switchToFolderBrowse}
+                  title={
+                    searchQuery.trim()
+                      ? 'Clear search to browse by folder'
+                      : 'Browse by folder hierarchy (Explorer / Bridge view)'
+                  }
+                  aria-pressed={effectiveBrowseMode === 'folders'}
+                >
+                  <FolderTreeIcon size={13} /> Folders
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{
+                    borderRadius: 0,
+                    background: effectiveBrowseMode === 'all' ? 'var(--bg-hover)' : undefined,
+                    color: effectiveBrowseMode === 'all' ? 'var(--text-primary)' : undefined,
+                  }}
+                  onClick={() => updateParams({ browse: 'all' })}
+                  title="Show all files recursively across subfolders"
+                  aria-pressed={effectiveBrowseMode === 'all'}
+                >
+                  <Layers size={13} /> All Files
+                </button>
+              </div>
+            )}
             <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-              <strong className="mono" style={{ color: 'var(--text-primary)' }}>{total.toLocaleString()}</strong> assets
+              {effectiveBrowseMode === 'folders' &&
+              folderData &&
+              folderData.subfolders.length > 0 ? (
+                <>
+                  <strong className="mono" style={{ color: 'var(--text-primary)' }}>
+                    {folderData.subfolders.length.toLocaleString()}
+                  </strong>{' '}
+                  {folderData.subfolders.length === 1 ? 'folder' : 'folders'}
+                  {' · '}
+                  <strong className="mono" style={{ color: 'var(--text-primary)' }}>
+                    {folderData.total_asset_count.toLocaleString()}
+                  </strong>{' '}
+                  assets
+                  {total > 0 && (
+                    <span style={{ color: 'var(--text-muted)' }}> ({total.toLocaleString()} here)</span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <strong className="mono" style={{ color: 'var(--text-primary)' }}>
+                    {total.toLocaleString()}
+                  </strong>{' '}
+                  assets
+                </>
+              )}
               {searchQuery.trim() && (
                 <span>
                   {' '}
@@ -1023,15 +1307,18 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           </div>
 
           <div className="toolbar-group" style={{ flexWrap: 'wrap' }}>
-            {user?.role === 'admin' && facets && facets.libraries.length > 0 && (
+            {user?.role === 'admin' && facets && facets.libraries.length > 0 && (() => {
+              const targetLib = (libraryId && facets.libraries.find((l) => l.id === libraryId)) || facets.libraries[0];
+              const hasScanned = targetLib ? targetLib.count > 0 : total > 0;
+              return (
               <>
                 <button
                   type="button"
                   className="btn btn-sm"
                   onClick={() => triggerQuickAction('scan')}
-                  title="Incrementally rescan library for new or changed assets"
+                  title={hasScanned ? 'Incrementally rescan library for new or changed assets' : 'Scan library to import assets'}
                 >
-                  <RefreshCw size={13} /> Rescan
+                  <RefreshCw size={13} /> {hasScanned ? 'Rescan' : 'Scan'}
                 </button>
                 <button
                   type="button"
@@ -1042,7 +1329,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                   <Sparkles size={13} /> Enrich
                 </button>
               </>
-            )}
+              );
+            })()}
 
             {!isGuest && items.length > 0 && (
               <button
@@ -1156,152 +1444,318 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           </div>
         </div>
 
-        {loading ? (
-          <div className={`asset-grid size-${thumbSize}`} aria-busy="true" aria-label="Loading assets">
-            {Array.from({ length: 12 }).map((_, i) => (
-              <div key={i} className="skeleton-card">
-                <div className="skeleton-shimmer" style={{ aspectRatio: '16 / 10' }} />
-                <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div className="skeleton-shimmer" style={{ height: 14, width: '78%', borderRadius: 4 }} />
-                  <div className="skeleton-shimmer" style={{ height: 11, width: '48%', borderRadius: 4 }} />
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : items.length === 0 ? (
-          <div className="empty-state">
-            <h3>No assets found</h3>
-            <p>
-              {activeFilterCount > 0 || searchQuery
-                ? 'Try clearing a filter or broadening your search.'
-                : 'Add or scan a library in Storage & Libraries to populate your catalog.'}
-            </p>
-            {activeFilterCount > 0 && (
-              <button type="button" className="btn btn-primary" onClick={clearFilters}>
-                Clear Filters
+        {shelf === 'all' && (folder !== '' || (effectiveBrowseMode === 'folders' && (folderData?.subfolders.length ?? 0) > 0)) && (
+          <nav className="folder-breadcrumbs" aria-label="Folder breadcrumbs">
+            <div className="folder-breadcrumbs-trail">
+              <button
+                type="button"
+                className={`breadcrumb-btn ${!folder ? 'current' : ''}`}
+                onClick={() => navigateFolder(null)}
+              >
+                <Folder size={13} /> All Folders
               </button>
-            )}
-          </div>
-        ) : viewMode === 'grid' ? (
-          <div className={`asset-grid size-${thumbSize}`}>
-            {items.map((a) => (
-              <AssetCard
-                key={a.id}
-                asset={a}
-                selected={!isGuest && selected.has(a.id)}
-                showSelect={!isGuest}
-                onToggleSelect={isGuest ? undefined : toggleSelect}
-                onToggleFavorite={isGuest ? undefined : toggleFavorite}
-                onCopyPath={copyPath}
-              />
-            ))}
-          </div>
-        ) : (
-          <div className="data-table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  {!isGuest && (
-                    <th style={{ width: 34 }}>
-                      <span className="sr-only">Select</span>
-                    </th>
-                  )}
-                  <th>Asset</th>
-                  <th>Category</th>
-                  <th>Format</th>
-                  <th>UE Versions</th>
-                  <th>Size</th>
-                  <th>Modified</th>
-                  <th style={{ textAlign: 'right' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((a) => (
-                  <tr key={a.id}>
-                    {!isGuest && (
-                      <td>
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${a.title}`}
-                          checked={selected.has(a.id)}
-                          onChange={(e) => toggleSelect(a.id, (e.nativeEvent as MouseEvent).shiftKey)}
-                        />
-                      </td>
+              {(folderData?.breadcrumbs && folderData.current_folder.toLowerCase() === folder.toLowerCase()
+                ? folderData.breadcrumbs
+                : folder
+                    .split('/')
+                    .filter(Boolean)
+                    .map((seg, i, arr) => ({ name: seg, path: arr.slice(0, i + 1).join('/') }))
+              ).map((crumb, idx, arr) => (
+                <React.Fragment key={crumb.path}>
+                  <ChevronRight size={13} className="breadcrumb-sep" />
+                  <button
+                    type="button"
+                    className={`breadcrumb-btn ${idx === arr.length - 1 ? 'current' : ''}`}
+                    onClick={() => navigateFolder(crumb.path)}
+                  >
+                    {crumb.name}
+                  </button>
+                </React.Fragment>
+              ))}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {folder && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => {
+                    const parts = folder.split('/').filter(Boolean);
+                    parts.pop();
+                    navigateFolder(parts.length ? parts.join('/') : null);
+                  }}
+                >
+                  <CornerLeftUp size={13} /> Up
+                </button>
+              )}
+              {effectiveBrowseMode === 'folders' &&
+                folderData &&
+                folderData.total_asset_count > folderData.direct_asset_count && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => updateParams({ browse: 'all' })}
+                  >
+                    Show all {folderData.total_asset_count.toLocaleString()} flat
+                  </button>
+                )}
+            </div>
+          </nav>
+        )}
+
+        {(() => {
+          const currentSubfolders =
+            effectiveBrowseMode === 'folders' &&
+            page === 1 &&
+            folderData &&
+            folderData.current_folder.toLowerCase() === folder.toLowerCase()
+              ? folderData.subfolders
+              : [];
+          const isBusy =
+            loading || (effectiveBrowseMode === 'folders' && folderLoading && currentSubfolders.length === 0 && items.length === 0);
+
+          if (isBusy) {
+            return (
+              <div className={`asset-grid size-${thumbSize}`} aria-busy="true" aria-label="Loading assets">
+                {Array.from({ length: 12 }).map((_, i) => (
+                  <div key={i} className="skeleton-card">
+                    <div className="skeleton-shimmer" style={{ aspectRatio: '16 / 10' }} />
+                    <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div className="skeleton-shimmer" style={{ height: 14, width: '78%', borderRadius: 4 }} />
+                      <div className="skeleton-shimmer" style={{ height: 11, width: '48%', borderRadius: 4 }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          }
+
+          if (items.length === 0 && currentSubfolders.length === 0) {
+            return (
+              <div className="empty-state">
+                <h3>No assets found</h3>
+                <p>
+                  {activeFilterCount > 0 || searchQuery
+                    ? 'Try clearing a filter or broadening your search.'
+                    : 'Add or scan a library in Storage & Libraries to populate your catalog.'}
+                </p>
+                {activeFilterCount > 0 && (
+                  <button type="button" className="btn btn-primary" onClick={clearFilters}>
+                    Clear Filters
+                  </button>
+                )}
+              </div>
+            );
+          }
+
+          if (viewMode === 'grid') {
+            return (
+              <>
+                {currentSubfolders.length > 0 && (
+                  <div style={{ marginBottom: items.length > 0 ? 22 : 0 }}>
+                    {items.length > 0 && (
+                      <h2 className="folder-section-heading">
+                        <Folder size={13} /> Folders ({currentSubfolders.length})
+                      </h2>
                     )}
-                    <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-                        <Link to={`/assets/${a.id}`} className="list-thumb" aria-hidden="true" tabIndex={-1}>
-                          {a.primary_preview_url ? (
-                            <img src={a.primary_preview_url} alt="" loading="lazy" />
-                          ) : (
-                            <span
-                              className="filter-dot"
-                              style={{ background: a.category?.color || 'var(--text-muted)', width: 10, height: 10 }}
-                            />
-                          )}
-                        </Link>
-                        <div style={{ minWidth: 0 }}>
-                          <Link to={`/assets/${a.id}`} style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                            {a.title}
-                          </Link>
-                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                            <span>{a.publisher || 'Unknown publisher'}</span>
-                            {a.subcategory && a.subcategory !== a.publisher && (
-                              <span style={{ opacity: 0.85 }}>· {a.subcategory}</span>
+                    <div className={`asset-grid size-${thumbSize}`}>
+                      {currentSubfolders.map((sub) => (
+                        <FolderCard key={sub.path} folder={sub} onOpen={navigateFolder} />
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {items.length > 0 && (
+                  <div>
+                    {currentSubfolders.length > 0 && (
+                      <h2 className="folder-section-heading">
+                        Files in this folder ({total.toLocaleString()})
+                      </h2>
+                    )}
+                    <div className={`asset-grid size-${thumbSize}`}>
+                      {items.map((a) => (
+                        <AssetCard
+                          key={a.id}
+                          asset={a}
+                          selected={!isGuest && selected.has(a.id)}
+                          showSelect={!isGuest}
+                          onToggleSelect={isGuest ? undefined : toggleSelect}
+                          onToggleFavorite={isGuest ? undefined : toggleFavorite}
+                          onCopyPath={copyPath}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          }
+
+          return (
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    {!isGuest && (
+                      <th style={{ width: 34 }}>
+                        <span className="sr-only">Select</span>
+                      </th>
+                    )}
+                    <th>Asset</th>
+                    <th>Category</th>
+                    <th>Format</th>
+                    <th>UE Versions</th>
+                    <th>Size</th>
+                    <th>Modified</th>
+                    <th style={{ textAlign: 'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {currentSubfolders.map((sub) => (
+                    <tr
+                      key={`folder:${sub.path}`}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => navigateFolder(sub.path)}
+                    >
+                      {!isGuest && <td />}
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+                          <span className="list-thumb" aria-hidden="true">
+                            {sub.preview_urls[0] ? (
+                              <img src={sub.preview_urls[0]} alt="" loading="lazy" />
+                            ) : (
+                              <Folder
+                                size={18}
+                                style={{ color: sub.dominant_category?.color || 'var(--accent)' }}
+                              />
                             )}
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 600, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <Folder size={13} style={{ color: sub.dominant_category?.color || 'var(--accent)' }} />
+                              {sub.name}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              {sub.summary}
+                              {sub.subfolder_count > 0 ? ` · ${sub.subfolder_count} subfolders` : ''}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    </td>
-                    <td>
-                      {a.category && (
-                        <span className="badge badge-neutral">
-                          <span className="filter-dot" style={{ background: a.category.color }} />
-                          {a.category.name}
-                        </span>
-                      )}
-                    </td>
-                    <td><span className="badge badge-neutral">{formatFormatLabel(a.package_format)}</span></td>
-                    <td>
-                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                        {a.ue_versions.slice(0, 3).map((v) => (
-                          <span key={v} className="ue-pill">UE {v}</span>
-                        ))}
-                      </div>
-                    </td>
-                    <td className="mono">{formatBytes(a.total_size_bytes)}</td>
-                    <td style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                      {a.source_mtime ? formatDate(new Date(a.source_mtime * 1000).toISOString()) : '—'}
-                    </td>
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost btn-icon"
-                        onClick={() => copyPath(a.display_path)}
-                        title="Copy network path"
-                        aria-label={`Copy network path for ${a.title}`}
-                      >
-                        <Copy size={14} />
-                      </button>
+                      </td>
+                      <td>
+                        {sub.dominant_category && (
+                          <span className="badge badge-neutral">
+                            <span className="filter-dot" style={{ background: sub.dominant_category.color }} />
+                            {sub.dominant_category.name}
+                          </span>
+                        )}
+                      </td>
+                      <td>
+                        <span className="badge badge-neutral">Folder</span>
+                      </td>
+                      <td>—</td>
+                      <td className="mono">{formatBytes(sub.total_size_bytes)}</td>
+                      <td style={{ color: 'var(--text-muted)' }}>—</td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigateFolder(sub.path);
+                          }}
+                        >
+                          Open <ChevronRight size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {items.map((a) => (
+                    <tr key={a.id}>
                       {!isGuest && (
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${a.title}`}
+                            checked={selected.has(a.id)}
+                            onChange={(e) => toggleSelect(a.id, (e.nativeEvent as MouseEvent).shiftKey)}
+                          />
+                        </td>
+                      )}
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+                          <Link to={`/assets/${a.id}`} className="list-thumb" aria-hidden="true" tabIndex={-1}>
+                            {a.primary_preview_url ? (
+                              <img src={a.primary_preview_url} alt="" loading="lazy" />
+                            ) : (
+                              <span
+                                className="filter-dot"
+                                style={{ background: a.category?.color || 'var(--text-muted)', width: 10, height: 10 }}
+                              />
+                            )}
+                          </Link>
+                          <div style={{ minWidth: 0 }}>
+                            <Link to={`/assets/${a.id}`} style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                              {a.title}
+                            </Link>
+                            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              <span>{a.publisher || 'Unknown publisher'}</span>
+                              {a.subcategory && a.subcategory !== a.publisher && (
+                                <span style={{ opacity: 0.85 }}>· {a.subcategory}</span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        {a.category && (
+                          <span className="badge badge-neutral">
+                            <span className="filter-dot" style={{ background: a.category.color }} />
+                            {a.category.name}
+                          </span>
+                        )}
+                      </td>
+                      <td><span className="badge badge-neutral">{formatFormatLabel(a.package_format)}</span></td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                          {a.ue_versions.slice(0, 3).map((v) => (
+                            <span key={v} className="ue-pill">UE {v}</span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="mono">{formatBytes(a.total_size_bytes)}</td>
+                      <td style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                        {a.source_mtime ? formatDate(new Date(a.source_mtime * 1000).toISOString()) : '—'}
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         <button
                           type="button"
                           className="btn btn-sm btn-ghost btn-icon"
-                          onClick={() => toggleFavorite(a.id)}
-                          title={(a.photo_group?.is_favorite ?? a.is_favorite) ? 'Remove favorite' : 'Add to favorites'}
-                          aria-pressed={a.photo_group?.is_favorite ?? a.is_favorite}
-                          aria-label={`Favorite ${a.title}`}
+                          onClick={() => copyPath(a.display_path)}
+                          title="Copy network path"
+                          aria-label={`Copy network path for ${a.title}`}
                         >
-                          <Heart size={14} fill={(a.photo_group?.is_favorite ?? a.is_favorite) ? 'currentColor' : 'none'} />
+                          <Copy size={14} />
                         </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+                        {!isGuest && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost btn-icon"
+                            onClick={() => toggleFavorite(a.id)}
+                            title={(a.photo_group?.is_favorite ?? a.is_favorite) ? 'Remove favorite' : 'Add to favorites'}
+                            aria-pressed={a.photo_group?.is_favorite ?? a.is_favorite}
+                            aria-label={`Favorite ${a.title}`}
+                          >
+                            <Heart size={14} fill={(a.photo_group?.is_favorite ?? a.is_favorite) ? 'currentColor' : 'none'} />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        })()}
 
         {shelf === 'all' && totalPages > 1 && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, marginTop: 28 }}>

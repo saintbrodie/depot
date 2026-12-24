@@ -262,6 +262,35 @@ export interface Facets {
   ue_versions: { value: string; count: number }[];
 }
 
+export interface FolderTreeNode {
+  name: string;
+  path: string;
+  asset_count: number;
+  children?: FolderTreeNode[];
+}
+
+export interface SubfolderCard {
+  name: string;
+  path: string;
+  asset_count: number;
+  direct_asset_count: number;
+  subfolder_count: number;
+  total_size_bytes: number;
+  dominant_category: { slug: string; name: string; color: string } | null;
+  top_formats: { format: string; count: number }[];
+  summary: string;
+  preview_urls: string[];
+}
+
+export interface FolderBrowserResponse {
+  current_folder: string;
+  breadcrumbs: { name: string; path: string }[];
+  direct_asset_count: number;
+  total_asset_count: number;
+  subfolders: SubfolderCard[];
+  tree: FolderTreeNode[];
+}
+
 export interface Library {
   id: string;
   name: string;

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import mimetypes
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -42,10 +42,16 @@ def serve_preview(
         try:
             cached = safe_resolve_under_root(str(settings.thumbnails_dir), preview.cached_filename)
             if cached.is_file():
+                st = cached.stat()
+                etag = f'W/"{preview.id}-{st.st_mtime_ns}-{st.st_size}"'
+                # private, no-cache ensures browser always revalidates authorization while avoiding re-downloading bytes.
+                cache_headers = {"Cache-Control": "private, no-cache", "ETag": etag}
+                if request.headers.get("if-none-match") == etag:
+                    return Response(status_code=304, headers=cache_headers)
                 return FileResponse(
                     cached,
                     media_type=preview.mime_type or "image/webp",
-                    headers={"Cache-Control": "private, no-store"},
+                    headers=cache_headers,
                 )
         except PathSecurityError:
             raise HTTPException(status_code=403, detail="Invalid preview path")

@@ -9,20 +9,20 @@ from pathlib import PurePosixPath
 from typing import Any, Protocol
 
 from sqlalchemy import and_, asc, case, column, desc, exists, func, literal_column, or_, select, table, text, true
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
 from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence
 from app.models.library import Library
-from app.models.photography import PhotoCollection, PhotoFavorite, PhotoTag
+from app.models.photography import PhotoCollection, PhotoFavorite, PhotoLink, PhotoTag
 from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Tag
 from app.services.catalog_access import (
     Operation, _library_case_sensitive_sql, asset_access, library_access, occurrence_access,
 )
 
 
-def _folder_prefix_filter(folder: str, library_model=None):
-    """Indexable prefix match respecting per-library case sensitivity."""
+def _folder_prefix_filter(folder: str, library_model=None, *, recursive: bool = True):
+    """Indexable prefix match respecting per-library case sensitivity and optional direct-only mode."""
     prefix_ci = folder.lower() + "/"
     prefix_hi = folder.lower() + "0"
     prefix_cs = folder + "/"
@@ -30,20 +30,26 @@ def _folder_prefix_filter(folder: str, library_model=None):
     ci_range = and_(lower_rel >= prefix_ci, lower_rel < prefix_hi)
     cs_exact = func.substr(Asset.relative_path, 1, len(prefix_cs)) == prefix_cs
     if library_model is not None:
-        return and_(ci_range, or_(~_library_case_sensitive_sql(library_model), cs_exact))
-    lib_q = aliased(Library)
-    return and_(
-        ci_range,
-        exists(
-            select(1)
-            .select_from(lib_q)
-            .where(
-                lib_q.id == Asset.library_id,
-                or_(~_library_case_sensitive_sql(lib_q), cs_exact),
-            )
-            .correlate(Asset)
-        ),
-    )
+        base = and_(ci_range, or_(~_library_case_sensitive_sql(library_model), cs_exact))
+    else:
+        lib_q = aliased(Library)
+        base = and_(
+            ci_range,
+            exists(
+                select(1)
+                .select_from(lib_q)
+                .where(
+                    lib_q.id == Asset.library_id,
+                    or_(~_library_case_sensitive_sql(lib_q), cs_exact),
+                )
+                .correlate(Asset)
+            ),
+        )
+    if recursive:
+        return base
+    # Direct children only: no additional '/' after `folder/`
+    remainder = func.substr(Asset.relative_path, len(prefix_cs) + 1)
+    return and_(base, func.instr(remainder, "/") == 0)
 from app.services.photo_groups import photo_membership
 from app.services.photography import CAMERA_JPEGS, RAW_FORMATS
 
@@ -66,30 +72,109 @@ class NoopSemanticProvider:
 semantic_provider: SemanticSearchProvider = NoopSemanticProvider()
 
 
-def sync_asset_fts(db: Session, asset_id: str) -> None:
-    """Keep SQLite FTS5 row synchronized with asset metadata, tags, filenames, and public notes."""
+def _asset_summary_eager_options():
+    return (
+        selectinload(Asset.library),
+        selectinload(Asset.category),
+        selectinload(Asset.previews),
+        selectinload(Asset.versions),
+        selectinload(Asset.links),
+        selectinload(Asset.asset_tags).selectinload(AssetTag.tag),
+    )
+
+
+def _rollup_folder_counts(rel_paths) -> list[dict[str, Any]]:
+    """Fast O(N + U*depth) folder prefix counts using leaf aggregation instead of PurePosixPath."""
+    leaf_counts: dict[str, int] = {}
+    for (rel_path,) in rel_paths:
+        if not rel_path:
+            continue
+        pos = rel_path.rfind("/")
+        if pos <= 0:
+            continue
+        parent = rel_path[:pos]
+        leaf_counts[parent] = leaf_counts.get(parent, 0) + 1
+    folder_counts: dict[str, int] = {}
+    for parent, cnt in leaf_counts.items():
+        cur = parent
+        while cur:
+            folder_counts[cur] = folder_counts.get(cur, 0) + cnt
+            pos = cur.rfind("/")
+            if pos <= 0:
+                break
+            cur = cur[:pos]
+    return [
+        {"value": prefix, "count": cnt}
+        for prefix, cnt in sorted(folder_counts.items(), key=lambda item: item[0].casefold())[:100]
+    ]
+
+
+def sync_asset_fts(
+    db: Session,
+    asset_id: str,
+    *,
+    is_new: bool = False,
+    asset: Asset | None = None,
+    cat_name: str | None = None,
+    version_paths: list[str] | None = None,
+) -> None:
+    """Keep SQLite FTS5 row synchronized with O(log N) rowid-aligned updates."""
     bind = db.get_bind()
     if bind.dialect.name != "sqlite":
         return
 
-    asset = db.get(Asset, asset_id)
-    db.execute(text("DELETE FROM assets_fts WHERE asset_id = :aid"), {"aid": asset_id})
+    if asset is None:
+        asset = db.get(Asset, asset_id)
+
+    asset_rowid = (
+        db.execute(text("SELECT rowid FROM assets WHERE id = :aid"), {"aid": asset_id}).scalar()
+        if asset is not None
+        else None
+    )
+
+    if not is_new:
+        deleted_via_rowid = False
+        if asset_rowid is not None:
+            matched = db.execute(
+                text("SELECT rowid FROM assets_fts WHERE rowid = :rid AND asset_id = :aid"),
+                {"rid": asset_rowid, "aid": asset_id},
+            ).scalar()
+            if matched is not None:
+                db.execute(text("DELETE FROM assets_fts WHERE rowid = :rid"), {"rid": asset_rowid})
+                deleted_via_rowid = True
+        if not deleted_via_rowid:
+            db.execute(text("DELETE FROM assets_fts WHERE asset_id = :aid"), {"aid": asset_id})
+
     if asset is None:
         return
 
-    cat_name = ""
-    if asset.category_id:
-        cat = db.get(Category, asset.category_id)
-        if cat:
-            cat_name = cat.name
+    if cat_name is None:
+        cat_name = ""
+        if asset.category_id:
+            cat = db.get(Category, asset.category_id)
+            if cat:
+                cat_name = cat.name
 
-    tags = db.scalars(
-        select(Tag.name).join(AssetTag, AssetTag.tag_id == Tag.id).where(AssetTag.asset_id == asset_id)
-    ).all()
-    ver_names = db.scalars(select(AssetVersion.relative_path).where(AssetVersion.asset_id == asset_id)).all()
-    team_notes = db.scalars(
-        select(AssetNote.content).where(AssetNote.asset_id == asset_id, AssetNote.visibility == "team")
-    ).all()
+    if is_new:
+        tags: list[str] = []
+        ver_names = version_paths if version_paths is not None else []
+        team_notes: list[str] = []
+    else:
+        tags = list(
+            db.scalars(
+                select(Tag.name).join(AssetTag, AssetTag.tag_id == Tag.id).where(AssetTag.asset_id == asset_id)
+            ).all()
+        )
+        ver_names = (
+            version_paths
+            if version_paths is not None
+            else list(db.scalars(select(AssetVersion.relative_path).where(AssetVersion.asset_id == asset_id)).all())
+        )
+        team_notes = list(
+            db.scalars(
+                select(AssetNote.content).where(AssetNote.asset_id == asset_id, AssetNote.visibility == "team")
+            ).all()
+        )
 
     tech = json.loads(asset.technical_metadata_json or "{}")
     creative = tech.get("creative", {})
@@ -111,34 +196,62 @@ def sync_asset_fts(db: Session, asset_id: str) -> None:
         str(media.get("text_excerpt") or "")[:1000],
     ]
 
-    db.execute(
-        text(
-            """
-            INSERT INTO assets_fts (
-                asset_id, title, original_name, description, publisher,
-                category_name, subcategory, tags_text, filenames_text,
-                technical_text, notes_text
-            ) VALUES (
-                :aid, :title, :original_name, :description, :publisher,
-                :category_name, :subcategory, :tags_text, :filenames_text,
-                :technical_text, :notes_text
-            )
-            """
-        ),
-        {
-            "aid": asset.id,
-            "title": asset.title or "",
-            "original_name": asset.original_name or "",
-            "description": asset.description or "",
-            "publisher": asset.publisher or "",
-            "category_name": cat_name,
-            "subcategory": asset.subcategory or "",
-            "tags_text": " ".join(tags),
-            "filenames_text": " ".join([asset.relative_path, *ver_names]),
-            "technical_text": " ".join(p for p in tech_parts if p),
-            "notes_text": " ".join(team_notes),
-        },
-    )
+    use_rowid = False
+    if asset_rowid is not None:
+        occupied = db.execute(
+            text("SELECT 1 FROM assets_fts WHERE rowid = :rid"), {"rid": asset_rowid}
+        ).scalar()
+        use_rowid = occupied is None
+
+    params = {
+        "aid": asset.id,
+        "title": asset.title or "",
+        "original_name": asset.original_name or "",
+        "description": asset.description or "",
+        "publisher": asset.publisher or "",
+        "category_name": cat_name,
+        "subcategory": asset.subcategory or "",
+        "tags_text": " ".join(tags),
+        "filenames_text": " ".join([asset.relative_path, *ver_names]),
+        "technical_text": " ".join(p for p in tech_parts if p),
+        "notes_text": " ".join(team_notes),
+    }
+
+    if use_rowid:
+        params["rid"] = asset_rowid
+        db.execute(
+            text(
+                """
+                INSERT INTO assets_fts (
+                    rowid, asset_id, title, original_name, description, publisher,
+                    category_name, subcategory, tags_text, filenames_text,
+                    technical_text, notes_text
+                ) VALUES (
+                    :rid, :aid, :title, :original_name, :description, :publisher,
+                    :category_name, :subcategory, :tags_text, :filenames_text,
+                    :technical_text, :notes_text
+                )
+                """
+            ),
+            params,
+        )
+    else:
+        db.execute(
+            text(
+                """
+                INSERT INTO assets_fts (
+                    asset_id, title, original_name, description, publisher,
+                    category_name, subcategory, tags_text, filenames_text,
+                    technical_text, notes_text
+                ) VALUES (
+                    :aid, :title, :original_name, :description, :publisher,
+                    :category_name, :subcategory, :tags_text, :filenames_text,
+                    :technical_text, :notes_text
+                )
+                """
+            ),
+            params,
+        )
 
 
 def _build_fts_match_expr(raw_query: str) -> str:
@@ -165,6 +278,7 @@ def search_assets(
     kind: str | None = None,
     application: str | None = None,
     folder: str | None = None,
+    folder_recursive: bool = True,
     min_size: int | None = None,
     max_size: int | None = None,
     collection_id: str | None = None,
@@ -190,7 +304,20 @@ def search_assets(
     conditions = []
     if viewer_id is not None:
         conditions.append(asset_access(viewer_id))
-    membership = photo_membership(viewer_id).subquery() if viewer_id is not None and group_photos else None
+    has_photo_links = (
+        viewer_id is not None
+        and group_photos
+        and db.scalar(select(PhotoLink.group_id).limit(1)) is not None
+    )
+    has_photo_sidecars = (
+        viewer_id is not None
+        and group_photos
+        and not package_format
+        and db.scalar(
+            select(CatalogItem.id).where(CatalogItem.kind == "photo_sidecar").limit(1)
+        ) is not None
+    )
+    membership = photo_membership(viewer_id).cte("photo_membership_cte") if has_photo_links else None
     if library_id:
         conditions.append(Asset.library_id == library_id)
     if kind:
@@ -200,7 +327,10 @@ def search_assets(
             CatalogApplication.application == application,
         )))
     if folder:
-        conditions.append(_folder_prefix_filter(folder))
+        conditions.append(_folder_prefix_filter(folder, recursive=folder_recursive))
+    elif not folder_recursive:
+        # Root level only in Explorer/Bridge folder view: no '/' in relative_path
+        conditions.append(func.instr(Asset.relative_path, "/") == 0)
     if category_slug:
         cat = db.scalar(select(Category).where(Category.slug == category_slug))
         if cat:
@@ -214,7 +344,7 @@ def search_assets(
     if package_format:
         family = {"raw": RAW_FORMATS, "jpeg": CAMERA_JPEGS}.get(package_format) if group_photos else None
         conditions.append(Asset.package_format.in_(family) if family else Asset.package_format == package_format)
-    elif membership is not None:
+    elif has_photo_sidecars:
         conditions.append(~Asset.id.in_(select(CatalogItem.asset_id).where(
             CatalogItem.kind == "photo_sidecar", CatalogItem.asset_id.is_not(None),
         )))
@@ -367,13 +497,17 @@ def search_assets(
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
 
     # 3. Sorting
+    eager = _asset_summary_eager_options()
     if sort == "relevance" and rank_map:
         matched_ids = list(db.scalars(stmt.with_only_columns(Asset.id)).all())
         matched_ids.sort(key=lambda aid: (rank_map.get(aid, 0.0), aid))
         start = (page - 1) * page_size
         page_ids = matched_ids[start : start + page_size]
         if page_ids:
-            by_id = {a.id: a for a in db.scalars(select(Asset).where(Asset.id.in_(page_ids))).all()}
+            by_id = {
+                a.id: a
+                for a in db.scalars(select(Asset).options(*eager).where(Asset.id.in_(page_ids))).all()
+            }
             items = [by_id[aid] for aid in page_ids if aid in by_id]
         else:
             items = []
@@ -392,15 +526,17 @@ def search_assets(
             stmt = stmt.order_by(desc(func.coalesce(Asset.source_mtime, 0)), desc(Asset.indexed_at))
         else:  # recent / default
             stmt = stmt.order_by(desc(Asset.indexed_at), asc(func.lower(Asset.title)))
-        items = list(db.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).all())
+        items = list(db.scalars(stmt.options(*eager).offset((page - 1) * page_size).limit(page_size)).all())
 
     return {
         "items": items,
+        "photo_group_ids": {},
+        "photo_group_matches": {},
         "total": total,
         "page": page,
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
-        "facets": _compute_facets(db, viewer_id, library_id=library_id) if include_facets else {},
+        "facets": _compute_facets(db, viewer_id, group_photos=group_photos, library_id=library_id) if include_facets else {},
         "search_mode_actual": search_mode_actual,
         "fallback_reason": fallback_reason,
         "retrieval_evidence": retrieval_evidence,
@@ -442,7 +578,17 @@ def _grouped_page(db, stmt, membership, sort, rank_map, page, page_size):
     order = [desc(ranked.c[f"sort_{idx}"]) if reverse else asc(ranked.c[f"sort_{idx}"])
              for idx, (_, reverse) in enumerate(keys)]
     rows = db.execute(winning.order_by(*order).offset((page - 1) * page_size).limit(page_size)).all()
-    assets = {a.id: a for a in db.scalars(select(Asset).where(Asset.id.in_([row.asset_id for row in rows])))}
+    page_ids = [row.asset_id for row in rows]
+    assets = (
+        {
+            a.id: a
+            for a in db.scalars(
+                select(Asset).options(*_asset_summary_eager_options()).where(Asset.id.in_(page_ids))
+            )
+        }
+        if page_ids
+        else {}
+    )
     ids = {row.asset_id: row.group_id for row in rows if row.group_id}
     matches: dict[str, list[str]] = {}
     if ids:
@@ -543,48 +689,39 @@ def _compute_facets(
         except Exception:
             return (0, 0)
 
-    if not group_photos:
-        # Single-pass O(N) aggregation over authorized rows (evaluates asset_access once).
-        rows = db.execute(
-            select(
-                Asset.id,
-                Asset.library_id,
-                Asset.category_id,
-                Asset.package_format,
-                Asset.publisher,
-                Asset.ue_versions_json,
-                Asset.relative_path,
-            ).where(scoped_visible)
-        ).all()
+    has_photo_links = (
+        group_photos
+        and viewer_id is not None
+        and db.scalar(select(PhotoLink.group_id).limit(1)) is not None
+    )
 
-        cat_counts: dict[str, int] = {}
-        lib_counts: dict[str, int] = {}
-        fmt_counts: dict[str, int] = {}
-        pub_counts: dict[str, int] = {}
-        ver_counts: dict[str, int] = {}
-        folder_counts: dict[str, int] = {}
+    if not has_photo_links:
+        has_sidecars = (
+            group_photos
+            and viewer_id is not None
+            and db.scalar(
+                select(CatalogItem.id).where(CatalogItem.kind == "photo_sidecar").limit(1)
+            ) is not None
+        )
+        no_sidecar = (
+            ~Asset.id.in_(
+                select(CatalogItem.asset_id).where(
+                    CatalogItem.kind == "photo_sidecar", CatalogItem.asset_id.is_not(None),
+                )
+            )
+            if has_sidecars
+            else true()
+        )
+        card_visible = and_(visible, no_sidecar) if has_sidecars else visible
+        card_scoped = and_(scoped_visible, no_sidecar) if has_sidecars else scoped_visible
 
-        for _aid, lid, cid, fmt, pub, vjson, rel_path in rows:
-            if cid is not None:
-                cat_counts[cid] = cat_counts.get(cid, 0) + 1
-            lib_counts[lid] = lib_counts.get(lid, 0) + 1
-            if fmt is not None:
-                fmt_counts[fmt] = fmt_counts.get(fmt, 0) + 1
-            if pub:
-                pub_counts[pub] = pub_counts.get(pub, 0) + 1
-            if vjson and vjson != "[]":
-                try:
-                    for v in json.loads(vjson):
-                        ver_counts[v] = ver_counts.get(v, 0) + 1
-                except Exception:
-                    pass
-            if rel_path:
-                for parent in PurePosixPath(rel_path).parents:
-                    prefix = parent.as_posix()
-                    if prefix in ("", "."):
-                        continue
-                    folder_counts[prefix] = folder_counts.get(prefix, 0) + 1
-
+        cat_counts = dict(
+            db.execute(
+                select(Asset.category_id, func.count(Asset.id))
+                .where(card_scoped, Asset.category_id.is_not(None))
+                .group_by(Asset.category_id)
+            ).all()
+        )
         cats = [
             {"slug": slug, "name": name, "color": color, "count": cat_counts.get(cid, 0)}
             for cid, slug, name, color in db.execute(
@@ -592,14 +729,13 @@ def _compute_facets(
                 .order_by(Category.sort_order, Category.name)
             ).all()
         ]
-        if library_id is not None:
-            lib_counts = dict(
-                db.execute(
-                    select(Asset.library_id, func.count(Asset.id))
-                    .where(visible)
-                    .group_by(Asset.library_id)
-                ).all()
-            )
+        lib_counts = dict(
+            db.execute(
+                select(Asset.library_id, func.count(Asset.id))
+                .where(card_visible)
+                .group_by(Asset.library_id)
+            ).all()
+        )
         libs = [
             {"id": lid, "name": name, "health_status": hs, "count": lib_counts.get(lid, 0)}
             for lid, name, hs in db.execute(
@@ -608,31 +744,62 @@ def _compute_facets(
                 .order_by(Library.name)
             ).all()
         ]
-        formats = [
-            {"value": f, "count": c}
-            for f, c in sorted(fmt_counts.items(), key=lambda item: (-item[1], item[0]))
-        ]
+        fmts = db.execute(
+            select(Asset.package_format, func.count(Asset.id))
+            .where(scoped_visible, Asset.package_format.is_not(None))
+            .group_by(Asset.package_format)
+            .order_by(desc(func.count(Asset.id)), Asset.package_format)
+        ).all()
+        formats = [{"value": f, "count": c} for f, c in fmts]
+        if group_photos and (raw_count := sum(c for f, c in fmts if f in RAW_FORMATS)):
+            formats.insert(0, {"value": "raw", "count": raw_count})
+
         publishers = [
             {"value": p, "count": c}
-            for p, c in sorted(pub_counts.items(), key=lambda item: (-item[1], item[0]))[:40]
+            for p, c in db.execute(
+                select(Asset.publisher, func.count(Asset.id))
+                .where(scoped_visible, Asset.publisher.is_not(None), Asset.publisher != "")
+                .group_by(Asset.publisher)
+                .order_by(desc(func.count(Asset.id)), Asset.publisher)
+                .limit(40)
+            ).all()
         ]
+
+        ver_counts: dict[str, int] = {}
+        for (vjson,) in db.execute(
+            select(Asset.ue_versions_json).where(
+                scoped_visible,
+                Asset.ue_versions_json != "[]",
+                Asset.ue_versions_json != "",
+            )
+        ).all():
+            try:
+                for v in json.loads(vjson):
+                    ver_counts[v] = ver_counts.get(v, 0) + 1
+            except Exception:
+                pass
         ue_versions = [
             {"value": v, "count": c}
             for v, c in sorted(ver_counts.items(), key=_ver_sort, reverse=True)
         ]
-        folders = [
-            {"value": prefix, "count": cnt}
-            for prefix, cnt in sorted(folder_counts.items(), key=lambda item: item[0].casefold())[:100]
-        ]
 
-        if rows:
-            scoped_cte = select(Asset.id.label("asset_id")).where(scoped_visible).cte("scoped_visible_ids")
+        has_any_visible = bool(fmts)
+        if has_any_visible:
+            folders = _rollup_folder_counts(
+                db.execute(
+                    select(Asset.relative_path).where(
+                        card_scoped,
+                        func.instr(Asset.relative_path, "/") > 0,
+                    )
+                ).all()
+            )
             tags = [
                 {"slug": slug, "name": name, "color": color, "count": cnt}
                 for slug, name, color, cnt in db.execute(
                     select(Tag.slug, Tag.name, Tag.color, func.count(AssetTag.id))
                     .join(AssetTag, AssetTag.tag_id == Tag.id)
-                    .join(scoped_cte, scoped_cte.c.asset_id == AssetTag.asset_id)
+                    .join(Asset, Asset.id == AssetTag.asset_id)
+                    .where(scoped_visible)
                     .group_by(Tag.id)
                     .order_by(desc(func.count(AssetTag.id)), Tag.name)
                     .limit(50)
@@ -642,7 +809,8 @@ def _compute_facets(
                 {"value": kind, "count": cnt}
                 for kind, cnt in db.execute(
                     select(CatalogItem.kind, func.count(CatalogItem.asset_id))
-                    .join(scoped_cte, scoped_cte.c.asset_id == CatalogItem.asset_id)
+                    .join(Asset, Asset.id == CatalogItem.asset_id)
+                    .where(card_scoped)
                     .group_by(CatalogItem.kind)
                     .order_by(CatalogItem.kind)
                 ).all()
@@ -651,12 +819,14 @@ def _compute_facets(
                 {"value": name, "count": cnt}
                 for name, cnt in db.execute(
                     select(CatalogApplication.application, func.count(func.distinct(CatalogApplication.item_id)))
-                    .join(scoped_cte, scoped_cte.c.asset_id == CatalogApplication.item_id)
+                    .join(Asset, Asset.id == CatalogApplication.item_id)
+                    .where(card_scoped)
                     .group_by(CatalogApplication.application)
                     .order_by(CatalogApplication.application)
                 ).all()
             ]
         else:
+            folders = []
             tags = []
             kinds = []
             applications = []
@@ -686,7 +856,7 @@ def _compute_facets(
         .group_by(Library.id)
         .order_by(Library.name)
     )
-    membership = photo_membership(viewer_id).subquery() if viewer_id is not None else None
+    membership = photo_membership(viewer_id).cte("facet_photo_membership") if viewer_id is not None else None
     facet_cards = select(Asset.id.label("asset_id"), Asset.id.label("card_id")).where(scoped_visible).subquery()
     if membership is not None:
         accepted = select(
@@ -759,9 +929,15 @@ def _compute_facets(
             merged[slug] = (name, color, merged.get(slug, (name, color, 0))[2] + count)
         tags = [(slug, *values) for slug, values in sorted(merged.items(), key=lambda item: (-item[1][2], item[1][0]))[:50]]
 
-    # Aggregate UE versions from JSON strings
+    # Aggregate UE versions from JSON strings (only rows with non-empty versions)
     ver_counts = {}
-    for (vjson,) in db.execute(select(Asset.ue_versions_json).where(scoped_visible)).all():
+    for (vjson,) in db.execute(
+        select(Asset.ue_versions_json).where(
+            scoped_visible,
+            Asset.ue_versions_json != "[]",
+            Asset.ue_versions_json != "",
+        )
+    ).all():
         try:
             for v in json.loads(vjson or "[]"):
                 ver_counts[v] = ver_counts.get(v, 0) + 1
@@ -787,14 +963,15 @@ def _compute_facets(
     for rel_path, card_id in db.execute(
         select(Asset.relative_path, facet_cards.c.card_id)
         .join(facet_cards, facet_cards.c.asset_id == Asset.id)
+        .where(func.instr(Asset.relative_path, "/") > 0)
     ).all():
         if not rel_path:
             continue
-        for parent in PurePosixPath(rel_path).parents:
-            prefix = parent.as_posix()
-            if prefix in ("", "."):
-                continue
+        pos = rel_path.rfind("/")
+        while pos > 0:
+            prefix = rel_path[:pos]
             folder_cards.setdefault(prefix, set()).add(card_id)
+            pos = rel_path.rfind("/", 0, pos)
     folders = [
         {"value": prefix, "count": len(cards)}
         for prefix, cards in sorted(folder_cards.items(), key=lambda item: item[0].casefold())[:100]

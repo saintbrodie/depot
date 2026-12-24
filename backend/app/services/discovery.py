@@ -635,8 +635,8 @@ def _collect_local_previews(
                 previews.append(DiscoveredPreview(media_type="video", relative_path=rel))
         for d in dirs:
             dn = d.name.lower()
-            # Never crawl inside massive UE binary Content/ or VaultCache data/ folders
-            if dn in ("content", "data", "deriveddatacache", "saved", "binaries", "intermediate"):
+            # Never crawl inside massive UE binary Content/, VaultCache data/, or AE (Footage)/ folders
+            if dn in ("content", "data", "deriveddatacache", "saved", "binaries", "intermediate", "(footage)"):
                 continue
             # Always check Resources/ for Icon128.png!
             _walk(Path(d.path), depth + 1)

@@ -43,6 +43,7 @@ from app.services.catalog_access import (
     Operation, asset_access, intact_container_allowed, occurrence_access, relationship_access, token_operations, visible_asset,
 )
 from app.services.descriptors import slugify
+from app.services.folder_context import build_folder_browser
 from app.services.folder_delivery import BundleError, resolve_folder_plan
 from app.services.jobs import enqueue_job
 from app.services.photo_groups import photo_membership
@@ -198,6 +199,7 @@ def list_assets(
     kind: str | None = Query(default=None, max_length=48),
     application: str | None = Query(default=None, max_length=96),
     folder: str | None = Query(default=None, max_length=1024),
+    folder_recursive: bool = Query(default=True),
     min_size: int | None = Query(default=None),
     max_size: int | None = Query(default=None),
     collection_id: str | None = Query(default=None),
@@ -208,6 +210,7 @@ def list_assets(
     sort: str = Query(default="recent"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=36, ge=1, le=120),
+    include_facets: bool = Query(default=True),
     group_photos: bool = Query(default=False),
     include_components: bool = Query(default=False),
     mode: Literal["keyword", "semantic", "hybrid"] = Query(default="keyword"),
@@ -238,6 +241,7 @@ def list_assets(
         kind=kind,
         application=application,
         folder=folder,
+        folder_recursive=folder_recursive,
         min_size=min_size,
         max_size=max_size,
         collection_id=collection_id,
@@ -248,6 +252,7 @@ def list_assets(
         sort="relevance" if (q and sort == "recent") else sort,
         page=page,
         page_size=page_size,
+        include_facets=include_facets,
         viewer_id=user.id,
         previews_allowed=token_allows(request, Operation.PREVIEW),
         group_photos=group_photos,
@@ -294,6 +299,30 @@ def list_assets(
         payload["components"] = _serialize_components(db, comp_result["rows"], user, request)
         payload["component_total"] = comp_result["total"]
     return payload
+
+
+@router.get("/folders")
+def list_folders(
+    request: Request,
+    library_id: str | None = Query(default=None),
+    folder: str | None = Query(default=None, max_length=1024),
+    include_tree: bool = Query(default=True),
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    """Explorer/Bridge folder hierarchy, breadcrumbs, subfolder pack context, and 2x2 mosaic previews."""
+    try:
+        clean_folder = normalize_relative_path(folder) if folder is not None else None
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=422, detail="Folder filter must be source-relative") from exc
+    return build_folder_browser(
+        db,
+        viewer_id=user.id,
+        library_id=library_id,
+        folder=clean_folder,
+        include_tree=include_tree,
+        previews_allowed=token_allows(request, Operation.PREVIEW),
+    )
 
 
 @router.get("/components")

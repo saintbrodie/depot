@@ -37,13 +37,14 @@ def token_operations(raw: str | None) -> frozenset[str]:
 
 def library_access(library_id, user_id: str, operation: Operation = Operation.SEARCH):
     """A legacy library has no allowlist. A restricted library requires its own grant."""
+    no_policies = ~exists(select(1).select_from(CatalogLibraryPolicy))
     policy = exists(select(1).where(CatalogLibraryPolicy.library_id == library_id))
     grant = exists(select(1).where(
         CatalogLibraryGrant.library_id == library_id,
         CatalogLibraryGrant.user_id == user_id,
         CatalogLibraryGrant.operation == operation.value,
     ))
-    return or_(~policy, grant)
+    return or_(no_policies, ~policy, grant)
 
 
 def _operation_in_json(column, operation: Operation):
@@ -74,22 +75,8 @@ def _library_case_sensitive_sql(library_model=Library):
     return func.coalesce(extracted, default_cs) == 1
 
 
-def _no_restricted_aliases(operation: Operation):
-    """Keep rights when the same local path gains a different package boundary.
-
-    Uses an uncorrelated fast-path guard plus separate B-Tree indexable exact,
-    child-range, and AssetVersion alias checks (live SQL, zero permission caching).
-    Always probes lowercase B-Tree indexes (`ix_assets_lib_rel_lower`,
-    `ix_asset_versions_asset_rel_lower`) and refines exact case per-library.
-    """
-    occ_check = aliased(CatalogOccurrence)
-    no_restricted_anywhere = ~exists(
-        select(1).select_from(occ_check).where(
-            occ_check.member_key == "",
-            ~occurrence_access(occ_check, operation),
-        )
-    )
-
+def _alias_denials(operation: Operation):
+    """B-Tree indexable exact, child-range, and AssetVersion alias checks (live SQL)."""
     container_lower = func.lower(Asset.relative_path)
 
     source_exact = aliased(Asset)
@@ -176,6 +163,19 @@ def _no_restricted_aliases(operation: Operation):
         )
     )
 
+    return exact_alias, child_alias, version_alias
+
+
+def _no_restricted_aliases(operation: Operation):
+    """Keep rights when the same local path gains a different package boundary."""
+    occ_check = aliased(CatalogOccurrence)
+    no_restricted_anywhere = ~exists(
+        select(1).select_from(occ_check).where(
+            occ_check.member_key == "",
+            ~occurrence_access(occ_check, operation),
+        )
+    )
+    exact_alias, child_alias, version_alias = _alias_denials(operation)
     return or_(
         no_restricted_anywhere,
         and_(~exists(exact_alias), ~exists(child_alias), ~exists(version_alias)),
@@ -187,21 +187,60 @@ def relationship_allows(operation: Operation):
     return or_(allowed.is_(None), _operation_in_json(allowed, operation))
 
 
-def asset_access(user_id: str, operation: Operation = Operation.SEARCH, *, apply_discovery_policy: bool = True):
-    """SQL predicate for a physical asset. Apply it before counting or paging."""
+def _occurrence_and_alias_access(operation: Operation):
+    """Live SQL check for direct root occurrence rights plus restricted-alias protection."""
     occurrence = aliased(CatalogOccurrence)
     root = and_(occurrence.container_asset_id == Asset.id, occurrence.member_key == "")
     allowed = exists(select(1).where(root, occurrence_access(occurrence, operation)))
-    if operation != Operation.EXPORT:
-        allowed = or_(~exists(select(1).where(root)), allowed)
+    if operation == Operation.EXPORT:
+        return and_(allowed, _no_restricted_aliases(operation))
+
+    occ_check = aliased(CatalogOccurrence)
+    no_restricted_anywhere = ~exists(
+        select(1).select_from(occ_check).where(
+            occ_check.member_key == "",
+            ~occurrence_access(occ_check, operation),
+        )
+    )
+    direct_ok = or_(~exists(select(1).where(root)), allowed)
+    exact_alias, child_alias, version_alias = _alias_denials(operation)
+    return or_(
+        no_restricted_anywhere,
+        and_(direct_ok, ~exists(exact_alias), ~exists(child_alias), ~exists(version_alias)),
+    )
+
+
+def asset_access(user_id: str, operation: Operation = Operation.SEARCH, *, apply_discovery_policy: bool = True):
+    """SQL predicate for a physical asset. Apply it before counting or paging."""
     discovery = _automatic_path_access() if apply_discovery_policy else literal(True)
-    return and_(library_access(Asset.library_id, user_id, operation), allowed,
-                _no_restricted_aliases(operation), discovery)
+    return and_(
+        library_access(Asset.library_id, user_id, operation),
+        _occurrence_and_alias_access(operation),
+        discovery,
+    )
 
 
 def _automatic_path_access():
     lib_check = aliased(Library)
-    no_auto_libs = ~exists(select(1).select_from(lib_check).where(lib_check.library_type == "automatic"))
+    ci_sw = aliased(CatalogItem)
+    lib_check_cfg = case(
+        (func.json_valid(lib_check.discovery_config_json) == 1, lib_check.discovery_config_json),
+        else_="{}",
+    )
+    no_active_auto_filters = ~exists(
+        select(1)
+        .select_from(lib_check)
+        .where(
+            lib_check.library_type == "automatic",
+            or_(
+                func.json_array_length(lib_check_cfg, "$.exclude_paths") > 0,
+                and_(
+                    func.coalesce(func.json_extract(lib_check_cfg, "$.allow_software"), 0) != 1,
+                    exists(select(1).select_from(ci_sw).where(ci_sw.kind == "software")),
+                ),
+            ),
+        )
+    )
     config = case((func.json_valid(Library.discovery_config_json) == 1, Library.discovery_config_json), else_="{}")
     excluded = func.json_each(func.json_extract(config, "$.exclude_paths")).table_valued("value")
     is_cs = _library_case_sensitive_sql(Library)
@@ -223,16 +262,21 @@ def _automatic_path_access():
         .where(case((is_cs, cs_rules), else_=ci_rules))
         .correlate(Asset, Library)
     )
-    software = exists(select(1).where(
-        CatalogItem.asset_id == Asset.id, CatalogItem.kind == "software",
-    ).correlate(Asset))
+    software = exists(
+        select(1).where(CatalogItem.asset_id == Asset.id, CatalogItem.kind == "software").correlate(Asset)
+    )
     software_disabled = func.coalesce(func.json_extract(config, "$.allow_software"), 0) != 1
     return or_(
-        no_auto_libs,
-        ~exists(select(1).where(
-            Library.id == Asset.library_id, Library.library_type == "automatic",
-            or_(matches, and_(software_disabled, software)),
-        ).correlate(Asset)),
+        no_active_auto_filters,
+        ~exists(
+            select(1)
+            .where(
+                Library.id == Asset.library_id,
+                Library.library_type == "automatic",
+                or_(matches, and_(software_disabled, software)),
+            )
+            .correlate(Asset)
+        ),
     )
 
 

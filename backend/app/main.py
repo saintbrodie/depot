@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+import warnings
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from PIL import Image
 
 from app.api import admin, ai, assets, auth, downloads, exports, libraries, media, organization, photos
 from app.config import PROJECT_ROOT, get_settings
@@ -22,6 +24,8 @@ from app.services.seed import ensure_schema, seed_defaults
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
+    Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
+    warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
     engine = get_engine()
     with catalog_lock(catalog_path(engine)):
         ensure_schema(engine, locked=True)

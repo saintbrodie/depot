@@ -182,12 +182,24 @@ class JobWorker:
                     job.checkpoint_json = json.dumps(current_details, default=str)
                 db.commit()
 
+            last_cancel_poll = 0.0
+            cached_cancelled = False
+
             def _cancelled() -> bool:
-                if self._stop_event is not None and self._stop_event.is_set():
+                nonlocal last_cancel_poll, cached_cancelled
+                if cached_cancelled or (self._stop_event is not None and self._stop_event.is_set()):
+                    cached_cancelled = True
                     return True
+                now = time.monotonic()
+                if now - last_cancel_poll < 0.5:
+                    return False
+                last_cancel_poll = now
                 # Poll through a separate read session so progress writes cannot mask a cancellation.
                 with factory() as observer:
-                    return observer.scalar(select(BackgroundJob.status).where(BackgroundJob.id == job_id)) == "cancelled"
+                    if observer.scalar(select(BackgroundJob.status).where(BackgroundJob.id == job_id)) == "cancelled":
+                        cached_cancelled = True
+                        return True
+                return False
 
             try:
                 if job.job_type == "scan_library" and job.library_id:

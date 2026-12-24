@@ -22,6 +22,7 @@ from app.services.catalog_access import (
     relationship_access,
     visible_asset,
 )
+from app.services.folder_context import summarize_asset_folders
 from app.services.search import search_assets
 
 CONTEXT_SCHEMA_VERSION = "1"
@@ -431,6 +432,17 @@ def build_agent_context(
     envelope["truncation_reason"] = truncation_reason
     envelope["next_cursor"] = encode_cursor(offset + len(accepted)) if has_more else None
     envelope["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+
+    # Attach compact folder/pack context rollups when they fit cleanly inside the byte budget.
+    if clamped_budget >= 2000 and result["items"]:
+        folder_ctx = summarize_asset_folders(result["items"], max_folders=6)
+        if folder_ctx:
+            while folder_ctx:
+                probe_ctx = {**envelope, "folder_contexts": folder_ctx}
+                if _serialized_size(probe_ctx) + 32 <= clamped_budget:
+                    envelope["folder_contexts"] = folder_ctx
+                    break
+                folder_ctx = folder_ctx[:-1]
 
     # Compute exact UTF-8 byte length (converging in 2 iterations for digit width)
     for _ in range(2):

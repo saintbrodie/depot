@@ -22,6 +22,9 @@ def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any)
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA busy_timeout=15000")
     cursor.execute("PRAGMA temp_store=MEMORY")
+    cursor.execute("PRAGMA cache_size=-65536")
+    cursor.execute("PRAGMA mmap_size=268435456")
+    cursor.execute("PRAGMA journal_size_limit=67108864")
     cursor.close()
 
 

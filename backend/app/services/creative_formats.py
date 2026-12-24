@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,8 +52,10 @@ _FAMILIES = (
     ("font", "otf ttf ttc woff woff2", ()),
     ("lut", "cube 3dl look", ()),
     ("preset", "ffx", ("adobe-after-effects",)),
-    ("preset", "atn abr asl", ("adobe-photoshop",)),
+    ("preset", "atn abr asl pat grd csh aco", ("adobe-photoshop",)),
+    ("preset", "lrtemplate dcp", ("adobe-lightroom",)),
     ("document", "ppt pptx", ("powerpoint",)),
+    ("document", "key pages numbers", ("apple-iwork",)),
     ("template", "potx", ("powerpoint",)),
     ("document", "doc docx", ("word",)),
     ("document", "pdf txt md rtf csv", ()),
@@ -154,3 +158,125 @@ def classify_file(filename: str, sample: bytes, *, complete: bool = False) -> Cl
 def software_extension(filename: str) -> bool:
     info = _FORMATS.get(file_extension(filename))
     return info is not None and info.kind == "software"
+
+
+_IMAGE_EXTS = frozenset({"jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif"})
+_CAMERA_EXIF_KEYS = frozenset({"make", "model", "lens", "iso", "exposure_seconds", "f_number", "focal_length_mm"})
+
+_FOLDER_CATEGORY_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("textures", ("texture", "textures", "pbr", "hdri", "hdris", "skybox", "skyboxes", "surface", "surfaces", "masks", "decals")),
+    ("brushes-presets", ("brush", "brushes", "pattern", "patterns", "patern", "paterns", "preset", "presets", "lr presets", "action", "actions", "lut", "luts", "style layers", "swatches")),
+    ("motion-video", ("video", "videos", "footage", "(footage)", "after effects", "after effects templates", "motion", "videohive", "videohive templates", "logo reveals", "pre-rendered", "particles", "transitions", "lower thirds")),
+    ("fonts", ("font", "fonts", "typeface", "typefaces", "typography")),
+    ("audio", ("audio", "sound", "sounds", "sfx", "music", "foley", "ambience")),
+    ("3d-models", ("3d", "3d models", "models", "meshes", "blender", "cinema4d", "c4d", "maya", "fbx", "obj")),
+    ("documents-templates", ("keynote", "powerpoint", "power point", "power point templates", "presentations", "slides", "resume", "resumes", "cv", "documents", "docs", "manuals", "help")),
+    ("photography", ("photo", "photos", "stock photos", "photography", "dcim", "camera", "shoots", "portraits", "raw")),
+    ("graphics", ("logo", "logos", "icon", "icons", "element", "elements", "avatar", "avatars", "vector", "vectors", "graphic", "graphics", "branding", "mockup", "mockups", "illustration", "illustrations", "badges", "ribbons", "banners", "stickers", "ui", "gui", "social icons", "creative market")),
+)
+
+_FILENAME_TEXTURE_RE = re.compile(
+    r"(?:^|[_\s.-])(?:albedo|basecolor|diffuse|normal|nrm|roughness|rough|metallic|metalness|ao|ambientocclusion|height|bump|displacement|disp|specular|spec|emissive|opacity|mask|skybox|hdri|seamless|tileable)(?:$|[_\s.-]|\d)",
+    re.IGNORECASE,
+)
+_FILENAME_BRUSH_RE = re.compile(
+    r"(?:^|[_\s.-])(?:brush|brushes|pattern|patterns|patern|swirl|stroke|preset|lut|swatch)(?:$|[_\s.-]|\d)",
+    re.IGNORECASE,
+)
+_FILENAME_MOTION_RE = re.compile(
+    r"(?:^|[_\s.-])(?:radiowaves|particle|particles|bokeh|flare|lensflare|transition|reveal|vfx|explosion|shockwave|smoke|spark|sparks|glitch|overlay)(?:$|[_\s.-]|\d)",
+    re.IGNORECASE,
+)
+_FILENAME_GRAPHIC_RE = re.compile(
+    r"(?:^|[_\s.-])(?:logo|icon|avatar|badge|ribbon|banner|mockup|sticker|silhouette|vector|emblem|stamp|crest|divider|ornament|wreath|frame|border)(?:$|[_\s.-]|\d)",
+    re.IGNORECASE,
+)
+_FILENAME_CAMERA_RE = re.compile(
+    r"^(?:IMG|DSC|DSCN|DSCF|PXL|DJI|GOPR|MVI|SAM|NIK|CAN|SONY)[_-]?\d{3,}",
+    re.IGNORECASE,
+)
+_RAW_CAMERA_EXTS = frozenset({"cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2", "pef", "srw"})
+
+
+def _match_folder_category(parts: list[str]) -> str | None:
+    """Match folder path segments (innermost to outermost) against creative category hints."""
+    for seg in reversed(parts):
+        low = seg.casefold().strip()
+        if not low:
+            continue
+        for cat_slug, keywords in _FOLDER_CATEGORY_HINTS:
+            if low in keywords:
+                return cat_slug
+        # Secondary substring match for descriptive pack folders (e.g. "Urban Jungle Pattern", "Swirls & Strokes Brushes Set")
+        for cat_slug, keywords in _FOLDER_CATEGORY_HINTS:
+            if any(len(kw) >= 5 and kw in low for kw in keywords):
+                return cat_slug
+    return None
+
+
+def infer_creative_category(
+    relative_path: str,
+    kind: str,
+    fmt: str,
+    *,
+    photo_meta: dict[str, Any] | None = None,
+) -> tuple[str, str | None]:
+    """Infer a meaningful creative category and optional subcategory from format, traits, filename, and folder."""
+    parts = [p for p in relative_path.replace("\\", "/").split("/") if p]
+    folder_parts = parts[:-1]
+    stem = PurePosixPath(parts[-1]).stem if parts else ""
+    subcat = folder_parts[0] if folder_parts else None
+    folder_hint = _match_folder_category(folder_parts)
+
+    # 1. Non-ambiguous formats always map cleanly regardless of folder organization.
+    if kind == "font":
+        return "fonts", subcat
+    if kind == "audio":
+        return "audio", subcat
+    if kind in ("video", "video_project", "motion_project", "image_sequence"):
+        return "motion-video", subcat
+    if kind == "template":
+        return ("motion-video" if fmt == "mogrt" else "documents-templates"), subcat
+    if kind in ("vector", "design_document"):
+        return (folder_hint if folder_hint in ("brushes-presets", "documents-templates", "textures") else "graphics"), subcat
+    if kind == "model":
+        return "3d-models", subcat
+    if kind == "texture":
+        return "textures", subcat
+    if kind == "material_project":
+        return "materials", subcat
+    if kind in ("preset", "lut"):
+        return "brushes-presets", subcat
+    if kind == "document":
+        return (folder_hint if folder_hint in ("graphics", "motion-video") else "documents-templates"), subcat
+    if kind in ("unreal_project", "unreal_content"):
+        return "complete-projects", subcat
+    if kind == "camera_original" or kind == "photo_sidecar" or fmt in _RAW_CAMERA_EXTS:
+        return "photography", subcat
+
+    # 2. Raster images (PNG/JPG/WEBP/TIFF/BMP): distinguish real photos from design graphics/textures/VFX.
+    if kind in ("image", "photo") or fmt in _IMAGE_EXTS:
+        # Folder context (Textures/, Brushes/, Paterns/, Video/, Elements/, Stock Photos/, etc.)
+        if folder_hint is not None:
+            return folder_hint, subcat
+        # Filename signals (works even in a completely flat, unorganized folder)
+        if _FILENAME_TEXTURE_RE.search(stem):
+            return "textures", subcat
+        if _FILENAME_BRUSH_RE.search(stem):
+            return "brushes-presets", subcat
+        if _FILENAME_MOTION_RE.search(stem):
+            return "motion-video", subcat
+        if _FILENAME_GRAPHIC_RE.search(stem):
+            return "graphics", subcat
+        # Genuine camera EXIF (Make/Model/Lens/ISO/Exposure/Aperture/FocalLength) or camera roll filename -> Photography
+        if isinstance(photo_meta, dict) and any(photo_meta.get(k) is not None for k in _CAMERA_EXIF_KEYS):
+            return "photography", subcat
+        if fmt in ("jpg", "jpeg", "heic", "heif") and _FILENAME_CAMERA_RE.match(stem):
+            return "photography", subcat
+        # Default raster images without camera EXIF to Graphics & Vectors rather than Photography
+        return "graphics", subcat
+
+    # 3. Archives & unknown formats inherit folder context when available
+    if folder_hint is not None:
+        return folder_hint, subcat
+    return "miscellaneous", subcat

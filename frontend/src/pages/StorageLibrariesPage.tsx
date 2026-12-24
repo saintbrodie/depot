@@ -72,6 +72,7 @@ export const StorageLibrariesPage: React.FC = () => {
   const [newAllowSoftware, setNewAllowSoftware] = useState(false);
   const [newExcludeRuntimeDirs, setNewExcludeRuntimeDirs] = useState(true);
   const [newExcludeDirNames, setNewExcludeDirNames] = useState('');
+  const [newAutoScan, setNewAutoScan] = useState(true);
   const [addAdvancedOpen, setAddAdvancedOpen] = useState(false);
   const [browseOpen, setBrowseOpen] = useState(false);
   const [addPathStatus, setAddPathStatus] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
@@ -233,6 +234,7 @@ export const StorageLibrariesPage: React.FC = () => {
 
   const triggerScan = async (lib: Library, force = false) => {
     setOpenMenuId(null);
+    const hasBeenScanned = Boolean(lib.last_scan_at) || lib.asset_count > 0;
     try {
       const res = await api<{ job_id: string; already_running?: boolean }>(`/api/libraries/${lib.id}/scan`, {
         method: 'POST',
@@ -241,7 +243,7 @@ export const StorageLibrariesPage: React.FC = () => {
       notify(
         res.already_running
           ? `A scan is already running for ${lib.name}`
-          : `${force ? 'Full reindex' : 'Incremental rescan'} started for ${lib.name}`,
+          : `${force ? 'Full reindex' : hasBeenScanned ? 'Incremental rescan' : 'Initial scan'} started for ${lib.name}`,
         res.already_running ? 'info' : 'success'
       );
       window.dispatchEvent(new Event('depot:jobs-changed'));
@@ -295,6 +297,7 @@ export const StorageLibrariesPage: React.FC = () => {
 
   const createLibrary = async (e: React.FormEvent) => {
     e.preventDefault();
+    const shouldScan = newAutoScan;
     try {
       await api('/api/libraries', {
         method: 'POST',
@@ -307,6 +310,7 @@ export const StorageLibrariesPage: React.FC = () => {
           enabled: true,
           scan_schedule_cron: newCron || null,
           scan_concurrency: newConc,
+          auto_scan: shouldScan,
           discovery_config: newType === 'automatic' ? {
             exclude_paths: newExclusions.split(/\r?\n/).map(path => path.trim()).filter(Boolean),
             allow_software: newAllowSoftware,
@@ -325,11 +329,15 @@ export const StorageLibrariesPage: React.FC = () => {
       setNewExclusions('');
       setNewAllowSoftware(false);
       setNewExcludeDirNames('');
+      setNewAutoScan(true);
       setAddAdvancedOpen(false);
       setAddPathStatus('idle');
       setAddPathMsg('');
       load();
-      notify('Library added', 'success');
+      if (shouldScan) {
+        window.dispatchEvent(new Event('depot:jobs-changed'));
+      }
+      notify(shouldScan ? 'Library added — initial scan started' : 'Library added', 'success');
     } catch (err: any) {
       notify(err.message || 'Failed creating library', 'error');
     }
@@ -473,16 +481,25 @@ export const StorageLibrariesPage: React.FC = () => {
                   </div>
 
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => triggerScan(lib, false)}
-                      disabled={isScanning}
-                      title="Incremental scan — only reads new or modified files"
-                    >
-                      {isScanning ? <Loader2 size={13} className="spin" /> : <Play size={13} />}
-                      {isScanning ? 'Scanning…' : 'Rescan'}
-                    </button>
+                    {(() => {
+                      const hasBeenScanned = Boolean(lib.last_scan_at) || lib.asset_count > 0;
+                      return (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => triggerScan(lib, false)}
+                          disabled={isScanning}
+                          title={
+                            hasBeenScanned
+                              ? 'Incremental rescan — only reads new or modified files'
+                              : 'Scan library to discover and index assets'
+                          }
+                        >
+                          {isScanning ? <Loader2 size={13} className="spin" /> : <Play size={13} />}
+                          {isScanning ? 'Scanning…' : hasBeenScanned ? 'Rescan' : 'Scan'}
+                        </button>
+                      );
+                    })()}
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -686,7 +703,9 @@ export const StorageLibrariesPage: React.FC = () => {
               Original files are never modified.
             </span>
             <button type="button" className="btn" onClick={() => setAddOpen(false)}>Cancel</button>
-            <button type="submit" form="add-lib-form" className="btn btn-primary">Add Library</button>
+            <button type="submit" form="add-lib-form" className="btn btn-primary">
+              {newAutoScan ? 'Add & Scan' : 'Add Library'}
+            </button>
           </>
         }
       >
@@ -771,6 +790,25 @@ export const StorageLibrariesPage: React.FC = () => {
               })}
             </div>
           </div>
+
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              fontSize: 13,
+              color: 'var(--text-primary)',
+              cursor: 'pointer',
+              userSelect: 'none',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={newAutoScan}
+              onChange={(e) => setNewAutoScan(e.target.checked)}
+            />
+            Start scanning immediately after adding
+          </label>
 
           <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
             <button

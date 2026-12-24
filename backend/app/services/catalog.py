@@ -27,10 +27,15 @@ def deduplicated_storage_bytes(
     """Sum physical bytes per library without double-counting nested packages and members."""
     by_library: dict[str, dict[str, int]] = defaultdict(dict)
     for library_id, relative_path, size_bytes in entries:
-        try:
-            normalized = normalize_relative_path(relative_path)
-        except PathSecurityError:
-            normalized = relative_path.replace("\\", "/").strip("/")
+        if not relative_path:
+            continue
+        if "\\" in relative_path or ".." in relative_path or relative_path.startswith("/") or relative_path.endswith("/"):
+            try:
+                normalized = normalize_relative_path(relative_path)
+            except PathSecurityError:
+                normalized = relative_path.replace("\\", "/").strip("/")
+        else:
+            normalized = relative_path
         is_cs = (
             case_sensitive_by_library[library_id]
             if case_sensitive_by_library and library_id in case_sensitive_by_library
@@ -51,14 +56,13 @@ def deduplicated_storage_bytes(
         roots: list[str] = []
         for key in paths:
             parent_key: str | None = None
-            cursor = PurePosixPath(key)
-            for ancestor in cursor.parents:
-                anc = ancestor.as_posix()
-                if anc == ".":
-                    break
+            pos = key.rfind("/")
+            while pos > 0:
+                anc = key[:pos]
                 if anc in paths:
                     parent_key = anc
                     break
+                pos = key.rfind("/", 0, pos)
             if parent_key is not None:
                 children[parent_key].append(key)
             else:
@@ -81,8 +85,41 @@ def sync_physical_item(
     handler_revision: str = "1",
     capabilities: dict[str, str] | None = None,
     applications: tuple[str, ...] | None = None,
+    is_new: bool = False,
 ) -> None:
     handler = handler_id or ("unreal" if library.library_type == "unreal" else "legacy")
+    cap_json = json.dumps(capabilities or {"cataloging": "available", "native_export": "unsupported"})
+    if is_new:
+        item = CatalogItem(
+            id=asset.id,
+            asset_id=asset.id,
+            library_id=library.id,
+            kind=kind,
+            format=asset.package_format,
+            handler_id=handler,
+            handler_revision=handler_revision,
+            capability_json=cap_json,
+        )
+        db.add(item)
+        # Preserve FK order with mapped tables using the independent catalog registry.
+        db.flush()
+        db.add(
+            CatalogOccurrence(
+                id=asset.id,
+                item_id=asset.id,
+                container_asset_id=asset.id,
+                source_revision=asset.content_fingerprint or "",
+            )
+        )
+        if handler == "unreal":
+            db.add(CatalogApplication(item_id=asset.id, application="unreal", version="", evidence="Unreal discovery"))
+        if applications:
+            evidence = "Automatic format classification"
+            for name in dict.fromkeys(applications):
+                if not (name == "unreal" and handler == "unreal"):
+                    db.add(CatalogApplication(item_id=asset.id, application=name, version="", evidence=evidence))
+        return
+
     item = db.get(CatalogItem, asset.id)
     if item is None:
         item = CatalogItem(id=asset.id, asset_id=asset.id, library_id=library.id)
@@ -91,7 +128,7 @@ def sync_physical_item(
     item.format = asset.package_format
     item.handler_id = handler
     item.handler_revision = handler_revision
-    item.capability_json = json.dumps(capabilities or {"cataloging": "available", "native_export": "unsupported"})
+    item.capability_json = cap_json
 
     occurrence = db.get(CatalogOccurrence, asset.id)
     if occurrence is None:
@@ -224,15 +261,45 @@ def sync_zip_member_items(
         "cataloging": "available", "metadata": "unsupported",
         "preview": "unsupported", "native_export": "unsupported",
     })
-    for member in members:
-        if software_extension(member.name) and not allow_software:
-            continue
+    filtered_members = [
+        (member, classify_file(member.name, b""))
+        for member in members
+        if not (software_extension(member.name) and not allow_software)
+    ]
+    member_ids = [member.id for member, _ in filtered_members]
+    existing_items = (
+        {
+            row.id: row
+            for row in db.scalars(select(CatalogItem).where(CatalogItem.id.in_(member_ids)))
+        }
+        if member_ids
+        else {}
+    )
+    existing_occs = {
+        row.id: row
+        for row in db.scalars(
+            select(CatalogOccurrence).where(
+                CatalogOccurrence.container_asset_id == asset.id, CatalogOccurrence.member_key != "",
+            )
+        )
+    }
+    existing_apps_by_item: dict[str, dict[str, CatalogApplication]] = defaultdict(dict)
+    if member_ids:
+        for app_row in db.scalars(
+            select(CatalogApplication).where(
+                CatalogApplication.item_id.in_(member_ids), CatalogApplication.version == "",
+            )
+        ):
+            existing_apps_by_item[app_row.item_id][app_row.application] = app_row
+
+    # Pass 1: upsert all CatalogItems before a single flush so FK constraints hold without per-member flushes.
+    for member, classification in filtered_members:
         observed_keys.add(member.name)
-        classification = classify_file(member.name, b"")
-        item = db.get(CatalogItem, member.id)
+        item = existing_items.get(member.id)
         if item is None:
             item = CatalogItem(id=member.id, library_id=library.id, asset_id=None)
             db.add(item)
+            existing_items[member.id] = item
         item.library_id = library.id
         item.kind = classification.kind
         item.format = classification.format
@@ -243,9 +310,12 @@ def sync_zip_member_items(
             "member_name": member.name, "size_bytes": member.size, "crc": member.crc,
             "confidence": classification.confidence, "evidence": classification.evidence,
         })
-        db.flush()
+    db.flush()
 
-        occurrence = db.get(CatalogOccurrence, member.id)
+    # Pass 2: upsert all CatalogOccurrences and CatalogApplications in one batch.
+    evidence = "ZIP member extension classification"
+    for member, classification in filtered_members:
+        occurrence = existing_occs.get(member.id) or db.get(CatalogOccurrence, member.id)
         source_revision = f"{asset.content_fingerprint}:{member.crc}:{member.size}"
         if occurrence is None:
             occurrence = CatalogOccurrence(
@@ -258,11 +328,7 @@ def sync_zip_member_items(
             occurrence.member_key = member.name
             occurrence.source_revision = source_revision
 
-        existing_apps = db.scalars(select(CatalogApplication).where(
-            CatalogApplication.item_id == member.id, CatalogApplication.version == "",
-        )).all()
-        by_app = {app.application: app for app in existing_apps}
-        evidence = "ZIP member extension classification"
+        by_app = existing_apps_by_item.get(member.id, {})
         for name, link in by_app.items():
             if name not in classification.applications and link.evidence == evidence:
                 db.delete(link)
@@ -270,10 +336,7 @@ def sync_zip_member_items(
             if name not in by_app:
                 db.add(CatalogApplication(item_id=member.id, application=name, version="", evidence=evidence))
 
-    existing_occurrences = db.scalars(select(CatalogOccurrence).where(
-        CatalogOccurrence.container_asset_id == asset.id, CatalogOccurrence.member_key != "",
-    )).all()
-    for occurrence in existing_occurrences:
+    for occurrence in existing_occs.values():
         if occurrence.member_key not in observed_keys:
             item = db.get(CatalogItem, occurrence.item_id)
             db.delete(occurrence)

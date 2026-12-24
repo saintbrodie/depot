@@ -170,7 +170,10 @@ def _run_bounded_tool(
 
 def _encode_clean_webp(image: Image.Image, max_side: int = 1200) -> tuple[bytes, int, int]:
     """Resize and serialize a metadata-stripped WebP derivative."""
-    if image.width <= 0 or image.height <= 0 or image.width * image.height > MAX_PHOTO_PIXELS:
+    max_pixels = get_settings().max_image_pixels
+    if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS != max_pixels:
+        Image.MAX_IMAGE_PIXELS = max_pixels
+    if image.width <= 0 or image.height <= 0 or image.width * image.height > max_pixels:
         raise ValueError("Image exceeds pixel bounds")
     work = image.copy()
     work.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
@@ -1174,6 +1177,7 @@ def _inspect_texture(
             },
         )
     try:
+        Image.MAX_IMAGE_PIXELS = get_settings().max_image_pixels
         with Image.open(source, formats=[extension.upper()]) as img:
             meta.update(width=img.width, height=img.height, color_mode=img.mode)
             webp_bytes, pw, ph = _encode_clean_webp(img, max_side=960)
@@ -1189,6 +1193,14 @@ def _inspect_texture(
                 is_primary=True, sort_order=0,
             )],
             tool_version="pillow",
+        )
+    except Image.DecompressionBombError:
+        return MediaInspectionResult(
+            metadata={**meta, "media_status": "input_limit"},
+            capabilities={
+                "cataloging": "available", "metadata": "input_limit",
+                "preview": "input_limit", "native_export": "unsupported",
+            },
         )
     except _IMAGE_ERRORS as exc:
         return MediaInspectionResult(
@@ -1268,6 +1280,7 @@ def _inspect_psd(source: Path) -> MediaInspectionResult:
             },
         )
     try:
+        Image.MAX_IMAGE_PIXELS = get_settings().max_image_pixels
         with Image.open(source, formats=["PSD"]) as img:
             layers = getattr(img, "layers", None)
             layer_count = len(layers) if isinstance(layers, (list, tuple)) else None
@@ -1287,6 +1300,14 @@ def _inspect_psd(source: Path) -> MediaInspectionResult:
                 is_primary=True, sort_order=0,
             )],
             tool_version="pillow-psd",
+        )
+    except Image.DecompressionBombError:
+        return MediaInspectionResult(
+            metadata={"media_status": "input_limit"},
+            capabilities={
+                "cataloging": "available", "metadata": "input_limit",
+                "preview": "input_limit", "native_export": "unsupported",
+            },
         )
     except _IMAGE_ERRORS as exc:
         return MediaInspectionResult(

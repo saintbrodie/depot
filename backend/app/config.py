@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     derivative_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     derivative_cache_max_mib: int = Field(default=512, ge=1, le=16384)
     derivative_max_input_mib: int = Field(default=512, ge=1, le=8192)
+    max_image_pixels: int = Field(default=200_000_000, ge=1_000_000, le=500_000_000)
 
     # Local and LAN semantic/vision inference
     semantic_provider: str = "none"

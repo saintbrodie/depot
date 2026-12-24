@@ -10,6 +10,7 @@ import re
 import stat
 import struct
 import time
+import warnings
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from collections.abc import Mapping
@@ -158,12 +159,11 @@ def _image_exif(image: Image.Image) -> dict[str, object]:
         return {}
 
 
-def _xmp_metadata(path: Path, max_input: int) -> dict[str, object]:
+def _xmp_metadata_from_stream(stream: BinaryIO, max_input: int) -> dict[str, object]:
     # The parser accepts UTF-8 XMP only. Reject DTD and entity declarations
     # before parsing and never follow links mentioned by sidecar content.
-    with path.open("rb") as stream:
-        limit = min(MAX_XMP_BYTES, max_input)
-        blob = stream.read(limit + 1)
+    limit = min(MAX_XMP_BYTES, max_input)
+    blob = stream.read(limit + 1)
     if len(blob) > limit:
         return {"metadata_status": "input_limit", "preview_status": "sidecar"}
     try:
@@ -194,6 +194,11 @@ def _xmp_metadata(path: Path, max_input: int) -> dict[str, object]:
     if len(originals) == 1:
         fields["original_filename"] = originals.pop()
     return {**fields, "metadata_status": "available", "preview_status": "sidecar"}
+
+
+def _xmp_metadata(path: Path, max_input: int) -> dict[str, object]:
+    with path.open("rb") as stream:
+        return _xmp_metadata_from_stream(stream, max_input)
 
 
 class _TiffMetadata:
@@ -313,19 +318,33 @@ def _uint(value) -> int:
     return value if isinstance(value, int) and value > 0 else 0
 
 
+def _effective_max_pixels(limits: ResourceLimits | None = None) -> int:
+    configured = get_settings().max_image_pixels
+    if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS != configured:
+        Image.MAX_IMAGE_PIXELS = configured
+    warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
+    if limits and limits.max_pixels:
+        return min(configured, limits.max_pixels)
+    return configured
+
+
 def _open_finished_photo(path: Path, extension: str) -> Image.Image:
+    _effective_max_pixels()
     return Image.open(path, formats=[IMAGE_FORMATS[extension]])
 
 
 def _within_pixels(image: Image.Image, limits: ResourceLimits) -> bool:
-    return 0 < image.width * image.height <= min(MAX_PHOTO_PIXELS, limits.max_pixels or MAX_PHOTO_PIXELS)
+    return 0 < image.width * image.height <= _effective_max_pixels(limits)
 
 
-def _photo_metadata(path: Path, extension: str, size: int, limits: ResourceLimits) -> dict[str, object]:
+def _photo_metadata_from_stream(
+    stream: BinaryIO, extension: str, size: int, limits: ResourceLimits,
+) -> dict[str, object]:
     max_input = min(MAX_PHOTO_BYTES, limits.max_input_bytes or MAX_PHOTO_BYTES)
     source, version = "Pillow EXIF", PILLOW_VERSION
+    stream.seek(0)
     if extension == "xmp":
-        fields = _xmp_metadata(path, max_input)
+        fields = _xmp_metadata_from_stream(stream, max_input)
         source, version = "XMP sidecar", "1"
     elif not get_settings().optional_decoders_enabled:
         return {"metadata_status": "decoder_unavailable", "preview_status": "decoder_unavailable", "provenance": {}}
@@ -334,19 +353,19 @@ def _photo_metadata(path: Path, extension: str, size: int, limits: ResourceLimit
     elif extension in RAW_FORMATS:
         source, version = "RAW TIFF metadata", "1"
         try:
-            with path.open("rb") as stream:
-                raw = _TiffMetadata(stream, size)
-                raw.inspect(extension)
-                fields = raw.fields()
-                fields["metadata_status"] = "available"
-                fields["preview_status"] = "decoder_unavailable"
-                if raw.preview_location() is not None:
-                    fields.update(preview_status="available", preview_origin="embedded")
+            raw = _TiffMetadata(stream, size)
+            raw.inspect(extension)
+            fields = raw.fields()
+            fields["metadata_status"] = "available"
+            fields["preview_status"] = "decoder_unavailable"
+            if raw.preview_location() is not None:
+                fields.update(preview_status="available", preview_origin="embedded")
         except (ValueError, struct.error):
             fields = {"metadata_status": "decoder_unavailable", "preview_status": "decoder_unavailable"}
     else:
         try:
-            with _open_finished_photo(path, extension) as image:
+            _effective_max_pixels(limits)
+            with Image.open(stream, formats=[IMAGE_FORMATS[extension]]) as image:
                 fields = _image_exif(image)
                 fields.update(
                     detected_format=image.format,
@@ -358,6 +377,8 @@ def _photo_metadata(path: Path, extension: str, size: int, limits: ResourceLimit
                     preview_status="available" if _within_pixels(image, limits) else "input_limit",
                     preview_origin="decoded",
                 )
+        except Image.DecompressionBombError:
+            fields = {"metadata_status": "input_limit", "preview_status": "input_limit"}
         except _IMAGE_ERRORS + (KeyError,):
             status = "decoder_unavailable" if IMAGE_FORMATS[extension] not in Image.OPEN else "invalid_or_unsupported"
             fields = {"metadata_status": status, "preview_status": status}
@@ -374,22 +395,36 @@ def _photo_metadata(path: Path, extension: str, size: int, limits: ResourceLimit
     return fields
 
 
-def _revision(path: Path, info: os.stat_result, extension: str, limits: ResourceLimits) -> str:
+def _photo_metadata(path: Path, extension: str, size: int, limits: ResourceLimits) -> dict[str, object]:
+    if extension != "xmp" and not get_settings().optional_decoders_enabled:
+        return {"metadata_status": "decoder_unavailable", "preview_status": "decoder_unavailable", "provenance": {}}
+    with path.open("rb") as stream:
+        return _photo_metadata_from_stream(stream, extension, size, limits)
+
+
+def _revision_from_stream(
+    stream: BinaryIO, info: os.stat_result, extension: str, limits: ResourceLimits,
+) -> str:
     digest = hashlib.sha256(f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}:".encode("ascii"))
     budget = limits.max_input_bytes or MAX_PHOTO_BYTES
-    with path.open("rb") as stream:
-        if extension == "xmp":
-            digest.update(stream.read(min(MAX_XMP_BYTES, budget)))
-        else:
-            # Use both ends for modest SMB traffic. The stat phase catches ordinary
-            # replacements and middle-only edits without reading whole RAW files.
-            window = min(FINGERPRINT_WINDOW, budget // 2)
-            if window > 0:
+    stream.seek(0)
+    if extension == "xmp":
+        digest.update(stream.read(min(MAX_XMP_BYTES, budget)))
+    else:
+        # Use both ends for modest SMB traffic. The stat phase catches ordinary
+        # replacements and middle-only edits without reading whole RAW files.
+        window = min(FINGERPRINT_WINDOW, budget // 2)
+        if window > 0:
+            digest.update(stream.read(window))
+            if info.st_size > window:
+                stream.seek(max(window, info.st_size - window))
                 digest.update(stream.read(window))
-                if info.st_size > window:
-                    stream.seek(max(window, info.st_size - window))
-                    digest.update(stream.read(window))
     return digest.hexdigest()
+
+
+def _revision(path: Path, info: os.stat_result, extension: str, limits: ResourceLimits) -> str:
+    with path.open("rb") as stream:
+        return _revision_from_stream(stream, info, extension, limits)
 
 
 def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -469,14 +504,26 @@ def render_photo_preview(
     return rendered.size
 
 
-def _photo_item(path: Path, relative: str, info: os.stat_result, limits: ResourceLimits) -> DiscoveredAsset | None:
+def _photo_item(
+    path: Path,
+    relative: str,
+    info: os.stat_result,
+    limits: ResourceLimits,
+    *,
+    stream: BinaryIO | None = None,
+) -> DiscoveredAsset | None:
     extension = _extension(path)
     if extension not in PHOTO_FORMATS:
         return None
     if not stat.S_ISREG(info.st_mode):
         return None
-    fingerprint = _revision(path, info, extension, limits)
-    fields = _photo_metadata(path, extension, info.st_size, limits)
+    if stream is not None:
+        fingerprint = _revision_from_stream(stream, info, extension, limits)
+        fields = _photo_metadata_from_stream(stream, extension, info.st_size, limits)
+    else:
+        with path.open("rb") as opened:
+            fingerprint = _revision_from_stream(opened, info, extension, limits)
+            fields = _photo_metadata_from_stream(opened, extension, info.st_size, limits)
     if _identity(path.lstat()) != _identity(info):
         raise OSError("Photography source changed during discovery")
     item = DiscoveredAsset(

@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -53,6 +53,7 @@ class LibraryCreateRequest(BaseModel):
     scan_schedule_cron: str | None = None
     scan_concurrency: int = Field(default=4, ge=1, le=16)
     discovery_config: dict[str, Any] = Field(default_factory=dict)
+    auto_scan: bool = False
 
 
 class LibraryUpdateRequest(BaseModel):
@@ -206,11 +207,25 @@ def browse_folders(
 
 def _visible_library(db: Session, library: Library, user: User, request: Request):
     data = serialize_library(library)
-    rows = db.execute(
-        select(Asset.library_id, Asset.relative_path, Asset.total_size_bytes)
-        .where(Asset.library_id == library.id, asset_access(user.id))
-    ).all()
-    data.update(asset_count=len(rows), total_size_bytes=deduplicated_storage_bytes(rows))
+    visible_count = int(
+        db.scalar(
+            select(func.count(Asset.id)).where(Asset.library_id == library.id, asset_access(user.id))
+        )
+        or 0
+    )
+    total_count = int(
+        db.scalar(select(func.count(Asset.id)).where(Asset.library_id == library.id)) or 0
+    )
+    if visible_count == 0:
+        data.update(asset_count=0, total_size_bytes=0)
+    elif visible_count == total_count and library.asset_count == total_count:
+        data.update(asset_count=library.asset_count, total_size_bytes=library.total_size_bytes)
+    else:
+        rows = db.execute(
+            select(Asset.library_id, Asset.relative_path, Asset.total_size_bytes)
+            .where(Asset.library_id == library.id, asset_access(user.id))
+        ).all()
+        data.update(asset_count=len(rows), total_size_bytes=deduplicated_storage_bytes(rows))
     expose = (
         request_token(request) is None and token_allows(request, Operation.DOWNLOAD)
         and db.scalar(select(library_access(library.id, user.id, Operation.DOWNLOAD)))
@@ -286,7 +301,17 @@ def create_library(
         details={"name": lib.name, "root_path": lib.root_path},
         ip_address=get_client_ip(request),
     )
-    return serialize_library(lib)
+    payload = serialize_library(lib)
+    if body.auto_scan and lib.enabled:
+        job = enqueue_job(
+            db,
+            "scan_library",
+            library_id=lib.id,
+            payload={"force": False, "compute_dir_sizes": False, "allow_empty_root": False},
+            created_by=admin.id,
+        )
+        payload["scan_job_id"] = job.id
+    return payload
 
 
 @router.patch("/{library_id}")
@@ -326,7 +351,106 @@ def update_library(
     db.commit()
     db.refresh(lib)
     log_audit(db, "library_update", "library", lib.id, user=admin, ip_address=get_client_ip(request))
-    return serialize_library(lib)
+    payload = serialize_library(lib)
+    if body.auto_scan and lib.enabled:
+        job = enqueue_job(
+            db,
+            "scan_library",
+            library_id=lib.id,
+            payload={"force": False, "compute_dir_sizes": False, "allow_empty_root": False},
+            created_by=admin.id,
+        )
+        payload["scan_job_id"] = job.id
+    return payload
+
+
+def _bulk_delete_library_sqlite_safe(db: Session, library_id: str) -> None:
+    """Delete a library and all dependent rows leaf-to-root in bulk SQL.
+
+    Avoids loading tens of thousands of ORM rows into Python and avoids O(N*M)
+    unindexed SQLite FK cascade scans (notably catalog_occurrences.version_id
+    when asset_versions are deleted before catalog_occurrences).
+    """
+    params = {"lid": library_id}
+    bind = db.get_bind()
+
+    # 1. Clean FTS5 index before deleting assets (avoid orphaned search hits).
+    if bind.dialect.name == "sqlite":
+        has_other_assets = db.scalar(
+            select(Asset.id).where(Asset.library_id != library_id).limit(1)
+        ) is not None
+        if not has_other_assets:
+            db.execute(text("DELETE FROM assets_fts"))
+        else:
+            db.execute(
+                text(
+                    "DELETE FROM assets_fts WHERE asset_id IN "
+                    "(SELECT id FROM assets WHERE library_id = :lid)"
+                ),
+                params,
+            )
+
+    # 2. Detach background jobs referencing this library or its assets.
+    db.execute(
+        text(
+            "UPDATE background_jobs SET asset_id = NULL "
+            "WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)"
+        ),
+        params,
+    )
+    db.execute(
+        text("UPDATE background_jobs SET library_id = NULL WHERE library_id = :lid"),
+        params,
+    )
+
+    # 3. Delete leaf tables first in reverse FK order so parent deletes trigger zero unindexed cascades.
+    statements = (
+        # Photography leaves
+        "DELETE FROM photo_links WHERE group_id IN (SELECT id FROM photo_groups WHERE library_id = :lid) "
+        "OR occurrence_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN (SELECT id FROM assets WHERE library_id = :lid)) "
+        "OR anchor_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN (SELECT id FROM assets WHERE library_id = :lid))",
+        "DELETE FROM photo_tags WHERE group_id IN (SELECT id FROM photo_groups WHERE library_id = :lid)",
+        "DELETE FROM photo_collections WHERE group_id IN (SELECT id FROM photo_groups WHERE library_id = :lid)",
+        "DELETE FROM photo_favorites WHERE group_id IN (SELECT id FROM photo_groups WHERE library_id = :lid)",
+        "DELETE FROM photo_groups WHERE library_id = :lid",
+        # Catalog graph leaves (delete occurrences BEFORE asset_versions!)
+        "DELETE FROM catalog_relationships WHERE parent_id IN (SELECT id FROM catalog_items WHERE library_id = :lid) "
+        "OR occurrence_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN (SELECT id FROM assets WHERE library_id = :lid))",
+        "DELETE FROM catalog_occurrences WHERE container_asset_id IN (SELECT id FROM assets WHERE library_id = :lid) "
+        "OR item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM catalog_applications WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM catalog_items WHERE library_id = :lid",
+        # AI & delivery leaves
+        "DELETE FROM ai_suggestions WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM ai_observations WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM catalog_vectors WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM asset_content_hashes WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM inference_jobs WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM zip_export_requests WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM folder_delivery_manifests WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        # Asset children (download_history before asset_versions to avoid version_id FK scan)
+        "DELETE FROM download_history WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM asset_notes WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM favorites WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM collection_assets WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM asset_tags WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM asset_embeddings WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM asset_file_manifests WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM asset_previews WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM asset_links WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        "DELETE FROM asset_versions WHERE asset_id IN (SELECT id FROM assets WHERE library_id = :lid)",
+        # Assets & library-scoped metadata
+        "DELETE FROM assets WHERE library_id = :lid",
+        "DELETE FROM library_relocation_logs WHERE library_id = :lid",
+        "DELETE FROM catalog_library_grants WHERE library_id = :lid",
+        "DELETE FROM catalog_library_policies WHERE library_id = :lid",
+        "DELETE FROM catalog_scan_coverage WHERE library_id = :lid",
+        "DELETE FROM ai_library_policies WHERE library_id = :lid",
+        "DELETE FROM libraries WHERE id = :lid",
+    )
+    for sql in statements:
+        db.execute(text(sql), params)
+    db.expire_all()
 
 
 @router.delete("/{library_id}")
@@ -340,7 +464,7 @@ def delete_library(
     if lib is None:
         raise HTTPException(status_code=404, detail="Library not found")
     name = lib.name
-    db.delete(lib)
+    _bulk_delete_library_sqlite_safe(db, library_id)
     db.commit()
     log_audit(
         db,
