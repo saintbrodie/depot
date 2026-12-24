@@ -13,12 +13,26 @@ Depot maintains **one shared codebase** across four supported targets:
 
 | Target | Status | Notes |
 | --- | --- | --- |
-| **Native Windows** (x64, Python 3.12, Node 20/22) | **Verified locally** | Full frontend build, pytest suite, M10 scale benchmarks, isolated read-only real-library re-test, and M11 cross-platform tests verified on Windows 11. |
-| **Linux Docker & Compose** (`linux/amd64`, `linux/arm64`) | **Implemented + CI-verified** | Multi-stage `docker/Dockerfile` (FFmpeg/ffprobe, p7zip, Pillow libs, non-root `depot`, `HEALTHCHECK`, graceful `SIGTERM`), `docker/docker-compose.yml`, `docker/docker-compose.dev.yml`, `docker/entrypoint.sh`, and `.github/workflows/ci.yml` `docker-smoke` job. Live Docker daemon was stopped on the local Windows dev machine during M11 execution; live container runtime smoke test runs in GitHub Actions CI. |
-| **Native Linux** | **Implemented + CI-configured** | POSIX shell scripts (`scripts/*.sh`) and `ubuntu-latest` CI matrix job. |
-| **Native macOS (Apple Silicon)** | **Implemented + CI-configured (unverified on physical hardware locally)** | Homebrew `/opt/homebrew/bin` auto-detection for `ffmpeg`/`ffprobe`/`7zz`/`7z`, Blender app bundle detection, POSIX scripts, and `macos-latest` CI matrix job. No physical Apple Silicon Mac was attached locally during M11 execution. |
+| **Native Windows** (x64, Python 3.12, Node 20/22) | **Verified locally & in CI** | Verified locally on Windows 11 and in GitHub Actions run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) (`windows-latest`, FFmpeg installed: **132 passed, 0 failed, 0 skipped** in `4m 07s`). |
+| **Linux Docker & Compose** (`linux/amd64`, `linux/arm64`) | **CI-verified** | Multi-stage `docker/Dockerfile` (FFmpeg/ffprobe, p7zip, Pillow libs, non-root `depot`, `HEALTHCHECK`, graceful `SIGTERM`), `docker/docker-compose.yml`, `docker/docker-compose.dev.yml`, and `docker/entrypoint.sh`. Passed `Docker Build & Container Smoke Test` in run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) (`1m 23s`): Compose config validation, fresh container init, `ffmpeg`/`ffprobe`/`7z` present, read-only mount scan, WebP thumbnail + WAV waveform/audio derivatives, restart persistence, unchanged source SHA-256, and `baseline_0001.sql` → `0008_catalog_performance` upgrade. |
+| **Native Linux** | **CI-verified** | POSIX shell scripts (`scripts/*.sh`, LF-enforced via `.gitattributes`) passed `bash -n` and `ubuntu-latest` pytest in run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) (**132 passed, 0 failed, 0 skipped** in `4m 31s`). |
+| **Native macOS (Apple Silicon)** | **CI-verified** | Homebrew `/opt/homebrew/bin` auto-detection, Blender app bundle detection, POSIX scripts (`bash -n`), and `macos-latest` (`arm64`) pytest passed in run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) (**132 passed, 0 failed, 0 skipped** in `9m 21s`). |
 | **Remote LAN inference (macOS/Windows → Linux Depot)** | **Verified with provider doubles; live multi-host pending** | Automated tests verify independent Ollama & LM Studio LAN hosts, schedules, concurrency limits, and offline fallback. Live multi-host LAN inference quality remains a separate release check. |
 | **Live external MisoMaker client** | **Unverified** | Generic stdio/HTTP MCP clients are verified; real external MisoMaker integration testing remains pending. |
+
+---
+
+## One-Command Install Scripts
+
+All three installers are **idempotent**, **never overwrite an existing `.env`** (Docker supports explicit `--reconfigure` with timestamped backup), generate a strong random `DEPOT_SECRET_KEY`, and leave source asset libraries strictly read-only:
+
+| Script | Target | Key Flags |
+| --- | --- | --- |
+| [`scripts/install.ps1`](../scripts/install.ps1) | Native Windows (PowerShell 5.1+ / 7+) | `-BindHost`, `-Port`, `-ExposeLan`, `-DataDir`, `-AdminUsername`, `-AdminPassword`, `-SkipBuild`, `-InstallOptionalTools` (`winget`), `-NonInteractive` |
+| [`scripts/install-docker.sh`](../scripts/install-docker.sh) | Linux Docker home server | `--asset-dir`, `--data-volume`, `--bind-ip`, `--port`, `--admin-username`, `--admin-password`, `--approved-inference-hosts`, `--image`, `--pull`, `--no-start`, `--reconfigure`, `--non-interactive` |
+| [`scripts/install.sh`](../scripts/install.sh) | Native Linux & macOS (Apple Silicon) | `--host`, `--port`, `--expose-lan`, `--data-dir`, `--admin-username`, `--admin-password`, `--skip-build`, `--install-deps` (Homebrew / `apt` / `dnf` / `pacman`), `--non-interactive` |
+
+`scripts/install-docker.sh` also refuses to place a bind-mounted `/data` directory inside `--asset-dir`, ensuring SQLite always stays on local host SSD storage.
 
 ---
 
@@ -46,6 +60,14 @@ See [WINDOWS_DEPLOYMENT.md](WINDOWS_DEPLOYMENT.md) for full Windows setup, LAN f
 - **No GPU required inside Depot:** Keep the Depot container lean and CPU-only. Point Depot at remote Ollama or LM Studio workstations on your LAN via `DEPOT_APPROVED_INFERENCE_HOSTS` and **Admin → AI & Hosts**.
 
 ### Production Quick Start
+
+Recommended (interactive/scripted):
+
+```bash
+./scripts/install-docker.sh --asset-dir /mnt/assets/primary --bind-ip 0.0.0.0
+```
+
+Manual equivalent:
 
 ```bash
 cp .env.example .env

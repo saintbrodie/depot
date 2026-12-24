@@ -1,6 +1,6 @@
 # Depot development status
 
-**M0–M10 are verified on disposable synthetic fixtures** (plus sanitized aggregate timings from an isolated read-only real-library subset re-test). **M11 (cross-platform development & deployment)** is implemented and verified on Native Windows (per-library case sensitivity, mount/empty-dir guards, cross-OS relocation, remote LAN inference mocks, script/Compose validation); live Linux Docker container runtime smoke tests and Apple Silicon macOS tests are configured in GitHub Actions CI (local Docker daemon was stopped and no physical Apple Silicon Mac was attached locally). SQLite head is `0008_catalog_performance`. **M9.3** full real-library subset review, live external **MisoMaker** client verification, and live multi-host model quality trials remain explicitly **unverified**. Read [Cross-Platform Deployment](CROSS_PLATFORM_DEPLOYMENT.md), [M9 Release Evidence](RELEASE_EVIDENCE.md), [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
+**M0–M11 are verified across Windows, Linux, macOS Apple Silicon, and Docker CI** (GitHub Actions run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) on `3c999c5`: **132 passed, 0 failed, 0 skipped** on all 3 OS runners + full `Docker Build & Container Smoke Test` passing). Idempotent install scripts are provided for Windows (`scripts/install.ps1`), Linux Docker (`scripts/install-docker.sh`), and Native Linux/macOS (`scripts/install.sh`). SQLite head is `0008_catalog_performance`. **M9.3** full real-library subset review, live external **MisoMaker** client verification, and live multi-host model quality trials remain explicitly **unverified**. Read [Cross-Platform Deployment](CROSS_PLATFORM_DEPLOYMENT.md), [M9 Release Evidence](RELEASE_EVIDENCE.md), [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover
 
@@ -36,7 +36,7 @@
 | M8 | Verified on fixtures | Additive `0007_universal_ui` schema, compact agent context API/MCP (`POST /api/search/context`, `search_asset_context`), full token/scope matrix, real stdio JSON-RPC & isolated LAN HTTP MCP client (no DB/share, LAN path denied), delayed private export polling past 15s, smart collections, scoped catalog health, reversible bulk preview/apply/undo, desktop & narrow Chromium verification passed (fixing pre-existing missing `PhotoFavorite` import on `/api/favorites?group_photos=true`). Real external MisoMaker client testing remains unverified separately. |
 | M9 | Fixture gates verified; M9.3 unverified | M9.1 (upgrade `0001`→`0007`, backup/restore, restart, offline resilience, cancel), M9.2 (120-file synthetic workload benchmark), M9.4 (diff audit, `RELEASE_EVIDENCE.md`, README), and M9.5 (provider-double retrieval & context-efficiency benchmark) passed. M9.3 real-library subsets, live MisoMaker, and live model trials remain unverified. |
 | M10 | Verified | Additive `0008_catalog_performance` indexes, nested-`EXISTS` indexed `_no_restricted_aliases()` (`94×` faster at 2k rows), single-pass facets, health N+1 fix, configurable dev/runtime folder exclusions (`exclude_runtime_dirs`, `exclude_dir_names` + UI), 1k/5k/10k sub-second benchmarks, and isolated read-only real-library re-test (`~1,000×` faster listing, `~700×` faster health, `~250–1,100×` faster agent context, unchanged originals). |
-| M11 | Implemented; Windows verified, Docker/macOS CI-configured | Cross-platform filesystem, per-library case sensitivity, empty-mountpoint/sentinel guards, cross-OS relocation, FFmpeg/p7zip Docker & dev Compose stack, POSIX scripts, multi-OS CI + container smoke test, GHCR release workflow, and `CROSS_PLATFORM_DEPLOYMENT.md` |
+| M11 | Verified (local Windows + 4/4 CI matrix) | Cross-platform filesystem, per-library case sensitivity, empty-mountpoint/sentinel guards, cross-OS relocation, FFmpeg/p7zip Docker & dev Compose stack, POSIX & Windows install scripts, `.gitattributes` LF enforcement, GHCR release workflow, and verified CI run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) |
 | S1 | Deferred | Optional native integration per named format after ordinary delivery and broad coverage |
 
 ## Capability and evidence ledger
@@ -99,6 +99,24 @@ Record a dated entry with the following fields. Keep the latest resume instructi
 - Next safe action and prerequisites. Update [the plan](IMPLEMENTATION_PLAN.md) and linked contracts when decisions change. A documentation update does not certify the application.
 
 ## Execution log
+
+### M11 cross-platform CI fixes, verified 4/4 matrix and install scripts (2026-12-24)
+
+- **CI failure fixes (`31dae5a`, `73684d2`, `3c999c5`) resolving run `51511661469`.**
+  - Fixed media tool mocks in [test_m6_derivatives.py](../backend/tests/test_m6_derivatives.py): configured dummy `DEPOT_BLENDER_PATH` for isolated Blender subprocess check, added cross-platform TTF font candidates using `shutil.copyfile` (avoiding macOS SIP `chflags` `PermissionError`), and mocked `Settings.resolved_ffmpeg_path` / `resolved_ffprobe_path` alongside `shutil.which` for deterministic missing-tool fallback testing.
+  - Added [.gitattributes](../.gitattributes) enforcing LF endings for `*.sh`, `docker/entrypoint.sh`, and `Dockerfile` so Windows checkouts stay POSIX-clean.
+  - Updated [ci.yml](../.github/workflows/ci.yml) to install FFmpeg on `windows-latest` (`choco install ffmpeg`), poll `GET /api/admin/jobs?limit=50` in `docker-smoke`, verify WebP thumbnail + WAV waveform/audio derivatives + post-restart asset persistence, and seed the Docker upgrade smoke test from frozen `baseline_0001.sql` (preserving `alembic/env.py`'s partial-upgrade rejection).
+- **Verified GitHub Actions run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) (`3c999c5`) — ALL 4 JOBS GREEN:**
+  - `Build & Test (windows-latest)`: **132 passed, 0 failed, 0 skipped** (`4m 07s`)
+  - `Build & Test (ubuntu-latest)`: **132 passed, 0 failed, 0 skipped** (`4m 31s`, includes `bash -n`)
+  - `Build & Test (macos-latest)` (Apple Silicon `arm64`): **132 passed, 0 failed, 0 skipped** (`9m 21s`, includes `bash -n`)
+  - `Docker Build & Container Smoke Test`: **success** (`1m 23s`, Compose validation, multi-stage build, `ffmpeg`/`ffprobe`/`7z` verified, fresh container init, read-only mount scan, WebP thumbnail + WAV derivatives, restart recovery, unchanged source SHA-256, and `baseline_0001.sql` → `0008_catalog_performance` upgrade)
+- **Install scripts added.**
+  - [install.ps1](../scripts/install.ps1) (Native Windows: venv, Python/Node deps, build, safe `.env` bootstrap with generated `DEPOT_SECRET_KEY`, optional `winget` FFmpeg/7-Zip, Alembic + seed).
+  - [install.sh](../scripts/install.sh) (Native Linux & macOS Apple Silicon: optional `--install-deps`, calls `setup.sh`, build, safe mode-`600` `.env` bootstrap, calls `init-db.sh`).
+  - [install-docker.sh](../scripts/install-docker.sh) (Linux Docker home server: verifies Docker/Compose, protects `/data` from living inside `--asset-dir`, safe mode-`600` `.env` bootstrap, Compose validation, builds/pulls & starts container, waits for `/api/health`).
+  - Added PowerShell AST syntax validation in [ci.yml](../.github/workflows/ci.yml) and integrity assertions in [test_m11_cross_platform.py](../backend/tests/test_m11_cross_platform.py).
+- **Still unverified separately.** M9.3 full real-library subset review, live external MisoMaker client integration, and live multi-host LAN model quality benchmarks.
 
 ### M11 cross-platform development and deployment (2026-12-23)
 

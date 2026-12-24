@@ -77,6 +77,23 @@ jobs:
         if: runner.os != 'Windows'
         run: bash -n docker/entrypoint.sh scripts/*.sh
 
+      - name: Validate PowerShell scripts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem scripts/*.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              Write-Host "Syntax errors in $($_.Name):"
+              $errors | ForEach-Object { Write-Host "  $_" }
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
   docker-smoke:
     name: Docker Build & Container Smoke Test
     runs-on: ubuntu-latest

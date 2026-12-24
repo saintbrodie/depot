@@ -46,23 +46,13 @@ Depot turns disorganized, read-only creative asset libraries (Unreal Engine pack
 ```powershell
 git clone https://github.com/saintbrodie/depot.git depot
 cd depot
-Copy-Item .env.example .env
+.\scripts\install.ps1
 
-# Create virtualenv and install backend dependencies
-python -m venv backend\.venv
-backend\.venv\Scripts\pip install -r backend\requirements.txt
-
-# Install frontend dependencies
-Push-Location frontend
-npm ci
-Pop-Location
-
-# Initialize database (Alembic + seed categories, settings, admin account)
-.\scripts\init-db.ps1
-
-# Build frontend & start production server at http://127.0.0.1:8000
-.\scripts\start-prod.ps1 -RebuildFrontend
+# Start production server at http://127.0.0.1:8000
+.\scripts\start-prod.ps1
 ```
+
+Pass `-ExposeLan`, `-Port 8000`, or `-InstallOptionalTools` (installs FFmpeg / 7-Zip via `winget`) to `.\scripts\install.ps1` as needed. It preserves any existing `.env`, generates a strong `DEPOT_SECRET_KEY`, builds the frontend, applies Alembic migrations, and seeds defaults.
 
 Pass `-ExposeLan` to `.\scripts\start-prod.ps1` (or open **Admin → Network & LAN** to toggle **Enable LAN Access** and configure the HTTP port live) to expose Depot on `0.0.0.0`. On Windows, run `.\scripts\allow-lan-firewall.ps1` in an elevated PowerShell prompt if LAN clients cannot reach the configured port (default `8000`).
 
@@ -74,12 +64,20 @@ For local development (FastAPI auto-reload + Vite HMR):
 
 ### Docker & Cross-Platform (Linux, macOS Apple Silicon, Windows)
 
+**Linux Docker home server (recommended server target):**
+
 ```bash
-cp .env.example .env
-DEPOT_ASSET_PRIMARY_PATH=/path/to/your/assets docker compose -f docker/docker-compose.yml up -d --build
+./scripts/install-docker.sh --asset-dir /path/to/your/assets --bind-ip 0.0.0.0
 ```
 
-The asset directory is mounted strictly read-only (`:ro`) while `/data` stays on local host SSD storage. See [Cross-Platform Development & Deployment](docs/CROSS_PLATFORM_DEPLOYMENT.md) for Linux Docker/Compose, optional dev hot-reload Compose (`docker/docker-compose.dev.yml`), Native Linux & macOS Apple Silicon scripts (`scripts/*.sh`), NAS mount safeguards, and remote LAN inference.
+**Native Linux / macOS (including Apple Silicon):**
+
+```bash
+./scripts/install.sh --install-deps
+./scripts/start-prod.sh
+```
+
+The asset directory is mounted strictly read-only (`:ro`) while `/data` stays on local host SSD storage. See [Cross-Platform Development & Deployment](docs/CROSS_PLATFORM_DEPLOYMENT.md) for install script flags, optional dev hot-reload Compose (`docker/docker-compose.dev.yml`), NAS mount safeguards, remote LAN inference, and verified multi-OS CI results.
 
 ### First Login & Connecting Your Library
 

@@ -447,6 +447,8 @@ def test_m11_docker_scripts_and_ci_artifacts_integrity():
     expected_scripts = [
         PROJECT_ROOT / "docker" / "entrypoint.sh",
         PROJECT_ROOT / "scripts" / "setup.sh",
+        PROJECT_ROOT / "scripts" / "install.sh",
+        PROJECT_ROOT / "scripts" / "install-docker.sh",
         PROJECT_ROOT / "scripts" / "init-db.sh",
         PROJECT_ROOT / "scripts" / "dev.sh",
         PROJECT_ROOT / "scripts" / "start-prod.sh",
@@ -481,6 +483,10 @@ def test_m11_docker_scripts_and_ci_artifacts_integrity():
     rel_yml = (PROJECT_ROOT / ".github" / "workflows" / "release-container.yml").read_text(encoding="utf-8")
     assert "ghcr.io" in rel_yml and "linux/amd64,linux/arm64" in rel_yml
 
+    install_ps1 = (PROJECT_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    for token in ("alembic upgrade head", ".env.example", "DEPOT_SECRET_KEY", "requirements.txt"):
+        assert token in install_ps1, f"Missing {token!r} in scripts/install.ps1"
+
     # Guard against accidental hardcoded secrets or private Windows UNC paths in deployment artifacts.
     forbidden = re.compile(r"(\\\\[a-zA-Z0-9._-]+\\!Assets|X:\\!Assets|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,})")
     for rel in (
@@ -490,5 +496,8 @@ def test_m11_docker_scripts_and_ci_artifacts_integrity():
         ".github/workflows/ci.yml",
         ".github/workflows/release-container.yml",
         ".env.example",
+        "scripts/install.ps1",
+        "scripts/install.sh",
+        "scripts/install-docker.sh",
     ):
         assert not forbidden.search((PROJECT_ROOT / rel).read_text(encoding="utf-8")), f"Forbidden pattern in {rel}"
