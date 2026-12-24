@@ -274,8 +274,13 @@ def test_m62_models_textures_hdri_fonts_and_blender_isolation(app_client, tmp_pa
         img.save(root / "Oak_Normal.tga", format="TGA")
     (root / "Toy.blend").write_bytes(b"BLENDER-v300fixture")
 
-    sys_font = Path(r"C:\Windows\Fonts\arial.ttf")
-    has_font = sys_font.is_file()
+    font_candidates = (
+        Path(r"C:\Windows\Fonts\arial.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+    )
+    sys_font = next((p for p in font_candidates if p.is_file()), None)
+    has_font = sys_font is not None
     if has_font:
         shutil.copy2(sys_font, root / "Sample.ttf")
     before = _snapshot(root)
@@ -339,6 +344,9 @@ def test_m62_models_textures_hdri_fonts_and_blender_isolation(app_client, tmp_pa
         def kill(self):
             pass
 
+    fake_blender = tmp_path / "blender-fake"
+    fake_blender.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DEPOT_BLENDER_PATH", str(fake_blender))
     monkeypatch.setenv("DEPOT_BLENDER_RENDER_ENABLED", "true")
     monkeypatch.setenv("BLENDER_USER_SCRIPTS", "C:\\unsafe\\scripts")
     monkeypatch.setattr(media_inspectors.subprocess, "Popen", _FakeProc)
@@ -352,6 +360,7 @@ def test_m62_models_textures_hdri_fonts_and_blender_isolation(app_client, tmp_pa
         assert "BLENDER_USER_SCRIPTS" not in captured["env"]
     finally:
         monkeypatch.setenv("DEPOT_BLENDER_RENDER_ENABLED", "false")
+        monkeypatch.delenv("DEPOT_BLENDER_PATH", raising=False)
         get_settings.cache_clear()
 
     assert _snapshot(root) == before
@@ -378,6 +387,8 @@ def test_m63_worker_safety_fallback_quota_and_missing_cache(app_client, tmp_path
     from app import config as app_config
 
     monkeypatch.setattr(app_config.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(app_config.Settings, "resolved_ffmpeg_path", property(lambda _self: None))
+    monkeypatch.setattr(app_config.Settings, "resolved_ffprobe_path", property(lambda _self: None))
     monkeypatch.setenv("DEPOT_FFMPEG_PATH", "")
     monkeypatch.setenv("DEPOT_FFPROBE_PATH", "")
     get_settings.cache_clear()

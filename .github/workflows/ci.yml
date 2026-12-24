@@ -33,6 +33,13 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ffmpeg sevenzip
 
+      - name: Install media tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install ffmpeg -y --no-progress
+          ffmpeg -version
+          ffprobe -version
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -158,6 +165,21 @@ jobs:
               with opener.open(r, timeout=15) as resp:
                   return json.loads(resp.read().decode())
 
+          def fetch_raw(path):
+              r = urllib.request.Request(f"http://127.0.0.1:8000{path}", method="GET")
+              with opener.open(r, timeout=15) as resp:
+                  return resp.status, dict(resp.headers.items()), resp.read()
+
+          def wait_job(job_id):
+              for _ in range(60):
+                  jobs = req("GET", "/api/admin/jobs?limit=50")["items"]
+                  match = next((j for j in jobs if j["id"] == job_id), None)
+                  if match and match["status"] in ("completed", "failed", "cancelled"):
+                      assert match["status"] == "completed", match
+                      return match
+                  time.sleep(0.5)
+              raise RuntimeError(f"Job timed out: {job_id}")
+
           req("POST", "/api/auth/login", {"username": "admin", "password": "ci-smoke-admin-pw"})
           lib = req("POST", "/api/libraries", {
               "name": "CI Test Library",
@@ -165,22 +187,27 @@ jobs:
               "root_path": "/assets/test",
           })
           scan = req("POST", f"/api/libraries/{lib['id']}/scan", {"compute_dir_sizes": False})
-          for _ in range(30):
-              job = req("GET", f"/api/jobs/{scan['job_id']}")
-              if job["status"] in ("completed", "failed"):
-                  assert job["status"] == "completed", job
-                  break
-              time.sleep(0.5)
-          else:
-              raise RuntimeError("Scan job timed out")
+          wait_job(scan["job_id"])
 
           assets = req("GET", "/api/assets")
           assert assets["total"] == 3, assets
-          # Ensure preview generation runs for at least the image asset
-          for item in assets["items"]:
-              if item["original_name"] == "sample.png":
-                  req("POST", f"/api/assets/{item['id']}/derivatives", {})
-                  break
+          by_name = {item["original_name"]: item for item in assets["items"]}
+
+          # Ensure sample.png has a generated WebP preview thumbnail
+          png_detail = req("GET", f"/api/assets/{by_name['sample.png']['id']}")
+          assert png_detail["previews"], png_detail
+          status, headers, body = fetch_raw(png_detail["previews"][0]["url"])
+          assert status == 200 and headers.get("content-type", headers.get("Content-Type", "")) == "image/webp" and body
+
+          # Trigger derivative generation for tone.wav and verify waveform + audio outputs
+          deriv = req("POST", f"/api/assets/{by_name['tone.wav']['id']}/derivatives", {})
+          wait_job(deriv["job_id"])
+          wav_detail = req("GET", f"/api/assets/{by_name['tone.wav']['id']}")
+          origins = {p["origin"]: p for p in wav_detail["previews"]}
+          assert {"derivative_waveform", "derivative_audio"} <= set(origins), origins
+          for key in ("derivative_waveform", "derivative_audio"):
+              st, _, raw = fetch_raw(origins[key]["url"])
+              assert st == 200 and len(raw) > 0, (key, st)
           PYEOF
 
           # Restart container and verify state persists
@@ -192,7 +219,22 @@ jobs:
             fi
             sleep 1
           done
-          docker exec depot-smoke alembic current | grep -q "0008_catalog_performance"
+          curl -sf http://127.0.0.1:8000/api/health | grep -q '"status":"ok"'
+          python3 - <<'PYEOF'
+          import json, urllib.request, http.cookiejar
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+          def req(method, path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              headers = {"Content-Type": "application/json"} if body is not None else {}
+              r = urllib.request.Request(f"http://127.0.0.1:8000{path}", data=data, headers=headers, method=method)
+              with opener.open(r, timeout=15) as resp:
+                  return json.loads(resp.read().decode())
+          req("POST", "/api/auth/login", {"username": "admin", "password": "ci-smoke-admin-pw"})
+          assets = req("GET", "/api/assets")
+          assert assets["total"] == 3, assets
+          PYEOF
+          docker exec depot-smoke python -m alembic current | grep -q "0008_catalog_performance"
 
           # Verify source files were never modified
           sha256sum -c "${WORK_DIR}/before.sha256"
@@ -227,5 +269,6 @@ jobs:
             fi
             sleep 1
           done
-          docker exec depot-upgrade-smoke alembic current | grep -q "0008_catalog_performance"
+          curl -sf http://127.0.0.1:8001/api/health | grep -q '"status":"ok"'
+          docker exec depot-upgrade-smoke python -m alembic current | grep -q "0008_catalog_performance"
           docker rm -f depot-upgrade-smoke
