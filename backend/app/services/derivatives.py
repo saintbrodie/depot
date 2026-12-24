@@ -9,6 +9,8 @@ import os
 import shutil
 import tempfile
 import threading
+import time
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -282,20 +284,23 @@ def generate_library_derivatives(
     include_video_proxy: bool | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancelled: Callable[[], bool] = lambda: False,
+    details_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Generate derivatives for eligible available assets in one library."""
-    asset_ids = list(db.scalars(
-        select(Asset.id)
+    rows = list(db.execute(
+        select(Asset.id, Asset.relative_path)
         .where(Asset.library_id == library_id, Asset.availability_status == "available")
         .order_by(Asset.relative_path)
     ).all())
-    total = len(asset_ids)
+    total = len(rows)
     counts = {"status": "completed", "total": total, "completed": 0, "unsupported": 0, "failed": 0, "stale": 0}
     if total == 0:
         if progress_cb:
             progress_cb(0, 0, "No eligible assets")
         return counts
-    for idx, aid in enumerate(asset_ids, start=1):
+    started = time.monotonic()
+    recent_items: deque[str] = deque(maxlen=8)
+    for idx, (aid, rel_path) in enumerate(rows, start=1):
         if cancelled():
             counts["status"] = "cancelled"
             return counts
@@ -314,6 +319,26 @@ def generate_library_derivatives(
             counts["stale"] += 1
         else:
             counts["failed"] += 1
+        clean_path = (rel_path or "")[:180]
+        if clean_path:
+            recent_items.append(clean_path[:140])
+        elapsed = max(0.01, time.monotonic() - started)
+        rate = round(idx / elapsed, 1)
+        eta = int(round((total - idx) / rate)) if rate > 0 and idx < total else 0
+        if details_cb:
+            details_cb({
+                "phase": "derivatives",
+                "phase_label": "Generating previews",
+                "current_path": clean_path,
+                "completed": counts["completed"],
+                "unsupported": counts["unsupported"],
+                "failed": counts["failed"],
+                "rate_per_sec": rate,
+                "rate_unit": "assets/s",
+                "eta_seconds": eta,
+                "recent_items": list(reversed(recent_items)),
+            })
         if progress_cb:
-            progress_cb(idx, total, f"Processed {idx}/{total} assets")
+            label = clean_path.rsplit("/", 1)[-1][:48] if clean_path else aid
+            progress_cb(idx, total, f"Previews {idx:,}/{total:,} — {label}")
     return counts

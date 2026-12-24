@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from collections import deque
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -350,12 +352,15 @@ def scan_library(
     cancelled: Callable[[], bool] = lambda: False,
     limits: ResourceLimits | None = None,
     allow_empty_root: bool = False,
+    details_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Perform an incremental, offline-safe, non-destructive scan of a library."""
     library = db.get(Library, library_id)
     if library is None:
         raise ValueError(f"Library not found: {library_id}")
 
+    if details_cb:
+        details_cb({"phase": "checking", "phase_label": "Checking storage"})
     if progress_cb:
         progress_cb(0, 0, "Checking read-only storage health")
 
@@ -435,11 +440,44 @@ def scan_library(
         override["compute_dir_sizes"] = settings.compute_dir_sizes
     override.setdefault("dir_size_timeout_sec", settings.dir_size_timeout_sec)
 
+    if details_cb:
+        details_cb({
+            "phase": "discovering",
+            "phase_label": "Discovering files",
+            "current_path": "",
+            "dirs_scanned": 0,
+            "entries_scanned": 0,
+            "assets_found": 0,
+            "excluded_count": 0,
+            "recent_items": [],
+        })
     if progress_cb:
         progress_cb(0, 0, f"Discovering assets under {library.root_path}")
 
+    def _on_discovery_progress(details: dict[str, Any]) -> None:
+        if details_cb:
+            details_cb(details)
+        if progress_cb:
+            found = int(details.get("assets_found") or 0)
+            dirs_count = int(details.get("dirs_scanned") or 0)
+            entries_count = int(details.get("entries_scanned") or 0)
+            cur_path = str(details.get("current_path") or "")
+            stage = f"Discovering · {found:,} assets found ({dirs_count:,} folders, {entries_count:,} items)"
+            if cur_path:
+                tail = "/".join(cur_path.split("/")[-2:])
+                if len(tail) > 55:
+                    tail = "…" + tail[-54:]
+                stage = f"{stage} — {tail}"
+            progress_cb(0, 0, stage)
+
     result = observe_library(
-        library, DiscoveryRequest(limits=limits or ResourceLimits(), cancelled=cancelled), options=override,
+        library,
+        DiscoveryRequest(
+            limits=limits or ResourceLimits(),
+            cancelled=cancelled,
+            on_progress=_on_discovery_progress if (details_cb or progress_cb) else None,
+        ),
+        options=override,
     )
     discovered, warnings, coverage = result.assets, list(result.warnings), result.coverage
     total = len(discovered)
@@ -449,6 +487,9 @@ def scan_library(
     updated = 0
     skipped = 0
     seen_rel_paths: set[str] = set()
+    index_started = time.monotonic()
+    last_index_report = 0.0
+    recent_indexed: deque[str] = deque(maxlen=8)
 
     # Commit positive observations first. No version reconciliation runs during this pass.
     if coverage.status == ScanStatus.CANCELLED:
@@ -468,11 +509,31 @@ def scan_library(
             updated += 1
         else:
             skipped += 1
+        recent_indexed.append(disc.relative_path[:140])
 
-        if idx % 20 == 0 or idx == total:
+        now = time.monotonic()
+        if idx == 1 or idx % 20 == 0 or idx == total or (now - last_index_report >= 0.6):
+            last_index_report = now
+            elapsed = max(0.01, now - index_started)
+            rate = round(idx / elapsed, 1)
+            eta = int(round((total - idx) / rate)) if rate > 0 and idx < total else 0
+            if details_cb:
+                details_cb({
+                    "phase": "indexing",
+                    "phase_label": "Indexing assets",
+                    "current_path": disc.relative_path[:180],
+                    "assets_found": total,
+                    "added": added,
+                    "updated": updated,
+                    "skipped": skipped,
+                    "rate_per_sec": rate,
+                    "rate_unit": "assets/s",
+                    "eta_seconds": eta,
+                    "recent_items": list(reversed(recent_indexed)),
+                })
             db.commit()
             if progress_cb:
-                progress_cb(idx, total, f"Indexed {idx}/{total} assets ({added} new, {updated} updated)")
+                progress_cb(idx, total, f"Indexing {idx:,}/{total:,} ({added:,} new, {updated:,} updated)")
 
     if cancelled():
         coverage = replace(coverage, status=ScanStatus.CANCELLED)
@@ -483,6 +544,20 @@ def scan_library(
     # Only complete coverage can mark an unseen version or asset missing.
     marked_missing = 0
     all_lib_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
+    if (total > 0 or all_lib_assets) and not cancelled():
+        if details_cb:
+            details_cb({
+                "phase": "reconciling",
+                "phase_label": "Checking removed files",
+                "assets_found": total,
+                "added": added,
+                "updated": updated,
+                "skipped": skipped,
+                "eta_seconds": None,
+                "recent_items": list(reversed(recent_indexed)),
+            })
+        if progress_cb:
+            progress_cb(total, total, "Checking for removed or moved files")
     by_path = {disc.relative_path: disc for disc in discovered}
     confirmed_absent: set[str] = set()
     for a in all_lib_assets:
@@ -507,6 +582,21 @@ def scan_library(
         elif a.relative_path in seen_rel_paths:
             _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
 
+    if coverage.can_reconcile and library.library_type in {"automatic", "photography", "mixed"} and (total > 0 or all_lib_assets):
+        if details_cb:
+            details_cb({
+                "phase": "grouping",
+                "phase_label": "Grouping assets",
+                "assets_found": total,
+                "added": added,
+                "updated": updated,
+                "skipped": skipped,
+                "eta_seconds": None,
+                "recent_items": list(reversed(recent_indexed)),
+            })
+        if progress_cb:
+            progress_cb(total, total, "Grouping related assets")
+
     if coverage.can_reconcile and library.library_type == "automatic":
         from app.services.automatic_discovery import AutomaticDiscoveryHandler
 
@@ -518,6 +608,20 @@ def scan_library(
         sync_photo_groups(db, library, group.relationships, coverage)
 
     # Recompute rollup stats without double-counting nested packages and members
+    if (total > 0 or all_lib_assets) and not cancelled():
+        if details_cb:
+            details_cb({
+                "phase": "finalizing",
+                "phase_label": "Finalizing",
+                "assets_found": total,
+                "added": added,
+                "updated": updated,
+                "skipped": skipped,
+                "eta_seconds": None,
+                "recent_items": list(reversed(recent_indexed)),
+            })
+        if progress_cb:
+            progress_cb(total, total, "Updating library statistics")
     if coverage.can_reconcile:
         library.last_scan_at = _utcnow()
     library_rows = db.execute(

@@ -26,6 +26,7 @@ import { Link } from 'react-router-dom';
 import { api, formatBytes, formatRelativeTime } from '../api';
 import { useAuth } from '../AuthContext';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
+import { formatJobHeadlineMetric, getJobElapsedSeconds, useLiveTick } from '../components/JobProgress';
 import { ConfirmDialog, Modal } from '../components/Modal';
 import DiscoveryPolicyDialog from '../components/DiscoveryPolicyDialog';
 import { BackgroundJob, Library } from '../types';
@@ -53,6 +54,7 @@ export const StorageLibrariesPage: React.FC = () => {
   const { notify } = useAuth();
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [activeJobs, setActiveJobs] = useState<BackgroundJob[]>([]);
+  useLiveTick(activeJobs.length > 0);
   const prevActiveCountRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -588,17 +590,36 @@ export const StorageLibrariesPage: React.FC = () => {
                   const pct =
                     job.percent ??
                     (indeterminate ? 0 : Math.min(100, Math.round((job.progress_current / job.progress_total) * 100)));
+                  const currentPath = job.progress_details?.current_path;
                   return (
                     <div key={job.id} className="job-inline-panel">
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
-                          <Loader2 size={14} className="spin" color="#fbbf24" />
-                          <strong>{job.job_type === 'scan_library' ? 'Library Scan' : 'Metadata Enrichment'}</strong>
-                          <span style={{ color: 'var(--text-secondary)' }}>{job.stage}</span>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 260px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, flexWrap: 'wrap' }}>
+                            <Loader2 size={14} className="spin" color="#fbbf24" style={{ flexShrink: 0 }} />
+                            <strong>{job.job_type === 'scan_library' ? 'Library Scan' : 'Metadata Enrichment'}</strong>
+                            <span style={{ color: 'var(--text-secondary)' }}>{job.stage}</span>
+                          </div>
+                          {currentPath && (
+                            <div
+                              className="mono"
+                              title={currentPath}
+                              style={{
+                                fontSize: 11.5,
+                                color: 'var(--text-muted)',
+                                paddingLeft: 22,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              ↳ {currentPath}
+                            </div>
+                          )}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <span className="mono" style={{ fontSize: 12, color: 'var(--accent-hover)' }}>
-                            {indeterminate ? 'Discovering…' : `${job.progress_current} / ${job.progress_total} (${pct}%)`}
+                            {formatJobHeadlineMetric(job, getJobElapsedSeconds(job))}
                           </span>
                           <button type="button" className="btn btn-sm btn-danger" onClick={() => cancelJob(job.id)}>
                             Cancel

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 
@@ -165,11 +167,19 @@ class JobWorker:
                 return
 
             payload = json.loads(job.payload_json or "{}")
+            current_details: dict[str, Any] = {}
+
+            def _update_details(details: dict[str, Any]) -> None:
+                nonlocal current_details
+                current_details = {**details, "updated_at": _utcnow().isoformat()}
+                job.checkpoint_json = json.dumps(current_details, default=str)
 
             def _progress(cur: int, total: int, stage: str) -> None:
                 job.progress_current = cur
                 job.progress_total = total
                 job.stage = stage[:190]
+                if current_details:
+                    job.checkpoint_json = json.dumps(current_details, default=str)
                 db.commit()
 
             def _cancelled() -> bool:
@@ -189,6 +199,7 @@ class JobWorker:
                         progress_cb=_progress,
                         cancelled=_cancelled,
                         allow_empty_root=bool(payload.get("allow_empty_root", False)),
+                        details_cb=_update_details,
                     )
                 elif job.job_type == "reindex_asset" and job.asset_id:
                     _progress(0, 1, "Reindexing asset")
@@ -232,6 +243,8 @@ class JobWorker:
                             "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
                             "Accept-Language": "en-US,en;q=0.8",
                         }
+                        enrich_started = time.monotonic()
+                        recent_enriched: deque[str] = deque(maxlen=8)
                         with httpx.Client(headers=headers, follow_redirects=True, timeout=14.0) as client:
                             for idx, aid in enumerate(asset_ids, start=1):
                                 db.refresh(job)
@@ -241,7 +254,22 @@ class JobWorker:
                                 if asset is None:
                                     continue
                                 title_short = (asset.title or asset.original_name or "")[:48]
-                                _progress(idx, total, f"Enriching {idx}/{total} — {title_short}")
+                                recent_enriched.append((asset.relative_path or asset.original_name or "")[:140])
+                                elapsed = max(0.01, time.monotonic() - enrich_started)
+                                rate = round(idx / elapsed, 1)
+                                eta = int(round((total - idx) / rate)) if rate > 0 and idx < total else 0
+                                _update_details({
+                                    "phase": "enriching",
+                                    "phase_label": "Enriching metadata",
+                                    "current_path": (asset.relative_path or asset.original_name or "")[:180],
+                                    "completed": stats["enriched"] + stats["local_enriched"],
+                                    "failed": stats["failed"] + stats["broken"],
+                                    "rate_per_sec": rate,
+                                    "rate_unit": "assets/s",
+                                    "eta_seconds": eta,
+                                    "recent_items": list(reversed(recent_enriched)),
+                                })
+                                _progress(idx, total, f"Enriching {idx:,}/{total:,} — {title_short}")
                                 is_vig = asset.relative_path.replace("\\", "/").lower().startswith("vigilante/")
                                 if is_vig and not asset.links:
                                     if lib:
@@ -287,6 +315,7 @@ class JobWorker:
                         include_video_proxy=payload.get("include_video_proxy"),
                         progress_cb=_progress,
                         cancelled=_cancelled,
+                        details_cb=_update_details,
                     )
                 elif job.job_type == "cache_cleanup":
                     _progress(0, 1, "Cleaning archive cache")
@@ -301,6 +330,11 @@ class JobWorker:
                 job.status = "cancelled" if result.get("status") == "cancelled" else "completed"
                 job.result_json = json.dumps(result, default=str)
                 job.stage = result.get("status", "Completed")
+                if current_details:
+                    current_details["phase"] = job.status
+                    current_details["eta_seconds"] = None
+                    current_details["updated_at"] = _utcnow().isoformat()
+                    job.checkpoint_json = json.dumps(current_details, default=str)
                 job.finished_at = _utcnow()
                 db.commit()
             except Exception as exc:
@@ -308,6 +342,11 @@ class JobWorker:
                 job.status = "failed"
                 job.error_message = str(exc)[:1000]
                 job.stage = "Failed"
+                if current_details:
+                    current_details["phase"] = "failed"
+                    current_details["eta_seconds"] = None
+                    current_details["updated_at"] = _utcnow().isoformat()
+                    job.checkpoint_json = json.dumps(current_details, default=str)
                 job.finished_at = _utcnow()
                 db.commit()
 

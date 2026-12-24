@@ -9,7 +9,7 @@ import os
 import stat
 import re
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -297,10 +297,59 @@ class DiscoveryTraversal:
         self.request = request
         self.started = time.monotonic()
         self.entries = 0
+        self.dirs_scanned = 0
+        self.assets_found = 0
+        self.current_path = ""
+        self.recent_items: deque[str] = deque(maxlen=8)
         self.gaps: dict[str, str] = {}
         self.exclusions: dict[str, str] = {}
         self.status = ScanStatus.COMPLETE
         self.last_cancellation_check = float("-inf")
+        self._last_progress_report = float("-inf")
+
+    def _rel_display(self, path: Path) -> str:
+        try:
+            rel = os.path.relpath(path, self.root).replace("\\", "/")
+        except (ValueError, OSError):
+            return ""
+        if rel in ("", ".") or rel.startswith("../"):
+            return ""
+        return rel[:180]
+
+    def note_dir(self, relative: str) -> None:
+        self.dirs_scanned += 1
+        self.current_path = (relative or "").replace("\\", "/")[:180]
+        self.maybe_report()
+
+    def note_asset(self, relative: str) -> None:
+        self.assets_found += 1
+        clean = (relative or "").replace("\\", "/")
+        self.current_path = clean[:180]
+        if clean:
+            self.recent_items.append(clean[:140])
+        self.maybe_report()
+
+    def maybe_report(self, *, force: bool = False) -> None:
+        if self.request.on_progress is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_progress_report < 0.5:
+            return
+        self._last_progress_report = now
+        elapsed = max(0.01, now - self.started)
+        self.request.on_progress({
+            "phase": "discovering",
+            "phase_label": "Discovering files",
+            "current_path": self.current_path,
+            "dirs_scanned": self.dirs_scanned,
+            "entries_scanned": self.entries,
+            "assets_found": self.assets_found,
+            "excluded_count": len(self.exclusions),
+            "rate_per_sec": round(self.entries / elapsed, 1),
+            "rate_unit": "entries/s",
+            "eta_seconds": None,
+            "recent_items": list(reversed(self.recent_items)),
+        })
 
     def check(self, path: Path, *, entry: bool = False) -> None:
         now = time.monotonic()
@@ -318,6 +367,9 @@ class DiscoveryTraversal:
             if limits.max_entries is not None and self.entries > limits.max_entries:
                 self.gap(path, "entry_limit")
                 raise TraversalStopped(ScanStatus.PARTIAL)
+            if self.request.on_progress is not None and now - self._last_progress_report >= 0.5:
+                self.current_path = self._rel_display(path)
+                self.maybe_report()
 
     def gap(self, path: Path, reason: str) -> None:
         self.gaps.setdefault(normalize_relative_path(os.path.relpath(path, self.root)), reason)
@@ -1005,6 +1057,7 @@ def discover_unreal(
         if max_items is not None and len(assets) >= max_items:
             traversal.gap(cur_dir, "sample_limit")
             return
+        traversal.note_dir("/".join(rel_parts))
         dirs, files = _scan_dir_children(cur_dir, cfg)
         archive_groups, _other_files = _group_files_and_archives(files)
 
@@ -1016,7 +1069,9 @@ def discover_unreal(
                 traversal.gap(cur_dir, "sample_limit")
                 return
             try:
-                assets.append(_build_asset_from_archive_group(root, lead_name, parts, cfg))
+                built = _build_asset_from_archive_group(root, lead_name, parts, cfg)
+                assets.append(built)
+                traversal.note_asset(built.relative_path)
             except OSError as exc:
                 traversal.gap(cur_dir / lead_name, "archive_unreadable")
                 warnings.append(f"Failed inspecting archive {lead_name}: {exc}")
@@ -1044,11 +1099,11 @@ def discover_unreal(
                     traversal.exclude(child_path, "inside_other_package")
                     continue
                 try:
-                    assets.append(
-                        _build_asset_from_directory(
-                            root, child_path, child_rel, descriptor, links, reason, cfg, warnings
-                        )
+                    built = _build_asset_from_directory(
+                        root, child_path, child_rel, descriptor, links, reason, cfg, warnings
                     )
+                    assets.append(built)
+                    traversal.note_asset(built.relative_path)
                 except OSError as exc:
                     traversal.gap(child_path, "package_unreadable")
                     warnings.append(f"Failed indexing asset {'/'.join(child_rel)}: {exc}")
@@ -1060,6 +1115,7 @@ def discover_unreal(
         traversal.check(scoped)
     except TraversalStopped as stopped:
         traversal.status = stopped.status
+    traversal.maybe_report(force=True)
     coverage = traversal.coverage()
     warnings.extend(f"{gap.reason}: {gap.relative_path or '.'}" for gap in coverage.gaps if len(warnings) < 50)
     return DiscoveryResult(tuple(assets), coverage, tuple(warnings))

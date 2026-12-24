@@ -393,6 +393,7 @@ class AutomaticDiscoveryHandler(AssetHandler):
                 traversal.gap(root / asset.relative_path, "sample_limit")
                 raise TraversalStopped(ScanStatus.PARTIAL)
             assets.append(asset)
+            traversal.note_asset(asset.relative_path)
 
         def discover_file(entry: os.DirEntry) -> None:
             path = Path(entry.path)
@@ -415,6 +416,7 @@ class AutomaticDiscoveryHandler(AssetHandler):
                 traversal.gap(path, "source_unreadable")
 
         def walk(relative: str) -> None:
+            traversal.note_dir(relative)
             directory = scoped_reader.resolve_path(relative)
             dirs, files = _scan_dir_children(directory, config)
             if relative and not self.options.has_excluded_descendant(relative):
@@ -527,6 +529,7 @@ class AutomaticDiscoveryHandler(AssetHandler):
         except (OSError, ValueError):
             traversal.status = ScanStatus.FAILED
             traversal.gap(root / start, "source_unreadable")
+        traversal.maybe_report(force=True)
         coverage = traversal.coverage()
         warnings.extend(f"{gap.reason}: {gap.relative_path or '.'}" for gap in coverage.gaps[:50])
         return DiscoveryResult(tuple(assets), coverage, tuple(warnings[:50]))

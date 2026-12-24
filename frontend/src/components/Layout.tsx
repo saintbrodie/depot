@@ -24,6 +24,7 @@ import { api, formatJobType } from '../api';
 import { useAuth } from '../AuthContext';
 import { BackgroundJob } from '../types';
 import { DepotLogo } from './DepotLogo';
+import { formatJobHeadlineMetric, getJobElapsedSeconds, useLiveTick } from './JobProgress';
 import { Modal } from './Modal';
 
 interface Props {
@@ -56,6 +57,7 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
   const [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(new Set());
   const [lanExposed, setLanExposed] = useState(false);
   const activeJobs = activeJobList.length;
+  useLiveTick(activeJobs > 0);
 
   useEffect(() => {
     if (user?.role !== 'admin') {
@@ -417,17 +419,36 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
           {activeJobList.slice(0, 2).map((job) => {
             const indeterminate = !job.progress_total || job.progress_total <= 0;
             const pct = job.percent ?? (indeterminate ? 0 : Math.min(100, Math.round((job.progress_current / job.progress_total) * 100)));
+            const currentPath = job.progress_details?.current_path;
             return (
               <div key={job.id} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                 <div className="job-banner-row">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 9, fontSize: 13 }}>
-                    <Loader2 size={15} className="spin" color="#fbbf24" />
-                    <strong>{formatJobTitle(job)}</strong>
-                    <span style={{ color: 'var(--text-secondary)' }}>{job.stage}</span>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 300px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 9, fontSize: 13, flexWrap: 'wrap' }}>
+                      <Loader2 size={15} className="spin" color="#fbbf24" style={{ flexShrink: 0 }} />
+                      <strong>{formatJobTitle(job)}</strong>
+                      <span style={{ color: 'var(--text-secondary)' }}>{job.stage}</span>
+                    </div>
+                    {currentPath && (
+                      <div
+                        className="mono"
+                        title={currentPath}
+                        style={{
+                          fontSize: 11.5,
+                          color: 'var(--text-muted)',
+                          paddingLeft: 24,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        ↳ {currentPath}
+                      </div>
+                    )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                     <span className="mono" style={{ fontSize: 12, color: 'var(--accent-hover)' }}>
-                      {indeterminate ? 'Working…' : `${job.progress_current} / ${job.progress_total} (${pct}%)`}
+                      {formatJobHeadlineMetric(job, getJobElapsedSeconds(job))}
                     </span>
                     {user?.role === 'admin' && (
                       <>

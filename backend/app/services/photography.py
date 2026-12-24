@@ -595,6 +595,7 @@ class PhotographyHandler(AssetHandler):
                     path = reader.resolve_path(relative)
                     info = path.lstat()
                     if stat.S_ISDIR(info.st_mode):
+                        traversal.note_dir(relative)
                         if walk:
                             names = []
                             for child in reader.children(relative):
@@ -604,6 +605,7 @@ class PhotographyHandler(AssetHandler):
                         continue
                     if (item := _photo_item(path, relative, info, request.limits)) is not None:
                         assets.append(item)
+                        traversal.note_asset(item.relative_path)
                 except PathSecurityError:
                     traversal.exclude(lexical_path, "linked_or_unsafe_source")
                 except FileNotFoundError:
@@ -629,6 +631,7 @@ class PhotographyHandler(AssetHandler):
             traversal.status = stopped.status
         if walk and initial in traversal.gaps and not assets and traversal.status == ScanStatus.COMPLETE:
             traversal.status = ScanStatus.FAILED
+        traversal.maybe_report(force=True)
         coverage = traversal.coverage()
         return DiscoveryResult(
             tuple(assets), coverage,

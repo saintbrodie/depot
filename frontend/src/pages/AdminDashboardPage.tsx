@@ -19,6 +19,14 @@ import { useAuth } from '../AuthContext';
 import { ConfirmDialog, PasswordResetModal, RenameModal } from '../components/Modal';
 import { PhotoReviewQueue } from '../components/PhotoReviewQueue';
 import { AiHostsPanel } from '../components/AiHostsPanel';
+import {
+  ActiveJobDetailCard,
+  formatCompletedResultSummary,
+  formatElapsed,
+  formatJobHeadlineMetric,
+  getJobElapsedSeconds,
+  useLiveTick,
+} from '../components/JobProgress';
 import { BackgroundJob, CatalogHealth, CategorySummary, TagSummary, User } from '../types';
 
 type AdminTab = 'overview' | 'jobs' | 'issues' | 'taxonomy' | 'users' | 'network' | 'ai' | 'settings' | 'audit' | 'photos';
@@ -158,12 +166,19 @@ export const AdminDashboardPage: React.FC = () => {
     }
   }, [notify]);
 
+  const hasActiveJobs = jobs.some((j) => j.status === 'running' || j.status === 'queued');
+  useLiveTick(tab === 'jobs' && hasActiveJobs);
+
   useEffect(() => {
     loadDashboard();
     loadJobs();
-    const timer = setInterval(loadJobs, 4000);
-    return () => clearInterval(timer);
   }, [loadDashboard, loadJobs]);
+
+  useEffect(() => {
+    const intervalMs = hasActiveJobs ? 1500 : 4000;
+    const timer = setInterval(loadJobs, intervalMs);
+    return () => clearInterval(timer);
+  }, [loadJobs, hasActiveJobs]);
 
   const loadPublishers = useCallback(async () => {
     const qs = pubSearch.trim() ? `?q=${encodeURIComponent(pubSearch.trim())}` : '';
@@ -654,63 +669,105 @@ export const AdminDashboardPage: React.FC = () => {
         </div>
       )}
 
-      {tab === 'jobs' && (
-        <div className="data-table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr><th>Type</th><th>Status</th><th>Progress</th><th>Stage</th><th>Created</th><th></th></tr>
-            </thead>
-            <tbody>
-              {jobs.length === 0 && (
-                <tr><td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-muted)' }}>No background jobs yet.</td></tr>
-              )}
-              {jobs.map((j) => (
-                <tr key={j.id}>
-                  <td style={{ fontWeight: 500 }}>{formatJobType(j.job_type)}</td>
-                  <td>
-                    <span className={`badge ${j.status === 'completed' ? 'badge-success' : j.status === 'failed' ? 'badge-danger' : 'badge-accent'}`}>
-                      {j.status}
-                    </span>
-                  </td>
-                  <td style={{ minWidth: 140 }}>
-                    {j.progress_total > 0 ? (
-                      <>
-                        <div className="progress-track">
-                          <div className="progress-fill" style={{ width: `${Math.min(100, (j.progress_current / j.progress_total) * 100)}%` }} />
-                        </div>
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3 }}>
-                          {j.progress_current} / {j.progress_total}
-                        </div>
-                      </>
-                    ) : '—'}
-                  </td>
-                  <td style={{ fontSize: 12.5 }}>{j.error_message || j.stage}</td>
-                  <td style={{ whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>{formatRelativeTime(j.created_at)}</td>
-                  <td>
-                    {(j.status === 'queued' || j.status === 'running') && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        onClick={async () => {
-                          try {
-                            await api(`/api/admin/jobs/${j.id}/cancel`, { method: 'POST' });
-                            notify('Cancellation requested', 'info');
-                            loadJobs();
-                          } catch (err: any) {
-                            notify(err.message || 'Failed to cancel job', 'error');
-                          }
-                        }}
-                      >
-                        Cancel
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      {tab === 'jobs' && (() => {
+        const runningJobs = jobs.filter((j) => j.status === 'running');
+        const cancelJobById = async (jobId: string) => {
+          try {
+            await api(`/api/admin/jobs/${jobId}/cancel`, { method: 'POST' });
+            notify('Cancellation requested', 'info');
+            loadJobs();
+          } catch (err: any) {
+            notify(err.message || 'Failed to cancel job', 'error');
+          }
+        };
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {runningJobs.map((j) => (
+              <ActiveJobDetailCard key={j.id} job={j} onCancel={cancelJobById} />
+            ))}
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr><th>Type</th><th>Status</th><th>Progress</th><th>Stage</th><th>Created</th><th></th></tr>
+                </thead>
+                <tbody>
+                  {jobs.length === 0 && (
+                    <tr><td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-muted)' }}>No background jobs yet.</td></tr>
+                  )}
+                  {jobs.map((j) => {
+                    const isRunning = j.status === 'running';
+                    const elapsed = getJobElapsedSeconds(j);
+                    const resultSummary = j.status === 'completed' ? formatCompletedResultSummary(j) : null;
+                    return (
+                      <tr key={j.id}>
+                        <td style={{ fontWeight: 500 }}>
+                          <div>{formatJobType(j.job_type)}</div>
+                          {j.library_name && (
+                            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 400 }}>{j.library_name}</div>
+                          )}
+                        </td>
+                        <td>
+                          <span className={`badge ${j.status === 'completed' ? 'badge-success' : j.status === 'failed' ? 'badge-danger' : 'badge-accent'}`}>
+                            {j.status}
+                          </span>
+                        </td>
+                        <td style={{ minWidth: 165 }}>
+                          {j.progress_total > 0 ? (
+                            <>
+                              <div className="progress-track">
+                                <div className="progress-fill" style={{ width: `${Math.min(100, (j.progress_current / j.progress_total) * 100)}%` }} />
+                              </div>
+                              <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3 }}>
+                                {j.progress_current.toLocaleString()} / {j.progress_total.toLocaleString()}
+                              </div>
+                            </>
+                          ) : isRunning ? (
+                            <>
+                              <div className="progress-track">
+                                <div className="progress-fill indeterminate" />
+                              </div>
+                              <div className="mono" style={{ fontSize: 11, color: 'var(--accent-hover)', marginTop: 3 }}>
+                                {formatJobHeadlineMetric(j, elapsed)}
+                              </div>
+                            </>
+                          ) : '—'}
+                        </td>
+                        <td style={{ fontSize: 12.5 }}>
+                          <div>{j.error_message || j.stage}</div>
+                          {resultSummary && (
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                              {resultSummary}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                          <div>{formatRelativeTime(j.created_at)}</div>
+                          {elapsed !== null && (
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                              {formatElapsed(elapsed)}
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          {(j.status === 'queued' || j.status === 'running') && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              onClick={() => cancelJobById(j.id)}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
 
       {tab === 'issues' && issues && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>

@@ -282,6 +282,27 @@ export interface Library {
   created_at: string | null;
 }
 
+export interface JobProgressDetails {
+  phase?: string;
+  phase_label?: string;
+  current_path?: string;
+  dirs_scanned?: number;
+  entries_scanned?: number;
+  assets_found?: number;
+  excluded_count?: number;
+  added?: number;
+  updated?: number;
+  skipped?: number;
+  completed?: number;
+  unsupported?: number;
+  failed?: number;
+  rate_per_sec?: number | null;
+  rate_unit?: string;
+  eta_seconds?: number | null;
+  recent_items?: string[];
+  updated_at?: string;
+}
+
 export interface BackgroundJob {
   id: string;
   job_type: string;
@@ -293,8 +314,10 @@ export interface BackgroundJob {
   progress_total: number;
   percent?: number | null;
   stage: string;
+  progress_details?: JobProgressDetails;
   result: Record<string, unknown>;
   error_message: string | null;
   created_at: string | null;
+  started_at?: string | null;
   finished_at: string | null;
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from sqlalchemy import delete, select
 
 from app.models import Library, User
 from app.models.job import AppSetting, BackgroundJob
+from app.services.indexer import scan_library
 from app.services.inference_adapters import set_inference_transport_for_tests
 
 
@@ -203,3 +205,86 @@ def test_ai_probe_endpoint_validates_policy_and_discovers_models(app_client):
         assert body["error"]
     finally:
         set_inference_transport_for_tests(None)
+
+
+def test_scan_library_emits_live_progress_details_and_rbac_strips_paths(app_client, tmp_path: Path):
+    client, factory, _ = app_client
+
+    lib_dir = tmp_path / "ProgressLib"
+    (lib_dir / "SubFolder").mkdir(parents=True)
+    (lib_dir / "SubFolder" / "texture.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    (lib_dir / "notes.txt").write_text("asset notes", encoding="utf-8")
+
+    _login(client, "admin")
+    created = client.post(
+        "/api/libraries",
+        json={"name": "ProgressLib", "library_type": "automatic", "root_path": str(lib_dir)},
+    )
+    assert created.status_code == 201
+    lib_id = created.json()["id"]
+
+    observed_details: list[dict] = []
+    with factory() as db:
+        result = scan_library(db, lib_id, details_cb=lambda d: observed_details.append(dict(d)))
+    assert result["status"] == "completed"
+    assert result["added"] >= 1
+
+    discovering = [d for d in observed_details if d.get("phase") == "discovering"]
+    indexing = [d for d in observed_details if d.get("phase") == "indexing"]
+    assert discovering
+    assert any(
+        d.get("dirs_scanned", 0) >= 1
+        and d.get("entries_scanned", 0) >= 1
+        and d.get("assets_found", 0) >= 1
+        and d.get("recent_items")
+        for d in discovering
+    )
+    assert indexing
+    assert any(d.get("added", 0) >= 1 and d.get("recent_items") for d in indexing)
+
+    # Seed a running BackgroundJob with live checkpoint_json to verify API serialization + RBAC.
+    checkpoint = {
+        "phase": "discovering",
+        "phase_label": "Discovering files",
+        "current_path": "SubFolder/texture.png",
+        "dirs_scanned": 2,
+        "entries_scanned": 5,
+        "assets_found": 2,
+        "recent_items": ["SubFolder/texture.png"],
+    }
+    with factory() as db:
+        job = BackgroundJob(
+            job_type="scan_library",
+            library_id=lib_id,
+            status="running",
+            progress_current=1,
+            progress_total=2,
+            stage="Discovering · 2 assets found",
+            checkpoint_json=json.dumps(checkpoint),
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+
+    admin_jobs = client.get("/api/admin/jobs")
+    assert admin_jobs.status_code == 200
+    admin_row = next(j for j in admin_jobs.json()["items"] if j["id"] == job_id)
+    assert admin_row["library_name"] == "ProgressLib"
+    assert admin_row["percent"] == 50
+    assert admin_row["progress_details"]["current_path"] == "SubFolder/texture.png"
+    assert admin_row["progress_details"]["assets_found"] == 2
+
+    admin_active = client.get("/api/jobs/active")
+    assert admin_active.status_code == 200
+    active_row = next(j for j in admin_active.json()["active"] if j["id"] == job_id)
+    assert active_row["progress_details"]["current_path"] == "SubFolder/texture.png"
+
+    # Non-admin user must NOT receive filesystem paths or progress_details.
+    client.post("/api/auth/logout")
+    _login(client, "artist")
+    artist_active = client.get("/api/jobs/active")
+    assert artist_active.status_code == 200
+    artist_rows = [j for j in artist_active.json()["active"] if j["id"] == job_id]
+    if artist_rows:
+        assert artist_rows[0]["progress_details"] == {}
+        assert artist_rows[0]["stage"] == "running"

@@ -245,6 +245,12 @@ def _serialize_job(j: BackgroundJob, lib_names: dict[str, str]) -> dict[str, Any
     pct: int | None = None
     if j.progress_total and j.progress_total > 0:
         pct = min(100, int(round((j.progress_current / j.progress_total) * 100)))
+    try:
+        details = json.loads(j.checkpoint_json or "{}")
+        if not isinstance(details, dict):
+            details = {}
+    except (TypeError, ValueError):
+        details = {}
     return {
         "id": j.id,
         "job_type": j.job_type,
@@ -256,6 +262,7 @@ def _serialize_job(j: BackgroundJob, lib_names: dict[str, str]) -> dict[str, Any
         "progress_total": j.progress_total,
         "percent": pct,
         "stage": j.stage,
+        "progress_details": details,
         "result": json.loads(j.result_json or "{}"),
         "error_message": j.error_message,
         "created_at": j.created_at.isoformat() if j.created_at else None,
@@ -281,7 +288,7 @@ def get_active_jobs(request: Request, user: User = Depends(require_search), db: 
     def serialize(job: BackgroundJob) -> dict[str, Any]:
         data = _serialize_job(job, lib_names)
         if user.role != "admin" or not token_allows(request, Operation.ADMIN):
-            data.update(stage=job.status, result={}, error_message=None)
+            data.update(stage=job.status, progress_details={}, result={}, error_message=None)
         return data
 
     active_rows = db.scalars(
@@ -852,25 +859,14 @@ def list_jobs(
 ):
     jobs = db.scalars(select(BackgroundJob).where(BackgroundJob.job_type != ZIP_EXPORT_JOB)
                       .order_by(desc(BackgroundJob.created_at)).limit(limit)).all()
+    lib_ids = {j.library_id for j in jobs if j.library_id}
+    lib_names: dict[str, str] = {}
+    if lib_ids:
+        lib_names = dict(
+            db.execute(select(Library.id, Library.name).where(Library.id.in_(lib_ids))).all()
+        )
     return {
-        "items": [
-            {
-                "id": j.id,
-                "job_type": j.job_type,
-                "library_id": j.library_id,
-                "asset_id": j.asset_id,
-                "status": j.status,
-                "progress_current": j.progress_current,
-                "progress_total": j.progress_total,
-                "stage": j.stage,
-                "result": json.loads(j.result_json or "{}"),
-                "error_message": j.error_message,
-                "created_at": j.created_at.isoformat() if j.created_at else None,
-                "started_at": j.started_at.isoformat() if j.started_at else None,
-                "finished_at": j.finished_at.isoformat() if j.finished_at else None,
-            }
-            for j in jobs
-        ]
+        "items": [_serialize_job(j, lib_names) for j in jobs]
     }
 
 

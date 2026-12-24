@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from app.core.path_guard import PathSecurityError, normalize_relative_path, safe_resolve_under_root
 
@@ -91,6 +91,7 @@ class DiscoveryRequest:
     limits: ResourceLimits = field(default_factory=ResourceLimits)
     cursor: str | None = None
     cancelled: Callable[[], bool] = _never_cancelled
+    on_progress: Callable[[dict[str, Any]], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
