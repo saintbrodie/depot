@@ -1,10 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Box,
+  Camera,
+  Check,
   ChevronDown,
+  ChevronRight,
   Edit3,
+  FolderOpen,
   FolderSync,
   HardDrive,
+  Layers,
   Loader2,
   MoreHorizontal,
   Play,
@@ -14,12 +20,27 @@ import {
   SearchCode,
   Sparkles,
   Trash2,
+  Wand2,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { api, formatBytes, formatRelativeTime } from '../api';
 import { useAuth } from '../AuthContext';
+import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { ConfirmDialog, Modal } from '../components/Modal';
 import DiscoveryPolicyDialog from '../components/DiscoveryPolicyDialog';
 import { BackgroundJob, Library } from '../types';
+
+const TYPE_CARDS = [
+  { value: 'automatic', label: 'All Assets', desc: 'Photos, video, 3D, audio & packs', icon: Layers },
+  { value: 'unreal', label: 'Unreal Engine', desc: 'UE packs, VaultCache & .uproject', icon: Box },
+  { value: 'photography', label: 'Photography', desc: 'RAW, JPEG, PNG & XMP sidecars', icon: Camera },
+];
+
+function folderBasename(p: string): string {
+  const trimmed = p.replace(/[\\/]+$/, '');
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || '';
+}
 
 const CRON_PRESETS: { label: string; value: string }[] = [
   { label: 'Manual', value: '' },
@@ -39,6 +60,7 @@ export const StorageLibrariesPage: React.FC = () => {
 
   const [addOpen, setAddOpen] = useState(false);
   const [newName, setNewName] = useState('');
+  const [newNameTouched, setNewNameTouched] = useState(false);
   const [newType, setNewType] = useState('automatic');
   const [newRoot, setNewRoot] = useState('');
   const [newUnc, setNewUnc] = useState('');
@@ -48,6 +70,10 @@ export const StorageLibrariesPage: React.FC = () => {
   const [newAllowSoftware, setNewAllowSoftware] = useState(false);
   const [newExcludeRuntimeDirs, setNewExcludeRuntimeDirs] = useState(true);
   const [newExcludeDirNames, setNewExcludeDirNames] = useState('');
+  const [addAdvancedOpen, setAddAdvancedOpen] = useState(false);
+  const [browseOpen, setBrowseOpen] = useState(false);
+  const [addPathStatus, setAddPathStatus] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
+  const [addPathMsg, setAddPathMsg] = useState('');
 
   const [editTarget, setEditTarget] = useState<Library | null>(null);
   const [editName, setEditName] = useState('');
@@ -85,6 +111,38 @@ export const StorageLibrariesPage: React.FC = () => {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Debounced live folder check inside the simplified Add Library modal
+  useEffect(() => {
+    if (!addOpen) return;
+    const trimmed = newRoot.trim();
+    if (!trimmed) {
+      setAddPathStatus('idle');
+      setAddPathMsg('');
+      return;
+    }
+    const timer = setTimeout(async () => {
+      setAddPathStatus('checking');
+      try {
+        const res = await api<{ accessible: boolean; entry_count?: number; error?: string }>('/api/libraries/test-path', {
+          method: 'POST',
+          body: JSON.stringify({ root_path: trimmed }),
+        });
+        if (res.accessible) {
+          setAddPathStatus('ok');
+          const count = typeof res.entry_count === 'number' ? ` · ${res.entry_count.toLocaleString()} items` : '';
+          setAddPathMsg(`Folder accessible${count}`);
+        } else {
+          setAddPathStatus('error');
+          setAddPathMsg(res.error || 'Folder is not accessible');
+        }
+      } catch (err: any) {
+        setAddPathStatus('error');
+        setAddPathMsg(err.message || 'Could not check folder');
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [addOpen, newRoot]);
 
   useEffect(() => {
     if (!openMenuId) return;
@@ -257,14 +315,19 @@ export const StorageLibrariesPage: React.FC = () => {
       });
       setAddOpen(false);
       setNewName('');
+      setNewNameTouched(false);
       setNewType('automatic');
       setNewRoot('');
       setNewUnc('');
       setNewCron('');
       setNewExclusions('');
       setNewAllowSoftware(false);
+      setNewExcludeDirNames('');
+      setAddAdvancedOpen(false);
+      setAddPathStatus('idle');
+      setAddPathMsg('');
       load();
-      notify('Library connection created (read-only)', 'success');
+      notify('Library added', 'success');
     } catch (err: any) {
       notify(err.message || 'Failed creating library', 'error');
     }
@@ -352,12 +415,17 @@ export const StorageLibrariesPage: React.FC = () => {
         <div>
           <h1 className="page-title">Storage &amp; Libraries</h1>
           <p className="page-subtitle">
-            Manage strictly read-only connections to local volumes, mapped drives, and UNC network shares.
+            Connect folders, drives, and network shares to browse and search in Depot.
           </p>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => setAddOpen(true)}>
-          <Plus size={15} /> Add Library Connection
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <Link to="/setup" className="btn">
+            <Wand2 size={15} /> Setup Wizard
+          </Link>
+          <button type="button" className="btn btn-primary" onClick={() => setAddOpen(true)}>
+            <Plus size={15} /> Add Library
+          </button>
+        </div>
       </div>
 
       {loading ? (
@@ -377,7 +445,6 @@ export const StorageLibrariesPage: React.FC = () => {
                       <HardDrive size={18} color="var(--accent)" />
                       <h2 style={{ margin: 0, fontSize: 18 }}>{lib.name}</h2>
                       <span className="badge badge-neutral">{lib.library_type}</span>
-                      <span className="badge badge-cyan">Read-Only</span>
                       <span
                         className={`badge ${
                           lib.health_status === 'online'
@@ -590,90 +657,198 @@ export const StorageLibrariesPage: React.FC = () => {
       <Modal
         open={addOpen}
         onClose={() => setAddOpen(false)}
-        title="Add Read-Only Asset Library"
+        title="Add Library"
+        maxWidth={540}
         footer={
           <>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)', marginRight: 'auto' }}>
+              Original files are never modified.
+            </span>
             <button type="button" className="btn" onClick={() => setAddOpen(false)}>Cancel</button>
-            <button type="submit" form="add-lib-form" className="btn btn-primary">Add Connection</button>
+            <button type="submit" form="add-lib-form" className="btn btn-primary">Add Library</button>
           </>
         }
       >
-        <form id="add-lib-form" onSubmit={createLibrary} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <form id="add-lib-form" onSubmit={createLibrary} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="field">
-            <label htmlFor="add-lib-name">Library Name</label>
-            <input id="add-lib-name" className="input" placeholder="e.g. Stock Footage or Textures" value={newName} onChange={(e) => setNewName(e.target.value)} required />
-          </div>
-          <div className="field">
-            <label htmlFor="add-lib-type">Discovery mode</label>
-            <select id="add-lib-type" className="select" value={newType} onChange={(e) => setNewType(e.target.value)}>
-              <option value="automatic">Automatic mixed discovery</option>
-              <option value="unreal">Unreal Engine</option>
-              <option value="photography">Photography &amp; Images</option>
-              <option value="mixed">Mixed Assets</option>
-              <option value="3d">3D / Blender</option>
-              <option value="textures">Textures</option>
-              <option value="footage">Stock Footage / B-Roll</option>
-              <option value="audio">Audio / SFX / Music</option>
-              <option value="fonts">Fonts</option>
-              <option value="other">Other</option>
-            </select>
-          </div>
-          {newType === 'automatic' && (
-            <>
-              <div className="field">
-                <label htmlFor="add-lib-exclusions">Excluded paths</label>
-                <textarea id="add-lib-exclusions" className="textarea mono" rows={2}
-                  placeholder="One source-relative path per line" value={newExclusions}
-                  onChange={event => setNewExclusions(event.target.value)} />
-              </div>
-              <label>
-                <input type="checkbox" checked={newExcludeRuntimeDirs}
-                  onChange={event => setNewExcludeRuntimeDirs(event.target.checked)} /> Exclude dev &amp; runtime folders (__pycache__, node_modules, site-packages, .venv, caches)
-              </label>
-              <div className="field">
-                <label htmlFor="add-lib-exclude-names">Extra excluded folder names (comma-separated, optional)</label>
-                <input id="add-lib-exclude-names" className="input mono" placeholder="e.g. build, dist, target"
-                  value={newExcludeDirNames} onChange={event => setNewExcludeDirNames(event.target.value)} />
-              </div>
-              <label>
-                <input type="checkbox" checked={newAllowSoftware}
-                  onChange={event => setNewAllowSoftware(event.target.checked)} /> Include installers and plugins in inventory
-              </label>
-            </>
-          )}
-          <div className="field">
-            <label htmlFor="add-lib-root">Root Path (Local drive, mapped drive, or UNC share)</label>
-            <input id="add-lib-root" className="input mono" placeholder="e.g. D:\Assets\Textures or \\server\share\Assets\Textures" value={newRoot} onChange={(e) => setNewRoot(e.target.value)} required />
-          </div>
-          <div className="field">
-            <label htmlFor="add-lib-unc">Preferred UNC Path (optional, recommended for Windows services)</label>
-            <input id="add-lib-unc" className="input mono" placeholder="\\fileserver\Assets\Textures" value={newUnc} onChange={(e) => setNewUnc(e.target.value)} />
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 120px', gap: 10 }}>
-            <div className="field">
-              <label htmlFor="add-lib-cron">Scan Schedule (cron, optional)</label>
-              <input id="add-lib-cron" className="input mono" placeholder="0 2 * * *" value={newCron} onChange={(e) => setNewCron(e.target.value)} />
-            </div>
-            <div className="field">
-              <label htmlFor="add-lib-conc">Concurrency</label>
-              <input id="add-lib-conc" className="input" type="number" min={1} max={16} value={newConc} onChange={(e) => setNewConc(Number(e.target.value))} />
-            </div>
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {CRON_PRESETS.map((p) => (
-              <button
-                key={p.label}
-                type="button"
-                className={`badge ${newCron === p.value ? 'badge-accent' : 'badge-neutral'}`}
-                style={{ cursor: 'pointer', minHeight: 26, padding: '3px 9px' }}
-                onClick={() => setNewCron(p.value)}
-              >
-                {p.label}
+            <label htmlFor="add-lib-root">Folder</label>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                id="add-lib-root"
+                className="input mono"
+                style={{ flex: 1, minWidth: 0 }}
+                placeholder="Choose a folder or paste a path…"
+                value={newRoot}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setNewRoot(val);
+                  if (!newNameTouched) setNewName(folderBasename(val));
+                }}
+                required
+              />
+              <button type="button" className="btn" onClick={() => setBrowseOpen(true)} style={{ flexShrink: 0 }}>
+                <FolderOpen size={15} /> Browse…
               </button>
-            ))}
+            </div>
+            {addPathStatus === 'checking' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                <Loader2 size={12} className="spin" /> Checking folder…
+              </div>
+            )}
+            {addPathStatus === 'ok' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#6ee7b7', marginTop: 4 }}>
+                <Check size={12} /> {addPathMsg}
+              </div>
+            )}
+            {addPathStatus === 'error' && (
+              <div style={{ fontSize: 12, color: '#fda4af', marginTop: 4 }}>{addPathMsg}</div>
+            )}
+          </div>
+
+          <div className="field">
+            <label htmlFor="add-lib-name">Name</label>
+            <input
+              id="add-lib-name"
+              className="input"
+              placeholder="e.g. Studio Assets, Photos, Footage"
+              value={newName}
+              onChange={(e) => {
+                setNewNameTouched(true);
+                setNewName(e.target.value);
+              }}
+              required
+            />
+          </div>
+
+          <div className="field">
+            <label>Library Type</label>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 8 }}>
+              {TYPE_CARDS.map((card) => {
+                const Icon = card.icon;
+                const active = newType === card.value;
+                return (
+                  <button
+                    key={card.value}
+                    type="button"
+                    onClick={() => setNewType(card.value)}
+                    style={{
+                      textAlign: 'left',
+                      padding: '10px 11px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: `1px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
+                      background: active ? 'var(--accent-soft)' : 'var(--bg-input)',
+                      color: 'var(--text-primary)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600, marginBottom: 2 }}>
+                      <Icon size={14} color={active ? 'var(--accent)' : 'var(--text-secondary)'} /> {card.label}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.3 }}>{card.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ paddingLeft: 0, color: 'var(--text-secondary)' }}
+              onClick={() => setAddAdvancedOpen((v) => !v)}
+            >
+              {addAdvancedOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              Advanced options
+            </button>
+
+            {addAdvancedOpen && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10 }}>
+                <div className="field">
+                  <label htmlFor="add-lib-type">Discovery mode (override)</label>
+                  <select id="add-lib-type" className="select" value={newType} onChange={(e) => setNewType(e.target.value)}>
+                    <option value="automatic">All Assets (automatic discovery)</option>
+                    <option value="unreal">Unreal Engine</option>
+                    <option value="photography">Photography &amp; Images</option>
+                    <option value="mixed">Mixed Assets</option>
+                    <option value="3d">3D / Blender</option>
+                    <option value="textures">Textures</option>
+                    <option value="footage">Stock Footage / B-Roll</option>
+                    <option value="audio">Audio / SFX / Music</option>
+                    <option value="fonts">Fonts</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+                {newType === 'automatic' && (
+                  <>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={newExcludeRuntimeDirs}
+                        onChange={event => setNewExcludeRuntimeDirs(event.target.checked)} />
+                      Exclude dev &amp; runtime folders (__pycache__, node_modules, .venv, caches)
+                    </label>
+                    <div className="field">
+                      <label htmlFor="add-lib-exclusions">Excluded subfolders</label>
+                      <textarea id="add-lib-exclusions" className="textarea mono" rows={2}
+                        placeholder="One relative folder path per line" value={newExclusions}
+                        onChange={event => setNewExclusions(event.target.value)} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="add-lib-exclude-names">Extra excluded folder names (comma-separated)</label>
+                      <input id="add-lib-exclude-names" className="input mono" placeholder="e.g. build, dist, target"
+                        value={newExcludeDirNames} onChange={event => setNewExcludeDirNames(event.target.value)} />
+                    </div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={newAllowSoftware}
+                        onChange={event => setNewAllowSoftware(event.target.checked)} />
+                      Include installers and plugins in inventory
+                    </label>
+                  </>
+                )}
+                <div className="field">
+                  <label htmlFor="add-lib-unc">Network share (UNC) path (optional)</label>
+                  <input id="add-lib-unc" className="input mono" placeholder="\\fileserver\Assets\Textures" value={newUnc} onChange={(e) => setNewUnc(e.target.value)} />
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 120px', gap: 10 }}>
+                  <div className="field">
+                    <label htmlFor="add-lib-cron">Scan schedule (cron, optional)</label>
+                    <input id="add-lib-cron" className="input mono" placeholder="0 2 * * *" value={newCron} onChange={(e) => setNewCron(e.target.value)} />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="add-lib-conc">Workers</label>
+                    <input id="add-lib-conc" className="input" type="number" min={1} max={16} value={newConc} onChange={(e) => setNewConc(Number(e.target.value))} />
+                  </div>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {CRON_PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className={`badge ${newCron === p.value ? 'badge-accent' : 'badge-neutral'}`}
+                      style={{ cursor: 'pointer', minHeight: 26, padding: '3px 9px' }}
+                      onClick={() => setNewCron(p.value)}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </form>
       </Modal>
+
+      <FolderBrowserModal
+        open={browseOpen}
+        initialPath={newRoot}
+        onClose={() => setBrowseOpen(false)}
+        onSelect={(selected) => {
+          setNewRoot(selected);
+          if (!newNameTouched || !newName.trim()) {
+            const base = folderBasename(selected);
+            if (base) setNewName(base);
+          }
+        }}
+      />
 
       {/* Edit Library Modal */}
       <Modal
@@ -777,7 +952,7 @@ export const StorageLibrariesPage: React.FC = () => {
               <div className="kpi-card">
                 <div className="kpi-label">Assets Discovered</div>
                 <div className="kpi-value">{dryRunReport.total_assets}</div>
-                <div className="kpi-sub">{dryRunReport.elapsed_ms}ms read-only scan</div>
+                <div className="kpi-sub">{dryRunReport.elapsed_ms}ms preview scan</div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">Versions Detected</div>

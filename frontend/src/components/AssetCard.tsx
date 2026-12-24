@@ -38,7 +38,7 @@ export const AssetCard: React.FC<Props> = ({
                 className="fallback-cat"
                 style={{ color: asset.category?.color || 'var(--text-muted)' }}
               >
-                {asset.category?.name || 'Unreal Asset'}
+                {asset.category?.name || 'Uncategorized'}
               </span>
               <span
                 style={{

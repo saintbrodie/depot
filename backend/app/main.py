@@ -40,9 +40,9 @@ async def lifespan(_app: FastAPI):
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
-        title="Depot — Internal Unreal Engine Asset Library",
+        title="Depot — Creative Asset Library",
         version="0.1.0",
-        description="Read-only, non-destructive digital asset management API for Unreal Engine collections.",
+        description="Self-hosted creative asset library for browsing, organizing, and previewing your folders.",
         docs_url="/api/docs",
         redoc_url="/api/redoc",
         openapi_url="/api/openapi.json",

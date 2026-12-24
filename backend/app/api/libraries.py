@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import string
 import time
 from dataclasses import asdict
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -102,6 +105,103 @@ class DerivativesRequest(BaseModel):
 def list_libraries(request: Request, user: User = Depends(require_search), db: Session = Depends(get_db)):
     libs = db.scalars(select(Library).where(library_access(Library.id, user.id)).order_by(Library.created_at.asc()))
     return {"items": [_visible_library(db, lib, user, request) for lib in libs]}
+
+
+def _default_browse_roots() -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(name: str, p: Path) -> None:
+        raw = str(p)
+        key = raw.lower() if os.name == "nt" else raw
+        if key in seen:
+            return
+        try:
+            if p.is_dir():
+                seen.add(key)
+                entries.append({"name": name, "path": raw})
+        except OSError:
+            pass
+
+    if os.name == "nt":
+        for letter in string.ascii_uppercase:
+            drive = Path(f"{letter}:\\")
+            _add(f"{letter}:\\", drive)
+        home = Path.home()
+        if home.is_dir():
+            _add(f"Home ({home.name})", home)
+    else:
+        for label, cand in (
+            ("Assets (/assets)", Path("/assets")),
+            ("Mounts (/mnt)", Path("/mnt")),
+            ("Volumes (/Volumes)", Path("/Volumes")),
+            ("Media (/media)", Path("/media")),
+            (f"Home ({Path.home().name})", Path.home()),
+            ("Root (/)", Path("/")),
+        ):
+            _add(label, cand)
+    return entries
+
+
+@router.get("/browse")
+def browse_folders(
+    path: str | None = Query(default=None),
+    _admin: User = Depends(require_admin),
+):
+    """Strictly read-only directory browser for picking library folders (lists only non-symlink subfolders)."""
+    raw = (path or "").strip()
+    if "\x00" in raw:
+        raise HTTPException(status_code=400, detail="Invalid folder path")
+    if not raw:
+        return {
+            "current_path": "",
+            "parent_path": None,
+            "entries": _default_browse_roots(),
+            "truncated": False,
+        }
+
+    target = Path(raw)
+    try:
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Folder not found")
+        if not target.is_dir():
+            raise HTTPException(status_code=400, detail="Selected path is not a folder")
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Unable to open folder: {exc}") from exc
+
+    max_entries = 250
+    subdirs: list[dict[str, str]] = []
+    truncated = False
+    try:
+        with os.scandir(str(target)) as it:
+            for entry in it:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    subdirs.append({"name": entry.name, "path": entry.path})
+                except OSError:
+                    continue
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=f"Permission denied opening folder: {exc}") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Unable to read folder: {exc}") from exc
+
+    subdirs.sort(key=lambda item: item["name"].casefold())
+    if len(subdirs) > max_entries:
+        subdirs = subdirs[:max_entries]
+        truncated = True
+
+    resolved_str = str(target)
+    parent = target.parent
+    parent_path = "" if parent == target else str(parent)
+    return {
+        "current_path": resolved_str,
+        "parent_path": parent_path,
+        "entries": subdirs,
+        "truncated": truncated,
+    }
 
 
 def _visible_library(db: Session, library: Library, user: User, request: Request):

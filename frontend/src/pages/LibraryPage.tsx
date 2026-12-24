@@ -975,7 +975,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       )}
 
       <main className="library-main">
-        <h1 className="sr-only">Unreal Engine Asset Library</h1>
+        <h1 className="sr-only">Depot Asset Library</h1>
 
         <div className="shelf-tabs" role="tablist" aria-label="Asset shelves">
           {(
@@ -1174,7 +1174,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
             <p>
               {activeFilterCount > 0 || searchQuery
                 ? 'Try clearing a filter or broadening your search.'
-                : 'Scan your configured Unreal Engine library in Storage & Libraries to populate the catalog.'}
+                : 'Add or scan a library in Storage & Libraries to populate your catalog.'}
             </p>
             {activeFilterCount > 0 && (
               <button type="button" className="btn btn-primary" onClick={clearFilters}>

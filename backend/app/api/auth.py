@@ -31,9 +31,11 @@ from app.core.security import (
     verify_password,
 )
 from app.database import get_db
-from app.models.job import AppSetting
+from app.models.job import AppSetting, BackgroundJob
+from app.models.library import Library
 from app.models.user import ApiToken, User
 from app.services.catalog_access import Operation
+from app.services.jobs import enqueue_job
 
 router = APIRouter(prefix="/api", tags=["auth"])
 
@@ -83,13 +85,114 @@ class UpdateUserRequest(BaseModel):
     password: str | None = Field(default=None, min_length=8)
 
 
+class SetupCompleteRequest(BaseModel):
+    auth_required: bool | None = None
+    no_login_role: str | None = Field(default=None, pattern="^(user|admin)$")
+    enrich_enabled: bool | None = None
+    current_password: str | None = None
+    new_password: str | None = Field(default=None, min_length=8)
+    scan_library_ids: list[str] = Field(default_factory=list)
+
+
+def _upsert_setting(db: Session, key: str, value: object, description: str = "") -> None:
+    row = db.get(AppSetting, key)
+    if row:
+        row.value_json = json.dumps(value)
+    else:
+        db.add(AppSetting(key=key, value_json=json.dumps(value), description=description))
+
+
+def is_setup_needed(db: Session) -> bool:
+    """Return True only for fresh installs with no libraries and no setup_completed marker."""
+    marker = db.get(AppSetting, "setup_completed")
+    if marker and marker.value_json:
+        try:
+            if json.loads(marker.value_json) is True:
+                return False
+        except (TypeError, ValueError):
+            pass
+    lib_count = db.scalar(select(func.count(Library.id))) or 0
+    return lib_count == 0
+
+
 @router.get("/auth/config")
 def get_auth_config(db: Session = Depends(get_db)):
     return {
         "auth_required": is_auth_required(db),
         "allow_self_registration": is_self_registration_allowed(db),
         "no_login_role": get_no_login_role(db),
+        "needs_setup": is_setup_needed(db),
     }
+
+
+@router.get("/setup/status")
+def get_setup_status(db: Session = Depends(get_db)):
+    lib_count = db.scalar(select(func.count(Library.id))) or 0
+    return {
+        "needs_setup": is_setup_needed(db),
+        "has_libraries": lib_count > 0,
+        "auth_required": is_auth_required(db),
+        "no_login_role": get_no_login_role(db),
+    }
+
+
+@router.post("/setup/complete")
+def complete_setup(
+    body: SetupCompleteRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    if body.new_password:
+        if not body.current_password or not verify_password(body.current_password, admin.password_hash):
+            raise HTTPException(status_code=400, detail="Current password is incorrect")
+        admin.password_hash = hash_password(body.new_password)
+        admin.must_change_password = False
+
+    if body.auth_required is not None:
+        _upsert_setting(db, "auth_required", bool(body.auth_required), "Require login to access Depot")
+    if body.no_login_role is not None:
+        _upsert_setting(db, "no_login_role", body.no_login_role, "Visitor access level in No-Login Mode: 'user' or 'admin'")
+    if body.enrich_enabled is not None:
+        _upsert_setting(db, "enrich_enabled", bool(body.enrich_enabled), "Auto-fetch public store metadata for Unreal packs")
+
+    _upsert_setting(db, "setup_completed", True, "First-time setup wizard completed")
+    db.commit()
+
+    queued_scans: list[str] = []
+    for lib_id in dict.fromkeys(body.scan_library_ids):
+        lib = db.get(Library, lib_id)
+        if lib is None:
+            continue
+        existing = db.scalar(
+            select(BackgroundJob)
+            .where(
+                BackgroundJob.library_id == lib.id,
+                BackgroundJob.job_type == "scan_library",
+                BackgroundJob.status.in_(["queued", "running"]),
+            )
+            .limit(1)
+        )
+        if existing is None:
+            job = enqueue_job(
+                db,
+                "scan_library",
+                library_id=lib.id,
+                payload={"force": False, "compute_dir_sizes": False},
+                created_by=admin.id,
+            )
+            queued_scans.append(job.id)
+
+    log_audit(
+        db,
+        "setup_completed",
+        "settings",
+        "setup",
+        user=admin,
+        details={"queued_scans": len(queued_scans), "auth_required": body.auth_required},
+        ip_address=get_client_ip(request),
+    )
+    return {"status": "completed", "needs_setup": False, "queued_scans": queued_scans}
 
 
 @router.patch("/auth/access-settings")
@@ -250,6 +353,7 @@ def me(
         "allow_self_registration": is_self_registration_allowed(db),
         "no_login_role": get_no_login_role(db),
         "is_authenticated_session": opt_user is not None,
+        "needs_setup": is_setup_needed(db),
     }
 
 

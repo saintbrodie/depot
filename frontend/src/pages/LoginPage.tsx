@@ -3,7 +3,7 @@ import { Eye, EyeOff, Lock, UserPlus } from 'lucide-react';
 import { useAuth } from '../AuthContext';
 
 export const LoginPage: React.FC = () => {
-  const { login, register, allowSelfRegistration } = useAuth();
+  const { login, register, allowSelfRegistration, needsSetup } = useAuth();
   const [mode, setMode] = useState<'login' | 'register'>('login');
 
   const [username, setUsername] = useState('admin');
@@ -79,8 +79,22 @@ export const LoginPage: React.FC = () => {
             }}
           />
           <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-            Internal Unreal Engine Asset Library
+            Creative Asset Library
           </div>
+          {needsSetup && (
+            <div
+              style={{
+                fontSize: 12,
+                color: '#fcd34d',
+                background: 'rgba(245,158,11,0.1)',
+                border: '1px solid rgba(245,158,11,0.3)',
+                borderRadius: 'var(--radius-sm)',
+                padding: '6px 10px',
+              }}
+            >
+              First-time setup ready — sign in to launch the quick setup wizard.
+            </div>
+          )}
         </div>
 
         {allowSelfRegistration && (
@@ -230,7 +244,7 @@ export const LoginPage: React.FC = () => {
         <div style={{ marginTop: 20, fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
           {mode === 'register'
             ? 'New accounts receive standard user permissions (browse, search, collections, downloads). Admins can change roles anytime.'
-            : 'Read-only catalog connected to internal asset storage. Source files are never modified, moved, or deleted.'}
+            : 'Your files stay untouched — Depot catalogs and previews your folders without modifying originals.'}
         </div>
       </div>
     </div>

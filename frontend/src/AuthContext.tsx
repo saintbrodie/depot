@@ -25,6 +25,8 @@ interface AuthContextValue {
   isAuthenticatedSession: boolean;
   isGuest: boolean;
   allowSelfRegistration: boolean;
+  needsSetup: boolean;
+  markSetupComplete: () => void;
   adminLoginOpen: boolean;
   openAdminLogin: () => void;
   closeAdminLogin: () => void;
@@ -45,6 +47,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [noLoginRole, setNoLoginRole] = useState<'user' | 'admin'>('user');
   const [isAuthenticatedSession, setIsAuthenticatedSession] = useState(false);
   const [allowSelfRegistration, setAllowSelfRegistration] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   // Admin unlock modal (for signing into Admin while browsing in No-Login guest mode)
@@ -69,9 +72,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         auth_required: boolean;
         allow_self_registration: boolean;
         no_login_role?: 'user' | 'admin';
+        needs_setup?: boolean;
       }>('/api/auth/config');
       setAuthRequired(cfg.auth_required);
       setAllowSelfRegistration(cfg.allow_self_registration);
+      if (typeof cfg.needs_setup === 'boolean') setNeedsSetup(cfg.needs_setup);
       if (cfg.no_login_role === 'admin' || cfg.no_login_role === 'user') {
         setNoLoginRole(cfg.no_login_role);
       }
@@ -86,9 +91,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         auth_required: boolean;
         allow_self_registration: boolean;
         no_login_role?: 'user' | 'admin';
+        needs_setup?: boolean;
       }>('/api/auth/config');
       setAuthRequired(cfg.auth_required);
       setAllowSelfRegistration(cfg.allow_self_registration);
+      if (typeof cfg.needs_setup === 'boolean') setNeedsSetup(cfg.needs_setup);
       if (cfg.no_login_role === 'admin' || cfg.no_login_role === 'user') {
         setNoLoginRole(cfg.no_login_role);
       }
@@ -102,10 +109,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         allow_self_registration?: boolean;
         no_login_role?: 'user' | 'admin';
         is_authenticated_session?: boolean;
+        needs_setup?: boolean;
       }>('/api/auth/me');
       setUser(res.user);
       if (typeof res.auth_required === 'boolean') setAuthRequired(res.auth_required);
       if (typeof res.allow_self_registration === 'boolean') setAllowSelfRegistration(res.allow_self_registration);
+      if (typeof res.needs_setup === 'boolean') setNeedsSetup(res.needs_setup);
       if (res.no_login_role === 'admin' || res.no_login_role === 'user') setNoLoginRole(res.no_login_role);
       setIsAuthenticatedSession(Boolean(res.is_authenticated_session));
     } catch (err) {
@@ -197,6 +206,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const markSetupComplete = useCallback(() => {
+    setNeedsSetup(false);
+  }, []);
+
   const isGuest = Boolean(user?.is_guest);
 
   return (
@@ -209,6 +222,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticatedSession,
         isGuest,
         allowSelfRegistration,
+        needsSetup,
+        markSetupComplete,
         adminLoginOpen,
         openAdminLogin,
         closeAdminLogin,

@@ -616,7 +616,7 @@ export const AssetDetailPage: React.FC = () => {
                   </button>
                 </div>
                 {manifestLoading ? (
-                  <div style={{ padding: 24, color: 'var(--text-muted)' }}>Reading package contents (read-only)…</div>
+                  <div style={{ padding: 24, color: 'var(--text-muted)' }}>Reading package contents…</div>
                 ) : manifest?.error ? (
                   <div style={{ color: '#fda4af' }}>{manifest.error}</div>
                 ) : filteredEntries.length === 0 ? (
@@ -849,7 +849,7 @@ export const AssetDetailPage: React.FC = () => {
 
             {/* Network Path */}
             {asset.display_path && <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
-              <h2 style={sectionHeadingStyle}>Read-Only Network Source Path</h2>
+              <h2 style={sectionHeadingStyle}>Source Location</h2>
               <div className="path-box">
                 <span style={{ fontSize: 11.5 }}>{asset.display_path}</span>
                 <button type="button" className="btn btn-sm" onClick={() => copyText(asset.display_path, 'network path')}>

@@ -8,6 +8,7 @@ import { AssetDetailPage } from './pages/AssetDetailPage';
 import { CollectionsPage } from './pages/CollectionsPage';
 import { LibraryPage } from './pages/LibraryPage';
 import { LoginPage } from './pages/LoginPage';
+import { SetupWizardPage } from './pages/SetupWizardPage';
 import { StorageLibrariesPage } from './pages/StorageLibrariesPage';
 
 const AdminRouteGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -36,7 +37,7 @@ const AdminRouteGate: React.FC<{ children: React.ReactNode }> = ({ children }) =
 };
 
 const AuthenticatedApp: React.FC = () => {
-  const { user, loading } = useAuth();
+  const { user, loading, needsSetup } = useAuth();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const urlQ = location.pathname === '/' ? searchParams.get('q') || '' : '';
@@ -71,6 +72,18 @@ const AuthenticatedApp: React.FC = () => {
 
   if (!user) {
     return <LoginPage />;
+  }
+
+  if (user.role === 'admin' && needsSetup && location.pathname === '/') {
+    return <Navigate to="/setup" replace />;
+  }
+
+  if (location.pathname === '/setup') {
+    return (
+      <AdminRouteGate>
+        <SetupWizardPage />
+      </AdminRouteGate>
+    );
   }
 
   return (

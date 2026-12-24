@@ -274,7 +274,7 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
           <input
             ref={searchRef}
             type="text"
-            aria-label="Search Unreal assets"
+            aria-label="Search assets"
             placeholder="Search assets, tags, publishers, UE versions..."
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
@@ -621,7 +621,7 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
         title="API & MCP Access Tokens"
       >
         <p style={{ color: 'var(--text-secondary)', marginTop: 0, fontSize: 13 }}>
-          Use Bearer tokens for automated clients and the optional MCP server. Tokens inherit your role and read-only storage boundaries.
+          Use Bearer tokens for automated clients and the optional MCP server. Tokens inherit your role and library access permissions.
         </p>
         <div
           style={{
@@ -635,7 +635,7 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
           }}
         >
           <strong>Scopes:</strong> <code className="mono">read</code> allows browsing, search, and metadata lookup;{' '}
-          <code className="mono">download</code> allows streaming package archives from read-only storage.
+          <code className="mono">download</code> allows streaming files and archives from connected libraries.
         </div>
 
         <form onSubmit={handleCreateToken} style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
