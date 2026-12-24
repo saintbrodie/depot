@@ -5,6 +5,7 @@ import {
   Box,
   Camera,
   Check,
+  Cpu,
   FolderOpen,
   Globe,
   HardDrive,
@@ -12,12 +13,22 @@ import {
   Loader2,
   Lock,
   Plus,
+  RefreshCw,
+  Server,
   Sparkles,
   Trash2,
+  Wifi,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
+import {
+  AI_PROVIDER_PRESETS,
+  AiHostRecord,
+  AiProbeResponse,
+  AiProviderKey,
+  formatAiProvider,
+} from '../components/AiHostsPanel';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 
 interface AddedLib {
@@ -25,6 +36,20 @@ interface AddedLib {
   name: string;
   library_type: string;
   root_path: string;
+}
+
+interface NetworkState {
+  expose_to_lan: boolean;
+  configured_port: number;
+  effective_host: string;
+  effective_port: number;
+  is_exposed_now: boolean;
+  restart_required: boolean;
+  can_auto_restart: boolean;
+  hostname: string;
+  primary_lan_ip: string | null;
+  lan_urls: { label: string; url: string }[];
+  restarting?: boolean;
 }
 
 const LIBRARY_PRESETS = [
@@ -55,14 +80,23 @@ function folderBasename(p: string): string {
 }
 
 export const SetupWizardPage: React.FC = () => {
-  const { authRequired: initialAuthReq, noLoginRole: initialNoLoginRole, markSetupComplete, refreshAuthConfig, notify } = useAuth();
+  const {
+    authRequired: initialAuthReq,
+    noLoginRole: initialNoLoginRole,
+    markSetupComplete,
+    refreshAuthConfig,
+    notify,
+  } = useAuth();
   const navigate = useNavigate();
 
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
 
-  // Step 1 — Access & optional password change
+  // Step 1 — Access, LAN & optional password change
   const [requireLogin, setRequireLogin] = useState(initialAuthReq);
   const [openRole, setOpenRole] = useState<'user' | 'admin'>(initialNoLoginRole);
+  const [initialNetwork, setInitialNetwork] = useState<NetworkState | null>(null);
+  const [exposeToLan, setExposeToLan] = useState(false);
+  const [portInput, setPortInput] = useState('8000');
   const [showPwChange, setShowPwChange] = useState(false);
   const [curPw, setCurPw] = useState('');
   const [newPw, setNewPw] = useState('');
@@ -79,18 +113,42 @@ export const SetupWizardPage: React.FC = () => {
   const [addBusy, setAddBusy] = useState(false);
   const [startScanOnFinish, setStartScanOnFinish] = useState(true);
 
-  // Step 3 — Finish
+  // Step 3 — AI & Models (optional)
+  const [aiHosts, setAiHosts] = useState<AiHostRecord[]>([]);
+  const [aiProvider, setAiProvider] = useState<AiProviderKey>('ollama');
+  const [aiName, setAiName] = useState('Local Ollama');
+  const [aiNameTouched, setAiNameTouched] = useState(false);
+  const [aiUrl, setAiUrl] = useState('http://127.0.0.1:11434');
+  const [aiProbeBusy, setAiProbeBusy] = useState(false);
+  const [aiProbeResult, setAiProbeResult] = useState<AiProbeResponse | null>(null);
+  const [aiProbeError, setAiProbeError] = useState('');
+  const [aiModels, setAiModels] = useState<string[]>([]);
+  const [aiEmbedModel, setAiEmbedModel] = useState('');
+  const [aiVisionModel, setAiVisionModel] = useState('');
+  const [aiSaveBusy, setAiSaveBusy] = useState(false);
+
+  // Step 4 — Finish
   const [enrichEnabled, setEnrichEnabled] = useState(true);
   const [finishBusy, setFinishBusy] = useState(false);
   const [stepError, setStepError] = useState('');
 
-  // Load any already-created libraries if the user revisits /setup
+  // Load existing libraries, AI hosts, and network settings if revisiting /setup
   useEffect(() => {
     api<{ items: AddedLib[] }>('/api/libraries')
       .then((res) => {
-        if (Array.isArray(res.items) && res.items.length > 0) {
-          setAddedLibs(res.items);
-        }
+        if (Array.isArray(res.items) && res.items.length > 0) setAddedLibs(res.items);
+      })
+      .catch(() => {});
+    api<{ items: AiHostRecord[] }>('/api/ai/hosts')
+      .then((res) => {
+        if (Array.isArray(res.items) && res.items.length > 0) setAiHosts(res.items);
+      })
+      .catch(() => {});
+    api<NetworkState>('/api/admin/network')
+      .then((net) => {
+        setInitialNetwork(net);
+        setExposeToLan(Boolean(net.expose_to_lan));
+        setPortInput(String(net.configured_port ?? net.effective_port ?? 8000));
       })
       .catch(() => {});
   }, []);
@@ -178,8 +236,132 @@ export const SetupWizardPage: React.FC = () => {
     }
   };
 
+  const handleSelectAiProvider = (next: AiProviderKey) => {
+    const preset = AI_PROVIDER_PRESETS.find((p) => p.key === next);
+    if (!preset) return;
+    setAiProvider(next);
+    setAiUrl(preset.defaultUrl);
+    if (!aiNameTouched) setAiName(preset.defaultName);
+    setAiProbeResult(null);
+    setAiProbeError('');
+    setAiModels([]);
+  };
+
+  const handleTestAiEndpoint = async () => {
+    const trimmed = aiUrl.trim();
+    if (!trimmed) {
+      setAiProbeError('Enter a server URL first.');
+      return;
+    }
+    setAiProbeBusy(true);
+    setAiProbeError('');
+    setAiProbeResult(null);
+    try {
+      const res = await api<AiProbeResponse>('/api/ai/probe', {
+        method: 'POST',
+        body: JSON.stringify({ provider: aiProvider, endpoint_url: trimmed, timeout_seconds: 10 }),
+      });
+      setAiProbeResult(res);
+      const names = (res.models || []).map((m) => m.name).filter(Boolean);
+      setAiModels(names);
+      if (!res.reachable) {
+        setAiProbeError(res.error || 'Could not reach server. Make sure it is running and reachable on your LAN.');
+      }
+    } catch (err: any) {
+      setAiProbeError(err.message || 'Could not test server URL.');
+    } finally {
+      setAiProbeBusy(false);
+    }
+  };
+
+  const handleAddAiHost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStepError('');
+    const finalName = aiName.trim();
+    const finalUrl = aiUrl.trim();
+    if (finalName.length < 2) {
+      setStepError('Enter a server name (at least 2 characters).');
+      return;
+    }
+    if (!finalUrl) {
+      setStepError('Enter a server URL.');
+      return;
+    }
+    const models: Record<string, string> = {};
+    const ops: string[] = [];
+    if (aiEmbedModel.trim()) {
+      models.text_embed = aiEmbedModel.trim();
+      ops.push('text_embed');
+    }
+    if (aiVisionModel.trim()) {
+      models.vision = aiVisionModel.trim();
+      ops.push('vision');
+    }
+    setAiSaveBusy(true);
+    try {
+      const created = await api<AiHostRecord>('/api/ai/hosts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: finalName,
+          provider: aiProvider,
+          endpoint_url: finalUrl,
+          enabled: true,
+          paused: false,
+          enabled_operations: ops,
+          models,
+          schedule_mode: 'immediate',
+        }),
+      });
+      setAiHosts((prev) => [...prev, created]);
+      setAiEmbedModel('');
+      setAiVisionModel('');
+      setAiNameTouched(false);
+      setAiProbeResult(null);
+      setAiProbeError('');
+      setAiModels([]);
+      const preset = AI_PROVIDER_PRESETS.find((p) => p.key === aiProvider);
+      if (preset) setAiName(preset.defaultName);
+      notify(`Connected "${created.name}"`, 'success');
+    } catch (err: any) {
+      setStepError(err.message || 'Could not add AI server');
+    } finally {
+      setAiSaveBusy(false);
+    }
+  };
+
+  const handleRemoveAiHost = async (host: AiHostRecord) => {
+    try {
+      await api(`/api/ai/hosts/${host.id}`, { method: 'DELETE' });
+      setAiHosts((prev) => prev.filter((item) => item.id !== host.id));
+    } catch (err: any) {
+      notify(err.message || 'Could not remove AI server', 'error');
+    }
+  };
+
+  const parsedPort = Number(portInput.trim());
+  const portValid = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535;
+  const networkChanged =
+    Boolean(initialNetwork) &&
+    (exposeToLan !== Boolean(initialNetwork?.expose_to_lan) ||
+      (portValid && parsedPort !== (initialNetwork?.configured_port ?? initialNetwork?.effective_port)));
+
+  const previewLanUrls = (initialNetwork?.lan_urls || []).map((entry) => {
+    if (!portValid) return entry;
+    try {
+      const u = new URL(entry.url);
+      u.port = String(parsedPort);
+      return { ...entry, url: u.toString().replace(/\/$/, '') };
+    } catch {
+      return entry;
+    }
+  });
+
   const handleFinish = async (skip = false) => {
     setStepError('');
+    if (!skip && exposeToLan && !portValid) {
+      setStepError('Port must be a whole number between 1 and 65535.');
+      return;
+    }
     setFinishBusy(true);
     try {
       const payload: Record<string, unknown> = {
@@ -203,13 +385,70 @@ export const SetupWizardPage: React.FC = () => {
       });
       markSetupComplete();
       await refreshAuthConfig();
-      if (res.queued_scans && res.queued_scans.length > 0) {
-        window.dispatchEvent(new Event('depot:jobs-changed'));
-        notify(`Setup complete! Scanning ${res.queued_scans.length} librar${res.queued_scans.length === 1 ? 'y' : 'ies'}…`, 'success');
-      } else {
-        notify('Setup complete!', 'success');
+
+      // Apply LAN/port preferences if modified during onboarding
+      let redirected = false;
+      if (!skip && networkChanged && initialNetwork) {
+        try {
+          const netRes = await api<NetworkState>('/api/admin/network', {
+            method: 'PATCH',
+            body: JSON.stringify({
+              expose_to_lan: exposeToLan,
+              port: portValid ? parsedPort : initialNetwork.configured_port,
+              auto_restart: true,
+            }),
+          });
+          if (netRes.restarting && portValid && parsedPort !== initialNetwork.effective_port) {
+            const newOrigin = `${window.location.protocol}//${window.location.hostname}:${parsedPort}`;
+            notify(`Applying port ${parsedPort} — opening Depot…`, 'info');
+            const deadline = Date.now() + 18000;
+            await new Promise((r) => setTimeout(r, 900));
+            while (Date.now() < deadline) {
+              try {
+                const probe = await fetch(`${newOrigin}/api/health`, { mode: 'cors' });
+                if (probe.ok) {
+                  window.location.assign(`${newOrigin}/`);
+                  redirected = true;
+                  break;
+                }
+              } catch {
+                // waiting for restart
+              }
+              await new Promise((r) => setTimeout(r, 500));
+            }
+          } else if (netRes.restarting) {
+            notify('Applying LAN access settings…', 'info');
+            const deadline = Date.now() + 15000;
+            await new Promise((r) => setTimeout(r, 900));
+            while (Date.now() < deadline) {
+              try {
+                const probe = await fetch('/api/health');
+                if (probe.ok) break;
+              } catch {
+                // waiting for restart
+              }
+              await new Promise((r) => setTimeout(r, 500));
+            }
+          } else if (netRes.restart_required) {
+            notify('LAN settings saved — restart Depot to apply.', 'info');
+          }
+        } catch (netErr: any) {
+          notify(netErr.message || 'Could not apply LAN settings — you can update them in Admin → Network & LAN.', 'info');
+        }
       }
-      navigate('/', { replace: true });
+
+      if (!redirected) {
+        if (res.queued_scans && res.queued_scans.length > 0) {
+          window.dispatchEvent(new Event('depot:jobs-changed'));
+          notify(
+            `Setup complete! Scanning ${res.queued_scans.length} librar${res.queued_scans.length === 1 ? 'y' : 'ies'}…`,
+            'success'
+          );
+        } else {
+          notify('Setup complete!', 'success');
+        }
+        navigate('/', { replace: true });
+      }
     } catch (err: any) {
       setStepError(err.message || 'Could not finish setup');
     } finally {
@@ -219,7 +458,7 @@ export const SetupWizardPage: React.FC = () => {
 
   return (
     <div className="login-shell" style={{ padding: '28px 16px' }}>
-      <div className="login-card" style={{ maxWidth: 620, width: '100%' }}>
+      <div className="login-card" style={{ maxWidth: 660, width: '100%' }}>
         {/* Header & Wordmark */}
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 10, marginBottom: 20 }}>
           <img
@@ -237,11 +476,12 @@ export const SetupWizardPage: React.FC = () => {
         </div>
 
         {/* Step Indicator */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, marginBottom: 22 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6, marginBottom: 22 }}>
           {[
-            { num: 1, label: 'Access' },
+            { num: 1, label: 'Access & LAN' },
             { num: 2, label: 'Libraries' },
-            { num: 3, label: 'Finish' },
+            { num: 3, label: 'AI & Models' },
+            { num: 4, label: 'Finish' },
           ].map((item) => {
             const active = step === item.num;
             const done = step > item.num;
@@ -252,17 +492,18 @@ export const SetupWizardPage: React.FC = () => {
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  gap: 6,
-                  padding: '7px 10px',
+                  gap: 5,
+                  padding: '7px 8px',
                   borderRadius: 'var(--radius-sm)',
                   border: `1px solid ${active ? 'var(--accent)' : done ? 'rgba(52,211,153,0.4)' : 'var(--border-subtle)'}`,
                   background: active ? 'var(--accent-soft)' : done ? 'rgba(52,211,153,0.08)' : 'var(--bg-input)',
-                  fontSize: 12.5,
+                  fontSize: 12,
                   fontWeight: active ? 600 : 500,
                   color: active ? 'var(--text-primary)' : done ? '#6ee7b7' : 'var(--text-muted)',
+                  textAlign: 'center',
                 }}
               >
-                {done ? <Check size={13} /> : <span>{item.num}.</span>}
+                {done ? <Check size={12} /> : <span>{item.num}.</span>}
                 <span>{item.label}</span>
               </div>
             );
@@ -285,7 +526,7 @@ export const SetupWizardPage: React.FC = () => {
           </div>
         )}
 
-        {/* Step 1: Access & Password */}
+        {/* Step 1: Access, LAN & Password */}
         {step === 1 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div style={{ fontSize: 13.5, fontWeight: 600 }}>How should people access Depot?</div>
@@ -336,6 +577,72 @@ export const SetupWizardPage: React.FC = () => {
               </button>
             </div>
 
+            {/* LAN Sharing */}
+            <div
+              style={{
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--bg-input)',
+                padding: 13,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={exposeToLan}
+                  onChange={(e) => setExposeToLan(e.target.checked)}
+                  style={{ marginTop: 3 }}
+                />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5, fontWeight: 600 }}>
+                    <Wifi size={14} color={exposeToLan ? 'var(--cyan)' : 'var(--text-secondary)'} /> Share on Local Network (LAN)
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2, lineHeight: 1.4 }}>
+                    Allow phones, tablets, and other computers on your home or studio Wi-Fi to open Depot.
+                  </div>
+                </div>
+              </label>
+
+              {exposeToLan && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingLeft: 24 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <label htmlFor="setup-lan-port" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Port</label>
+                    <input
+                      id="setup-lan-port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      className="input mono"
+                      style={{ width: 104 }}
+                      value={portInput}
+                      onChange={(e) => setPortInput(e.target.value)}
+                    />
+                    {!portValid && <span style={{ fontSize: 12, color: '#fda4af' }}>1–65535</span>}
+                  </div>
+                  {previewLanUrls.length > 0 && (
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      <span>Devices on your network can open:</span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {previewLanUrls.map((entry) => (
+                          <span key={entry.url} className="badge badge-cyan mono" style={{ fontSize: 11.5 }}>
+                            {entry.url}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    {initialNetwork?.can_auto_restart === false
+                      ? 'Applies on next restart (or restart container in Docker).'
+                      : 'Applies automatically when you click Finish (takes 2–3 seconds).'}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12 }}>
               <button
                 type="button"
@@ -377,7 +684,7 @@ export const SetupWizardPage: React.FC = () => {
               <button type="button" className="btn btn-ghost" disabled={finishBusy} onClick={() => handleFinish(true)}>
                 Skip Setup
               </button>
-              <button type="button" className="btn btn-primary" onClick={() => setStep(2)}>
+              <button type="button" className="btn btn-primary" onClick={() => { setStepError(''); setStep(2); }}>
                 Next: Add Libraries <ArrowRight size={15} />
               </button>
             </div>
@@ -524,14 +831,218 @@ export const SetupWizardPage: React.FC = () => {
                 <ArrowLeft size={15} /> Back
               </button>
               <button type="button" className="btn btn-primary" onClick={() => { setStepError(''); setStep(3); }}>
-                {addedLibs.length > 0 ? 'Next: Finish' : 'Skip for Now'} <ArrowRight size={15} />
+                {addedLibs.length > 0 ? 'Next: AI & Models' : 'Skip for Now'} <ArrowRight size={15} />
               </button>
             </div>
           </div>
         )}
 
-        {/* Step 3: Finish */}
+        {/* Step 3: AI & Models (Optional) */}
         {step === 3 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+              Optionally connect <strong>Ollama</strong> or <strong>LM Studio</strong> on this computer or another machine on your LAN for smart descriptions and semantic search. Browsing and keyword search always work without AI.
+            </div>
+
+            <form onSubmit={handleAddAiHost} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 8 }}>
+                {AI_PROVIDER_PRESETS.map((preset) => {
+                  const active = aiProvider === preset.key;
+                  return (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      onClick={() => handleSelectAiProvider(preset.key)}
+                      style={{
+                        textAlign: 'left',
+                        padding: '10px 12px',
+                        borderRadius: 'var(--radius-sm)',
+                        border: `1px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
+                        background: active ? 'var(--accent-soft)' : 'var(--bg-input)',
+                        color: 'var(--text-primary)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, marginBottom: 2 }}>
+                        <Cpu size={14} color={active ? 'var(--accent)' : 'var(--text-secondary)'} /> {preset.label}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.3 }}>{preset.desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="field">
+                <label htmlFor="setup-ai-url">Server URL</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    id="setup-ai-url"
+                    className="input mono"
+                    style={{ flex: 1, minWidth: 0 }}
+                    placeholder={aiProvider === 'ollama' ? 'http://127.0.0.1:11434' : 'http://127.0.0.1:1234'}
+                    value={aiUrl}
+                    onChange={(e) => {
+                      setAiUrl(e.target.value);
+                      setAiProbeResult(null);
+                      setAiProbeError('');
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ flexShrink: 0 }}
+                    disabled={aiProbeBusy || !aiUrl.trim()}
+                    onClick={handleTestAiEndpoint}
+                  >
+                    {aiProbeBusy ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />} Test &amp; Find Models
+                  </button>
+                </div>
+                {aiProbeResult?.reachable && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#6ee7b7', marginTop: 4 }}>
+                    <Check size={12} /> Connected · {aiModels.length} model{aiModels.length === 1 ? '' : 's'} found
+                  </div>
+                )}
+                {aiProbeError && (
+                  <div style={{ fontSize: 12, color: '#fda4af', marginTop: 4 }}>{aiProbeError}</div>
+                )}
+              </div>
+
+              <div className="field">
+                <label htmlFor="setup-ai-name">Server Name</label>
+                <input
+                  id="setup-ai-name"
+                  className="input"
+                  placeholder="e.g. Local Ollama, Mac Studio"
+                  value={aiName}
+                  onChange={(e) => {
+                    setAiNameTouched(true);
+                    setAiName(e.target.value);
+                  }}
+                />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 }}>
+                <div className="field">
+                  <label htmlFor="setup-ai-embed">Embedding Model (optional)</label>
+                  <input
+                    id="setup-ai-embed"
+                    list="setup-ai-models-list"
+                    className="input mono"
+                    placeholder="e.g. nomic-embed-text"
+                    value={aiEmbedModel}
+                    onChange={(e) => setAiEmbedModel(e.target.value)}
+                  />
+                  {aiModels.length > 0 && (
+                    <select
+                      className="select"
+                      aria-label="Pick discovered embedding model"
+                      style={{ marginTop: 6 }}
+                      value={aiModels.includes(aiEmbedModel) ? aiEmbedModel : ''}
+                      onChange={(e) => { if (e.target.value) setAiEmbedModel(e.target.value); }}
+                    >
+                      <option value="">Pick discovered model…</option>
+                      {aiModels.map((m) => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="field">
+                  <label htmlFor="setup-ai-vision">Vision Model (optional)</label>
+                  <input
+                    id="setup-ai-vision"
+                    list="setup-ai-models-list"
+                    className="input mono"
+                    placeholder="e.g. llama3.2-vision"
+                    value={aiVisionModel}
+                    onChange={(e) => setAiVisionModel(e.target.value)}
+                  />
+                  {aiModels.length > 0 && (
+                    <select
+                      className="select"
+                      aria-label="Pick discovered vision model"
+                      style={{ marginTop: 6 }}
+                      value={aiModels.includes(aiVisionModel) ? aiVisionModel : ''}
+                      onChange={(e) => { if (e.target.value) setAiVisionModel(e.target.value); }}
+                    >
+                      <option value="">Pick discovered model…</option>
+                      {aiModels.map((m) => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+
+              <datalist id="setup-ai-models-list">
+                {aiModels.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+
+              <button type="submit" className="btn" disabled={aiSaveBusy || !aiUrl.trim()} style={{ alignSelf: 'flex-start' }}>
+                {aiSaveBusy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />} Add AI Server
+              </button>
+            </form>
+
+            {aiHosts.length > 0 && (
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  Connected AI Servers ({aiHosts.length})
+                </div>
+                {aiHosts.map((host) => (
+                  <div
+                    key={host.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      padding: '8px 11px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-input)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Server size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: 13, fontWeight: 600 }}>{host.name}</span>
+                          <span className="badge badge-neutral">{formatAiProvider(host.provider)}</span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {host.endpoint_url}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => handleRemoveAiHost(host)}
+                      title="Remove AI server"
+                      style={{ flexShrink: 0 }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, flexWrap: 'wrap', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => { setStepError(''); setStep(2); }}>
+                <ArrowLeft size={15} /> Back
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => { setStepError(''); setStep(4); }}>
+                {aiHosts.length > 0 ? 'Next: Finish' : 'Skip for Now'} <ArrowRight size={15} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Step 4: Finish */}
+        {step === 4 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div
               style={{
@@ -550,8 +1061,16 @@ export const SetupWizardPage: React.FC = () => {
                 <strong>{requireLogin ? 'Require Sign-In' : 'Open Access (No Login)'}</strong>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Local network (LAN)</span>
+                <strong>{exposeToLan ? `Shared on port ${portValid ? parsedPort : portInput}` : 'This computer only'}</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Libraries connected</span>
                 <strong>{addedLibs.length}</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                <span style={{ color: 'var(--text-secondary)' }}>AI servers connected</span>
+                <strong>{aiHosts.length}</strong>
               </div>
               {addedLibs.length > 0 && (
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
@@ -590,11 +1109,11 @@ export const SetupWizardPage: React.FC = () => {
             </label>
 
             <div style={{ fontSize: 12, color: 'var(--text-muted)', textAlign: 'center' }}>
-              Your original files are never moved, renamed, or modified. You can change any of these settings later.
+              Your original files are never moved, renamed, or modified. You can change any of these settings later in Admin.
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4, flexWrap: 'wrap', gap: 8 }}>
-              <button type="button" className="btn" disabled={finishBusy} onClick={() => { setStepError(''); setStep(2); }}>
+              <button type="button" className="btn" disabled={finishBusy} onClick={() => { setStepError(''); setStep(3); }}>
                 <ArrowLeft size={15} /> Back
               </button>
               <button type="button" className="btn btn-primary" disabled={finishBusy} onClick={() => handleFinish(false)}>

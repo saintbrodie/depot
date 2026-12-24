@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import httpx
 from sqlalchemy import delete, select
 
 from app.models import Library, User
 from app.models.job import AppSetting, BackgroundJob
+from app.services.inference_adapters import set_inference_transport_for_tests
 
 
 def _login(client, username: str = "admin") -> None:
@@ -131,3 +133,73 @@ def test_folder_browser_lists_only_subdirs_and_enforces_admin(app_client, tmp_pa
     # Missing directory -> 404; file path -> 400.
     assert client.get("/api/libraries/browse", params={"path": str(tmp_path / "Nope")}).status_code == 404
     assert client.get("/api/libraries/browse", params={"path": str(sample / "secret.txt")}).status_code == 400
+
+
+def test_ai_probe_endpoint_validates_policy_and_discovers_models(app_client):
+    client, _factory, _ = app_client
+
+    # Non-admin denied.
+    _login(client, "artist")
+    assert (
+        client.post(
+            "/api/ai/probe",
+            json={"provider": "ollama", "endpoint_url": "http://127.0.0.1:11434"},
+        ).status_code
+        == 403
+    )
+    client.post("/api/auth/logout")
+
+    _login(client, "admin")
+
+    # Public internet URL blocked by local/LAN policy -> 422.
+    blocked = client.post(
+        "/api/ai/probe",
+        json={"provider": "ollama", "endpoint_url": "https://api.example.com"},
+    )
+    assert blocked.status_code == 422
+
+    # Mocked Ollama and LM Studio discovery + unreachable host handling.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "192.168.1.50" and request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={"models": [{"name": "nomic-embed-text:latest", "digest": "abcdef1234567890"}]},
+            )
+        if request.url.host == "192.168.1.60" and request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "qwen2.5-vl-7b"}]},
+            )
+        raise httpx.ConnectError("Connection refused", request=request)
+
+    set_inference_transport_for_tests(lambda: httpx.MockTransport(handler))
+    try:
+        ollama = client.post(
+            "/api/ai/probe",
+            json={"provider": "ollama", "endpoint_url": "http://192.168.1.50:11434"},
+        )
+        assert ollama.status_code == 200
+        assert ollama.json()["reachable"] is True
+        assert ollama.json()["provider"] == "ollama"
+        assert [m["name"] for m in ollama.json()["models"]] == ["nomic-embed-text:latest"]
+
+        lm = client.post(
+            "/api/ai/probe",
+            json={"provider": "lm_studio", "endpoint_url": "http://192.168.1.60:1234"},
+        )
+        assert lm.status_code == 200
+        assert lm.json()["reachable"] is True
+        assert lm.json()["provider"] == "lm_studio"
+        assert [m["name"] for m in lm.json()["models"]] == ["qwen2.5-vl-7b"]
+
+        offline = client.post(
+            "/api/ai/probe",
+            json={"provider": "ollama", "endpoint_url": "http://192.168.1.77:11434"},
+        )
+        assert offline.status_code == 200
+        body = offline.json()
+        assert body["reachable"] is False
+        assert body["models"] == []
+        assert body["error"]
+    finally:
+        set_inference_transport_for_tests(None)

@@ -138,8 +138,39 @@ class EnqueueInferenceRequest(BaseModel):
     trigger_mode: Literal["immediate", "scheduled", "manual"] | None = None
 
 
+class ProbeEndpointRequest(BaseModel):
+    provider: Literal["ollama", "lm_studio", "mock"]
+    endpoint_url: str = Field(min_length=1, max_length=512)
+    timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+
+
 class ReviewSuggestionRequest(BaseModel):
     decision: Literal["approved", "rejected"]
+
+
+@router.post("/ai/probe")
+def probe_endpoint(
+    body: ProbeEndpointRequest,
+    _admin: User = Depends(require_admin),
+):
+    try:
+        endpoint = validate_inference_endpoint(body.endpoint_url)
+    except InferencePolicyError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        result = get_adapter(body.provider).probe(endpoint, timeout=body.timeout_seconds)
+        if "models" not in result:
+            result["models"] = []
+        return result
+    except InferencePolicyError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except InferenceUnavailableError as exc:
+        return {
+            "reachable": False,
+            "provider": body.provider,
+            "models": [],
+            "error": str(exc)[:240],
+        }
 
 
 @router.get("/ai/hosts")

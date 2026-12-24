@@ -18,12 +18,13 @@ import { api, formatBytes, formatFormatLabel, formatJobType, formatRelativeTime 
 import { useAuth } from '../AuthContext';
 import { ConfirmDialog, PasswordResetModal, RenameModal } from '../components/Modal';
 import { PhotoReviewQueue } from '../components/PhotoReviewQueue';
+import { AiHostsPanel } from '../components/AiHostsPanel';
 import { BackgroundJob, CatalogHealth, CategorySummary, TagSummary, User } from '../types';
 
-type AdminTab = 'overview' | 'jobs' | 'issues' | 'taxonomy' | 'users' | 'network' | 'settings' | 'audit' | 'photos';
+type AdminTab = 'overview' | 'jobs' | 'issues' | 'taxonomy' | 'users' | 'network' | 'ai' | 'settings' | 'audit' | 'photos';
 type TaxonomySubTab = 'publishers' | 'tags' | 'categories';
 
-const VALID_ADMIN_TABS: AdminTab[] = ['overview', 'jobs', 'issues', 'taxonomy', 'users', 'network', 'settings', 'audit', 'photos'];
+const VALID_ADMIN_TABS: AdminTab[] = ['overview', 'jobs', 'issues', 'taxonomy', 'users', 'network', 'ai', 'settings', 'audit', 'photos'];
 const PORT_PRESETS = [8000, 8080, 8888, 3000];
 
 export const AdminDashboardPage: React.FC = () => {
@@ -534,6 +535,7 @@ export const AdminDashboardPage: React.FC = () => {
           ['taxonomy', 'Cleanup & Taxonomy'],
           ['users', 'Users & Roles'],
           ['network', 'Network & LAN'],
+          ['ai', 'AI & Models'],
           ['settings', 'Cache & Settings'],
           ['audit', 'Audit Log'],
         ] as [AdminTab, string][]).map(([k, label]) => (
@@ -1792,6 +1794,8 @@ export const AdminDashboardPage: React.FC = () => {
           )}
         </div>
       )}
+
+      {tab === 'ai' && <AiHostsPanel />}
 
       {tab === 'settings' && (
         <div className="panel">
