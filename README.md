@@ -55,7 +55,7 @@ cd depot
 
 Pass `-ExposeLan`, `-Port 8000`, or `-InstallOptionalTools` (installs FFmpeg / 7-Zip via `winget`) to `.\scripts\install.ps1` as needed. It preserves any existing `.env`, generates a strong `DEPOT_SECRET_KEY`, builds the frontend, applies Alembic migrations, and seeds defaults.
 
-Pass `-ExposeLan` to `.\scripts\start-prod.ps1` (or open **Admin → Network & LAN** to toggle **Enable LAN Access** and configure the HTTP port live) to expose Depot on `0.0.0.0`. On Windows, run `.\scripts\allow-lan-firewall.ps1` in an elevated PowerShell prompt if LAN clients cannot reach the configured port (default `8000`).
+Pass `-ExposeLan` to `.\scripts\start.ps1` (or open **Admin → Network & LAN** to toggle **Enable LAN Access** and configure the HTTP port live) to expose Depot on `0.0.0.0`. On Windows, run `.\scripts\allow-lan-firewall.ps1` in an elevated PowerShell prompt if LAN clients cannot reach the configured port (default `8000`).
 
 For local development (FastAPI auto-reload + Vite HMR):
 

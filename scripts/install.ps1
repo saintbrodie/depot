@@ -269,7 +269,7 @@ Write-Host "  Admin username: $AdminUsername"
 if ($GeneratedAdminPassword) {
     Write-Host "  Generated admin password (save now): $GeneratedAdminPassword" -ForegroundColor Yellow
 }
-Write-Host "  Start production: .\scripts\start-prod.ps1"
+Write-Host "  Start production: .\scripts\start.ps1"
 Write-Host "  Start dev server: .\scripts\dev.ps1"
 if ($ExposeLan) {
     Write-Host "  LAN firewall:     .\scripts\allow-lan-firewall.ps1 (run as Administrator if LAN clients are blocked)"

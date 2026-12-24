@@ -174,6 +174,6 @@ echo "  Admin username: ${ADMIN_USERNAME}"
 if [ -n "${GENERATED_ADMIN_PW}" ]; then
   echo "  Generated admin password (save now): ${GENERATED_ADMIN_PW}"
 fi
-echo "  Start production: ./scripts/start-prod.sh"
+echo "  Start production: ./scripts/start.sh"
 echo "  Start dev server: ./scripts/dev.sh"
 echo "  Backup database:  ./scripts/backup.sh"

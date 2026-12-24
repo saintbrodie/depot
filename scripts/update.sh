@@ -37,4 +37,4 @@ echo "[depot-update] Step 3/4: Updating and rebuilding frontend bundle..."
 echo "[depot-update] Step 4/4: Applying database migrations..."
 (cd "${BACKEND_DIR}" && "${PY}" -m alembic upgrade head)
 
-echo "[depot-update] Update complete. Restart Depot (e.g. ./scripts/start-prod.sh)."
+echo "[depot-update] Update complete. Restart Depot (e.g. ./scripts/start.sh)."

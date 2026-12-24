@@ -76,6 +76,6 @@ Under **Admin → Users & Roles**:
 
 ## Network & LAN
 Under **Admin → Network & LAN**:
-- **Expose to Network (LAN):** Toggle live binding between `127.0.0.1` and `0.0.0.0` (when running via `backend/run_server.py` or `scripts/start-prod.ps1`).
+- **Expose to Network (LAN):** Toggle live binding between `127.0.0.1` and `0.0.0.0` (when running via `backend/run_server.py` or `scripts/start.ps1`).
 - **Server Port:** Change the HTTP server port live using quick presets or a custom port, with pre-bind port-availability validation before restarting and automatic browser redirect.
 - **Detected LAN URLs & Firewall:** Copy detected LAN access URLs and the Windows Defender Firewall inbound rule command (`scripts/allow-lan-firewall.ps1`).

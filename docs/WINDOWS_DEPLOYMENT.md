@@ -37,17 +37,17 @@ Initialize database & run production build:
 
 ```powershell
 .\scripts\init-db.ps1
-.\scripts\start-prod.ps1 -RebuildFrontend
+.\scripts\start.ps1 -RebuildFrontend
 ```
 
-`scripts\start-prod.ps1` runs Depot through `backend\run_server.py`, a lightweight supervised launcher that supports live `127.0.0.1` ↔ `0.0.0.0` bind and HTTP server port switching from **Admin → Network & LAN**.
+`scripts\start.ps1` runs Depot through `backend\run_server.py`, a lightweight supervised launcher that supports live `127.0.0.1` ↔ `0.0.0.0` bind and HTTP server port switching from **Admin → Network & LAN**.
 
 ## 3. Exposing Depot on a Local Network (LAN)
 
 Either pass `-ExposeLan` on startup:
 
 ```powershell
-.\scripts\start-prod.ps1 -ExposeLan
+.\scripts\start.ps1 -ExposeLan
 ```
 
 or toggle **Enable LAN Access** (and optionally change the server port) live in **Admin → Network & LAN**.

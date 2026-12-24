@@ -118,7 +118,7 @@ Record a dated entry with the following fields. Keep the latest resume instructi
   - Added PowerShell AST syntax validation in [ci.yml](../.github/workflows/ci.yml) and integrity assertions in [test_m11_cross_platform.py](../backend/tests/test_m11_cross_platform.py).
 - **Unified start scripts & retro colored ASCII wordmark added.**
   - Shared banner helpers [banner.ps1](../scripts/banner.ps1) and [banner.sh](../scripts/banner.sh) (256-color orange hangar icon + white/slate `Depot`, respects `NO_COLOR` / `DEPOT_NO_BANNER=1`).
-  - Unified launchers [start.ps1](../scripts/start.ps1), [start.sh](../scripts/start.sh), and [start-docker.sh](../scripts/start-docker.sh), plus banner integration in `start-prod.ps1`, `dev.ps1`, `start-prod.sh`, and `dev.sh`.
+  - Unified launchers [start.ps1](../scripts/start.ps1), [start.sh](../scripts/start.sh), and [start-docker.sh](../scripts/start-docker.sh), plus banner integration in `dev.ps1` and `dev.sh`. Redundant `start-prod.ps1` / `start-prod.sh` were removed in favor of `start.ps1` / `start.sh`.
 - **Still unverified separately.** M9.3 full real-library subset review, live external MisoMaker client integration, and live multi-host LAN model quality benchmarks.
 
 ### M11 cross-platform development and deployment (2026-12-23)

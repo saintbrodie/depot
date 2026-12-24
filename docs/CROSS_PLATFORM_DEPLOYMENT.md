@@ -44,7 +44,7 @@ Every launcher displays the shaded orange-and-white retro ASCII Depot wordmark (
 | [`scripts/start-docker.sh`](../scripts/start-docker.sh) | Linux Docker home server | `--dev`, `--build`, `--pull`, `--logs`, `--restart`, `--stop`, `--status`, `--no-banner` |
 | [`scripts/start.sh`](../scripts/start.sh) | Native Linux & macOS (Apple Silicon) | `--dev`, `--host`, `--port`, `--expose-lan`, `--rebuild-frontend`, `--no-banner` |
 
-Existing helper scripts (`start-prod.ps1`, `dev.ps1`, `start-prod.sh`, `dev.sh`) also display the same banner automatically.
+Existing dev helper scripts (`dev.ps1`, `dev.sh`) also display the same banner automatically.
 
 ---
 
@@ -180,10 +180,10 @@ cp .env.example .env
 ./scripts/dev.sh
 
 # Production (builds frontend if missing, runs Alembic upgrade head, starts run_server.py)
-./scripts/start-prod.sh --rebuild-frontend
+./scripts/start.sh --rebuild-frontend
 ```
 
-Pass `--expose-lan` or `--port <port>` to `./scripts/start-prod.sh` as needed.
+Pass `--expose-lan` or `--port <port>` to `./scripts/start.sh` as needed.
 
 ### Backup, Restore & Update
 
@@ -204,7 +204,7 @@ brew install python@3.12 node ffmpeg sevenzip
 ./scripts/setup.sh
 cp .env.example .env
 ./scripts/init-db.sh
-./scripts/dev.sh        # or ./scripts/start-prod.sh --rebuild-frontend
+./scripts/dev.sh        # or ./scripts/start.sh --rebuild-frontend
 ```
 
 Depot automatically detects Homebrew tools in `/opt/homebrew/bin` (`ffmpeg`, `ffprobe`, `7zz`, `7z`) and `/Applications/Blender.app/Contents/MacOS/Blender` without requiring PowerShell or hardcoded Windows paths.

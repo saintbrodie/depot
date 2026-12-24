@@ -453,7 +453,6 @@ def test_m11_docker_scripts_and_ci_artifacts_integrity():
         PROJECT_ROOT / "scripts" / "init-db.sh",
         PROJECT_ROOT / "scripts" / "dev.sh",
         PROJECT_ROOT / "scripts" / "start.sh",
-        PROJECT_ROOT / "scripts" / "start-prod.sh",
         PROJECT_ROOT / "scripts" / "start-docker.sh",
         PROJECT_ROOT / "scripts" / "backup.sh",
         PROJECT_ROOT / "scripts" / "restore.sh",
