@@ -140,8 +140,20 @@ if (-not $SevenZipPath) {
     Write-Host "[depot-install] Found 7-Zip: $SevenZipPath" -ForegroundColor Green
 }
 
-# 4. Create backend virtualenv & install Python dependencies
-if (-not (Test-Path -LiteralPath $VenvPy)) {
+# 4. Create backend virtualenv & install Python dependencies (auto-rebuild if existing venv is < 3.11)
+$NeedVenv = $true
+if (Test-Path -LiteralPath $VenvPy) {
+    $ExistingVer = (& $VenvPy -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" 2>$null | Select-Object -Last 1)
+    & $VenvPy -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $NeedVenv = $false
+        Write-Host "[depot-install] Reusing existing virtual environment (Python $ExistingVer)." -ForegroundColor Green
+    } else {
+        Write-Host "[depot-install] Existing virtual environment uses Python '$ExistingVer' (Depot requires 3.11+); recreating with $PyVer..." -ForegroundColor Yellow
+        Remove-Item -Recurse -Force -LiteralPath $VenvDir
+    }
+}
+if ($NeedVenv) {
     Write-Host "[depot-install] Creating Python virtual environment at $VenvDir..." -ForegroundColor Cyan
     & $PyExe -m venv $VenvDir
     if ($LASTEXITCODE -ne 0) { throw "Failed to create Python virtual environment." }

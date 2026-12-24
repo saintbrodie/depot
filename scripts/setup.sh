@@ -10,12 +10,14 @@ VENV_DIR="${BACKEND_DIR}/.venv"
 echo "[depot-setup] Repository root: ${ROOT_DIR}"
 echo "[depot-setup] Platform: $(uname -s) / $(uname -m)"
 
-# Prefer Python 3.12, then python3
+# Prefer Python 3.12, then 3.13/3.11/python3 (require >= 3.11 for enum.StrEnum)
 PYTHON_BIN=""
 for candidate in python3.12 python3.13 python3.11 python3; do
   if command -v "${candidate}" >/dev/null 2>&1; then
-    PYTHON_BIN="$(command -v "${candidate}")"
-    break
+    if "${candidate}" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+      PYTHON_BIN="$(command -v "${candidate}")"
+      break
+    fi
   fi
 done
 if [ -z "${PYTHON_BIN}" ]; then
@@ -30,7 +32,18 @@ if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
 fi
 echo "[depot-setup] Using Node: $(node --version), npm: $(npm --version)"
 
-if [ ! -d "${VENV_DIR}" ]; then
+NEED_VENV=1
+if [ -x "${VENV_DIR}/bin/python" ]; then
+  EXISTING_VER="$("${VENV_DIR}/bin/python" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" 2>/dev/null || echo "unknown")"
+  if "${VENV_DIR}/bin/python" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+    NEED_VENV=0
+    echo "[depot-setup] Reusing existing virtual environment (Python ${EXISTING_VER})."
+  else
+    echo "[depot-setup] Existing virtual environment uses Python '${EXISTING_VER}' (Depot requires 3.11+); recreating..."
+    rm -rf "${VENV_DIR}"
+  fi
+fi
+if [ "${NEED_VENV}" -eq 1 ]; then
   echo "[depot-setup] Creating virtual environment at ${VENV_DIR}..."
   "${PYTHON_BIN}" -m venv "${VENV_DIR}"
 fi

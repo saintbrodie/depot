@@ -51,6 +51,11 @@ Show-DepotBanner -Mode $ModeLabel -NoBanner:$NoBanner
 if (-not (Test-Path -LiteralPath $Py)) {
     throw "Backend virtualenv not found at $Py. Run .\scripts\install.ps1 first."
 }
+& $Py -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    $BadVer = (& $Py --version 2>&1 | Select-Object -Last 1)
+    throw "Backend virtualenv uses $BadVer, but Depot requires Python 3.11+. Run .\scripts\install.ps1 to recreate it automatically."
+}
 
 if ($Dev) {
     $ApiPort = if ($Port -gt 0) { $Port } else { 8000 }

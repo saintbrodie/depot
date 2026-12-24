@@ -59,6 +59,11 @@ if [ ! -x "${PY}" ]; then
   echo "[depot-start] ERROR: Python venv not found at ${PY}. Run ./scripts/install.sh first." >&2
   exit 1
 fi
+if ! "${PY}" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+  BAD_VER="$("${PY}" --version 2>&1 || echo "unknown")"
+  echo "[depot-start] ERROR: Backend virtualenv uses ${BAD_VER}, but Depot requires Python 3.11+. Run ./scripts/install.sh to recreate it automatically." >&2
+  exit 1
+fi
 
 if [ "${DEV_MODE}" -eq 1 ]; then
   API_HOST="${BIND_HOST:-${DEPOT_HOST:-127.0.0.1}}"
