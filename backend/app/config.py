@@ -130,13 +130,19 @@ class Settings(BaseSettings):
     def resolved_sevenzip_path(self) -> str | None:
         if self.sevenzip_path and Path(self.sevenzip_path).is_file():
             return self.sevenzip_path
-        found = shutil.which("7z") or shutil.which("7za")
+        found = shutil.which("7z") or shutil.which("7za") or shutil.which("7zz")
         if found:
             return found
         candidates = [
             Path(r"C:\Program Files\7-Zip\7z.exe"),
             Path(r"C:\Program Files (x86)\7-Zip\7z.exe"),
             Path.home() / "scoop" / "shims" / "7z.exe",
+            Path("/opt/homebrew/bin/7zz"),
+            Path("/opt/homebrew/bin/7z"),
+            Path("/usr/local/bin/7zz"),
+            Path("/usr/local/bin/7z"),
+            Path("/usr/bin/7z"),
+            Path("/usr/bin/7za"),
         ]
         for c in candidates:
             if c.is_file():
@@ -147,19 +153,50 @@ class Settings(BaseSettings):
     def resolved_ffmpeg_path(self) -> str | None:
         if self.ffmpeg_path and Path(self.ffmpeg_path).is_file():
             return self.ffmpeg_path
-        return shutil.which("ffmpeg")
+        found = shutil.which("ffmpeg")
+        if found:
+            return found
+        for c in (
+            Path("/opt/homebrew/bin/ffmpeg"),
+            Path("/usr/local/bin/ffmpeg"),
+            Path("/usr/bin/ffmpeg"),
+        ):
+            if c.is_file():
+                return str(c)
+        return None
 
     @property
     def resolved_ffprobe_path(self) -> str | None:
         if self.ffprobe_path and Path(self.ffprobe_path).is_file():
             return self.ffprobe_path
-        return shutil.which("ffprobe")
+        found = shutil.which("ffprobe")
+        if found:
+            return found
+        for c in (
+            Path("/opt/homebrew/bin/ffprobe"),
+            Path("/usr/local/bin/ffprobe"),
+            Path("/usr/bin/ffprobe"),
+        ):
+            if c.is_file():
+                return str(c)
+        return None
 
     @property
     def resolved_blender_path(self) -> str | None:
         if self.blender_path and Path(self.blender_path).is_file():
             return self.blender_path
-        return shutil.which("blender")
+        found = shutil.which("blender")
+        if found:
+            return found
+        for c in (
+            Path("/Applications/Blender.app/Contents/MacOS/Blender"),
+            Path("/opt/homebrew/bin/blender"),
+            Path("/usr/local/bin/blender"),
+            Path("/usr/bin/blender"),
+        ):
+            if c.is_file():
+                return str(c)
+        return None
 
     def ensure_directories(self) -> None:
         for d in (self.data_path, self.thumbnails_dir, self.archive_cache_dir, self.logs_dir):

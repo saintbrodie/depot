@@ -188,6 +188,7 @@ class JobWorker:
                         compute_dir_sizes=bool(payload.get("compute_dir_sizes", False)),
                         progress_cb=_progress,
                         cancelled=_cancelled,
+                        allow_empty_root=bool(payload.get("allow_empty_root", False)),
                     )
                 elif job.job_type == "reindex_asset" and job.asset_id:
                     _progress(0, 1, "Reindexing asset")

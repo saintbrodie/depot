@@ -19,7 +19,11 @@ from app.models.library import Library
 from app.services.handler_contracts import RelationshipObservation, ScanCoverage
 
 
-def deduplicated_storage_bytes(entries: Iterable[tuple[str, str, int]]) -> int:
+def deduplicated_storage_bytes(
+    entries: Iterable[tuple[str, str, int]],
+    *,
+    case_sensitive_by_library: dict[str, bool] | None = None,
+) -> int:
     """Sum physical bytes per library without double-counting nested packages and members."""
     by_library: dict[str, dict[str, int]] = defaultdict(dict)
     for library_id, relative_path, size_bytes in entries:
@@ -27,7 +31,12 @@ def deduplicated_storage_bytes(entries: Iterable[tuple[str, str, int]]) -> int:
             normalized = normalize_relative_path(relative_path)
         except PathSecurityError:
             normalized = relative_path.replace("\\", "/").strip("/")
-        key = normalized.lower() if os.name == "nt" else normalized
+        is_cs = (
+            case_sensitive_by_library[library_id]
+            if case_sensitive_by_library and library_id in case_sensitive_by_library
+            else (os.name != "nt")
+        )
+        key = normalized if is_cs else normalized.lower()
         if not key:
             continue
         size = max(0, int(size_bytes or 0))

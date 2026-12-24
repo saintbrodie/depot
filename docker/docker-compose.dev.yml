@@ -1,0 +1,57 @@
+# Optional development Docker Compose stack with live source mounts & hot reload.
+# Keeps all dev state isolated in `depot-dev-data` and never alters the production container.
+#
+# Usage:
+#   docker compose -f docker/docker-compose.dev.yml up
+
+services:
+  depot-backend-dev:
+    image: python:3.12-slim
+    container_name: depot-backend-dev
+    working_dir: /app/backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DEPOT_HOST: "0.0.0.0"
+      DEPOT_PORT: "8000"
+      DEPOT_DEBUG: "true"
+      DEPOT_DATA_DIR: /data
+      DEPOT_AUTH_ENABLED: "true"
+      DEPOT_SECRET_KEY: "dev-only-secret-change-in-production"
+      DEPOT_ADMIN_USERNAME: "admin"
+      DEPOT_ADMIN_PASSWORD: "depot-dev-password"
+      DEPOT_CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173,http://127.0.0.1:8000"
+      DEPOT_ENRICH_ENABLED: "false"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ../backend:/app/backend
+      - depot-dev-data:/data
+      # Optional read-only synthetic/test fixture directory
+      - "${DEPOT_DEV_ASSET_PATH:-../data}:/assets/dev:ro"
+    command: >
+      sh -c "
+        apt-get update && apt-get install -y --no-install-recommends ffmpeg p7zip-full &&
+        pip install --no-cache-dir -r requirements.txt &&
+        python -m alembic upgrade head &&
+        python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+      "
+
+  depot-frontend-dev:
+    image: node:20-alpine
+    container_name: depot-frontend-dev
+    working_dir: /app/frontend
+    ports:
+      - "127.0.0.1:5173:5173"
+    environment:
+      VITE_API_PROXY_TARGET: "http://depot-backend-dev:8000"
+    volumes:
+      - ../frontend:/app/frontend
+      - depot-frontend-node-modules:/app/frontend/node_modules
+    depends_on:
+      - depot-backend-dev
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --port 5173"
+
+volumes:
+  depot-dev-data:
+  depot-frontend-node-modules:

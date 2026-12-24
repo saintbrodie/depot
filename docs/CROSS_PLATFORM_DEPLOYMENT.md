@@ -1,0 +1,211 @@
+# Cross-Platform Development & Deployment Guide
+
+Depot maintains **one shared codebase** across four supported targets:
+
+1. **Native Windows** (recommended local development workflow and native SMB/UNC host)
+2. **Linux Docker & Docker Compose** (recommended production server deployment target)
+3. **Native Linux** (direct Python/Node service without containers)
+4. **Native macOS (including Apple Silicon)** (native Depot host and/or remote LAN Ollama/LM Studio inference host)
+
+---
+
+## Platform Support Matrix (Honest Verification Status)
+
+| Target | Status | Notes |
+| --- | --- | --- |
+| **Native Windows** (x64, Python 3.12, Node 20/22) | **Verified locally** | Full frontend build, pytest suite, M10 scale benchmarks, isolated read-only real-library re-test, and M11 cross-platform tests verified on Windows 11. |
+| **Linux Docker & Compose** (`linux/amd64`, `linux/arm64`) | **Implemented + CI-verified** | Multi-stage `docker/Dockerfile` (FFmpeg/ffprobe, p7zip, Pillow libs, non-root `depot`, `HEALTHCHECK`, graceful `SIGTERM`), `docker/docker-compose.yml`, `docker/docker-compose.dev.yml`, `docker/entrypoint.sh`, and `.github/workflows/ci.yml` `docker-smoke` job. Live Docker daemon was stopped on the local Windows dev machine during M11 execution; live container runtime smoke test runs in GitHub Actions CI. |
+| **Native Linux** | **Implemented + CI-configured** | POSIX shell scripts (`scripts/*.sh`) and `ubuntu-latest` CI matrix job. |
+| **Native macOS (Apple Silicon)** | **Implemented + CI-configured (unverified on physical hardware locally)** | Homebrew `/opt/homebrew/bin` auto-detection for `ffmpeg`/`ffprobe`/`7zz`/`7z`, Blender app bundle detection, POSIX scripts, and `macos-latest` CI matrix job. No physical Apple Silicon Mac was attached locally during M11 execution. |
+| **Remote LAN inference (macOS/Windows → Linux Depot)** | **Verified with provider doubles; live multi-host pending** | Automated tests verify independent Ollama & LM Studio LAN hosts, schedules, concurrency limits, and offline fallback. Live multi-host LAN inference quality remains a separate release check. |
+| **Live external MisoMaker client** | **Unverified** | Generic stdio/HTTP MCP clients are verified; real external MisoMaker integration testing remains pending. |
+
+---
+
+## Recommended Workflow: Windows Dev → Linux Docker Server
+
+1. Develop and test locally on **Native Windows** using `.\scripts\dev.ps1` and `pytest tests -v -ra` against disposable test data.
+2. Push feature branches to GitHub so CI runs the **Ubuntu / Windows / macOS** matrix plus the **Docker build & smoke test** (including fresh container init, read-only mount scan, preview generation, restart recovery, and upgrading an existing `0001_initial_schema` database to head).
+3. Tag a release (`vX.Y.Z`) to build/publish multi-arch (`linux/amd64`, `linux/arm64`) images via [`.github/workflows/release-container.yml`](../.github/workflows/release-container.yml) (or build on the server directly with `docker compose`).
+4. On the Linux Docker server, take a backup first, pull/build the release, and bring the stack up with `docker compose -f docker/docker-compose.yml up -d`.
+
+---
+
+## Target 1: Native Windows
+
+See [WINDOWS_DEPLOYMENT.md](WINDOWS_DEPLOYMENT.md) for full Windows setup, LAN firewall (`scripts/allow-lan-firewall.ps1`), and SMB/UNC guidance.
+
+---
+
+## Target 2: Linux Docker & Docker Compose
+
+### Storage Architecture (CRITICAL)
+
+- **Local host SSD/NVMe for `/data`:** SQLite WAL (`depot.db`), WebP thumbnails, derivative proxies, ZIP export caches, and logs MUST live on the Docker host's local filesystem or a local named volume (`depot-data`). **Never place SQLite databases on SMB/NFS shares.**
+- **Read-only asset mounts (`:ro`):** Mount every source asset library strictly read-only. Multiple independent libraries can be mounted under separate paths (e.g. `/assets/primary:ro`, `/assets/secondary:ro`).
+- **No GPU required inside Depot:** Keep the Depot container lean and CPU-only. Point Depot at remote Ollama or LM Studio workstations on your LAN via `DEPOT_APPROVED_INFERENCE_HOSTS` and **Admin → AI & Hosts**.
+
+### Production Quick Start
+
+```bash
+cp .env.example .env
+# Edit .env: set strong DEPOT_SECRET_KEY, DEPOT_ADMIN_PASSWORD,
+# DEPOT_ASSET_PRIMARY_PATH, and optionally DEPOT_BIND_IP=0.0.0.0 for LAN.
+
+docker compose -f docker/docker-compose.yml up -d --build
+docker compose -f docker/docker-compose.yml ps
+```
+
+Key environment variables (see [`.env.example`](../.env.example)):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DEPOT_BIND_IP` | `127.0.0.1` | Host interface binding (`0.0.0.0` for LAN access). |
+| `DEPOT_PORT` | `8000` | HTTP port inside and outside the container. |
+| `DEPOT_ASSET_PRIMARY_PATH` | `/mnt/assets/primary` | Host path mounted at `/assets/primary:ro`. |
+| `DEPOT_DATA_VOLUME` | `depot-data` | Named volume or host SSD directory for `/data`. |
+| `DEPOT_DERIVATIVE_CACHE_MAX_MIB` | `512` | Max derivative preview/proxy cache size (MiB). |
+| `DEPOT_ARCHIVE_CACHE_MAX_GB` | `20` | Max on-demand ZIP archive cache size (GiB). |
+| `DEPOT_ZIP_EXPORT_CACHE_MIB` | `512` | Max private selective ZIP export cache size (MiB). |
+| `DEPOT_VIDEO_PROXY_ENABLED` | `false` | Enable opt-in H.264 MP4 preview proxies via FFmpeg. |
+| `DEPOT_PROXY_HEADERS` | `false` | Set `true` behind a trusted Caddy/Nginx/Traefik proxy. |
+| `DEPOT_FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted reverse proxy IP(s). |
+| `DEPOT_APPROVED_INFERENCE_HOSTS` | *(empty)* | Extra approved LAN hostnames/IPs for Ollama/LM Studio. |
+
+### Optional Development Compose Stack
+
+`docker/docker-compose.dev.yml` provides a separate hot-reload stack (`uvicorn --reload` + Vite HMR on port `5173`) with an isolated `depot-dev-data` volume so the production container is never compromised:
+
+```bash
+docker compose -f docker/docker-compose.dev.yml up
+```
+
+### Mounting NAS Shares (SMB / NFS) on Linux
+
+Mount shares on the **Linux host** first (e.g. via `/etc/fstab` with `ro,nofail,_netdev`) and bind-mount the mountpoint into Docker as `:ro`.
+
+- **SMB/CIFS example (`/etc/fstab`):**
+  ```text
+  //nas.local/CreativeAssets /mnt/assets/primary cifs ro,credentials=/etc/samba/depot.creds,uid=1000,gid=1000,iocharset=utf8,_netdev,nofail 0 0
+  ```
+- **NFS example (`/etc/fstab`):**
+  ```text
+  nas.local:/volume1/CreativeAssets /mnt/assets/primary nfs ro,hard,intr,_netdev,nofail 0 0
+  ```
+
+### Disconnected / Empty Mountpoint Protection
+
+If a NAS share unmounts cleanly on Linux, the mountpoint directory (`/mnt/assets/primary`) still exists locally — as an **empty directory**. Depot defends against marking assets missing in two layers:
+
+1. **Automatic `empty_mount_guard`:** If a library already has active (non-demo, non-missing) catalog records and a scan or relocation sees `entry_count == 0`, Depot refuses to reconcile missing assets, sets `health_status = "offline"`, preserves all records with `availability_status = "offline"`, and logs `empty_mount_guard`. (Only explicit `allow_empty_root: true` overrides this guard for an intentionally wiped library.)
+2. **Optional `mount_sentinel`:** In a library's `discovery_config`, set `"mount_sentinel": ".depot-mount-ok"` (a read-only file existing only inside the mounted share). If that file disappears, `test` and `scan` immediately report `offline`.
+
+### Reverse Proxy Examples
+
+Set `DEPOT_BIND_IP=127.0.0.1`, `DEPOT_PROXY_HEADERS=true`, `DEPOT_FORWARDED_ALLOW_IPS=127.0.0.1`, and `DEPOT_COOKIE_SECURE=true` when terminating TLS at a reverse proxy.
+
+**Caddy:**
+```caddy
+depot.internal {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+**Nginx:**
+```nginx
+server {
+    listen 443 ssl;
+    server_name depot.internal;
+    client_max_body_size 0;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+    }
+}
+```
+
+---
+
+## Target 3: Native Linux
+
+```bash
+# Optional system dependencies (Debian/Ubuntu)
+sudo apt-get update && sudo apt-get install -y python3.12 python3.12-venv nodejs npm ffmpeg p7zip-full
+
+# Setup, initialize DB, and run
+./scripts/setup.sh
+cp .env.example .env
+./scripts/init-db.sh
+
+# Development (FastAPI --reload + Vite HMR)
+./scripts/dev.sh
+
+# Production (builds frontend if missing, runs Alembic upgrade head, starts run_server.py)
+./scripts/start-prod.sh --rebuild-frontend
+```
+
+Pass `--expose-lan` or `--port <port>` to `./scripts/start-prod.sh` as needed.
+
+### Backup, Restore & Update
+
+```bash
+./scripts/backup.sh                  # Consistent SQLite .backup() (WAL-safe)
+./scripts/restore.sh backups/depot_YYYYMMDD_HHMMSS.db   # Verifies integrity & FKs first
+./scripts/update.sh                  # Backup-first deps + frontend rebuild + Alembic upgrade
+```
+
+---
+
+## Target 4: Native macOS (including Apple Silicon)
+
+```bash
+# Install prerequisites via Homebrew (Apple Silicon uses /opt/homebrew/bin)
+brew install python@3.12 node ffmpeg sevenzip
+
+./scripts/setup.sh
+cp .env.example .env
+./scripts/init-db.sh
+./scripts/dev.sh        # or ./scripts/start-prod.sh --rebuild-frontend
+```
+
+Depot automatically detects Homebrew tools in `/opt/homebrew/bin` (`ffmpeg`, `ffprobe`, `7zz`, `7z`) and `/Applications/Blender.app/Contents/MacOS/Blender` without requiring PowerShell or hardcoded Windows paths.
+
+### Using macOS (Apple Silicon) as a Remote AI Inference Host
+
+1. Run **Ollama** (`brew install ollama && ollama serve`) or **LM Studio** on your Mac Studio / MacBook Pro, bound to the LAN interface (e.g. `OLLAMA_HOST=0.0.0.0:11434`). Restrict access to your LAN via the macOS firewall or VPN.
+2. On the Linux Docker (or Windows) Depot server, add the Mac's LAN IP or hostname to `DEPOT_APPROVED_INFERENCE_HOSTS` if using a hostname (RFC1918 LAN IPs like `192.168.x.x` and `10.x.x.x` are permitted by default).
+3. In Depot **Admin → AI & Hosts**, add the host with its own capabilities (e.g. `text_embed`, `vision`), model names, concurrency limit (`max_active_jobs`), and processing schedule window.
+4. You can run a **macOS Ollama** host for embeddings and a **Windows LM Studio** host for vision simultaneously. If either workstation sleeps or goes offline, Depot keyword browsing, search, hybrid fallback, and ordinary downloads continue normally.
+
+---
+
+## Cross-OS Filesystem & Library Relocation
+
+- **Per-library case sensitivity:** Depot does **not** infer source case sensitivity solely from the host OS. When testing or relocating a library, Depot probes the actual mount read-only (`probe_filesystem_case_sensitivity`). You can also pin `"case_sensitive": true` or `false` inside a library's `discovery_config`.
+- **SQLite performance preserved:** Restricted-alias checks always probe lowercase B-Tree indexes (`ix_assets_lib_rel_lower`, `ix_asset_versions_asset_rel_lower`) and apply exact-case refinement per library.
+- **Unicode & symlinks:** Unicode filenames are preserved verbatim across discovery, FTS5, and display paths. Symlinks and Windows reparse points/junctions are excluded and cannot escape a library root.
+- **Display paths:** POSIX roots (`/mnt/assets`, `/assets/primary`, `/Volumes/Studio`) render with `/`; Windows drive and UNC roots render with `\`.
+- **Migrating a library across Windows ↔ Linux ↔ macOS:**
+  1. Take a consistent backup (`backup.ps1` / `scripts/backup.sh`).
+  2. Copy `depot.db` (and optionally `thumbnails/`) into the new host's local `DEPOT_DATA_DIR`.
+  3. Start Depot so Alembic verifies/upgrades the schema to head (`0008_catalog_performance`).
+  4. Use **Storage → Relocate Library** to preview and apply the new root path (e.g. `X:\Studio\Mix` → `/assets/primary`). Stale Windows `unc_path` values are cleared automatically when relocating to a POSIX root unless you supply a new UNC path.
+  5. All stable `Asset.id` values, tags, collections, favorites, notes, relationships, and manual overrides are preserved.
+
+---
+
+## Versioned Releases, Upgrades, Rollbacks & GHCR Publishing
+
+- **Version tags:** Push a semver tag (`git tag v0.2.0 && git push origin v0.2.0`) to trigger [`.github/workflows/release-container.yml`](../.github/workflows/release-container.yml), which builds multi-arch `linux/amd64` and `linux/arm64` images and publishes them to `ghcr.io/<owner>/<repo>:<version>`.
+- **Docker upgrade:**
+  ```bash
+  docker exec depot python -c "import sqlite3; s=sqlite3.connect('/data/depot.db'); d=sqlite3.connect('/data/pre_upgrade.db'); s.backup(d); d.close(); s.close()"
+  docker compose -f docker/docker-compose.yml pull   # or --build
+  docker compose -f docker/docker-compose.yml up -d
+  ```
+- **Rollback:** Stop the container, restore `pre_upgrade.db` (removing any `-wal`/`-shm` sidecars), pin `DEPOT_IMAGE=ghcr.io/<owner>/<repo>:<previous-version>`, and run `docker compose -f docker/docker-compose.yml up -d`.

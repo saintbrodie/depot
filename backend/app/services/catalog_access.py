@@ -63,11 +63,24 @@ def occurrence_access(occurrence, operation: Operation):
     return or_(legacy, allowed)
 
 
+def _library_case_sensitive_sql(library_model=Library):
+    """Per-library case sensitivity from discovery_config_json, falling back to host OS default."""
+    default_cs = 0 if os.name == "nt" else 1
+    valid = func.json_valid(library_model.discovery_config_json) == 1
+    extracted = case(
+        (valid, func.json_extract(library_model.discovery_config_json, "$.case_sensitive")),
+        else_=None,
+    )
+    return func.coalesce(extracted, default_cs) == 1
+
+
 def _no_restricted_aliases(operation: Operation):
     """Keep rights when the same local path gains a different package boundary.
 
     Uses an uncorrelated fast-path guard plus separate B-Tree indexable exact,
     child-range, and AssetVersion alias checks (live SQL, zero permission caching).
+    Always probes lowercase B-Tree indexes (`ix_assets_lib_rel_lower`,
+    `ix_asset_versions_asset_rel_lower`) and refines exact case per-library.
     """
     occ_check = aliased(CatalogOccurrence)
     no_restricted_anywhere = ~exists(
@@ -77,10 +90,11 @@ def _no_restricted_aliases(operation: Operation):
         )
     )
 
+    container_lower = func.lower(Asset.relative_path)
+
     source_exact = aliased(Asset)
     occ_exact = aliased(CatalogOccurrence)
-    fn_exact = func.lower(source_exact.relative_path) if os.name == "nt" else source_exact.relative_path
-    container = func.lower(Asset.relative_path) if os.name == "nt" else Asset.relative_path
+    lib_exact = aliased(Library)
     exact_alias = (
         select(1)
         .select_from(source_exact)
@@ -88,17 +102,22 @@ def _no_restricted_aliases(operation: Operation):
             occ_exact,
             and_(occ_exact.container_asset_id == source_exact.id, occ_exact.member_key == ""),
         )
+        .join(lib_exact, lib_exact.id == source_exact.library_id)
         .where(
             source_exact.library_id == Asset.library_id,
-            fn_exact == container,
+            func.lower(source_exact.relative_path) == container_lower,
             source_exact.id != Asset.id,
             ~occurrence_access(occ_exact, operation),
+            or_(
+                ~_library_case_sensitive_sql(lib_exact),
+                source_exact.relative_path == Asset.relative_path,
+            ),
         )
     )
 
     source_child = aliased(Asset)
     occ_child = aliased(CatalogOccurrence)
-    fn_child = func.lower(source_child.relative_path) if os.name == "nt" else source_child.relative_path
+    lib_child = aliased(Library)
     # ASCII '0' == chr(ord('/') + 1), giving an exact B-Tree prefix range for container + "/..."
     child_alias = (
         select(1)
@@ -107,21 +126,28 @@ def _no_restricted_aliases(operation: Operation):
             occ_child,
             and_(occ_child.container_asset_id == source_child.id, occ_child.member_key == ""),
         )
+        .join(lib_child, lib_child.id == source_child.library_id)
         .where(
             Asset.relative_path != "",
             source_child.library_id == Asset.library_id,
-            fn_child >= container + "/",
-            fn_child < container + "0",
+            func.lower(source_child.relative_path) >= container_lower + "/",
+            func.lower(source_child.relative_path) < container_lower + "0",
             source_child.id != Asset.id,
             ~occurrence_access(occ_child, operation),
+            or_(
+                ~_library_case_sensitive_sql(lib_child),
+                and_(
+                    source_child.relative_path >= Asset.relative_path + "/",
+                    source_child.relative_path < Asset.relative_path + "0",
+                ),
+            ),
         )
     )
 
     source_ver = aliased(Asset)
     occ_ver = aliased(CatalogOccurrence)
+    lib_ver = aliased(Library)
     version = aliased(AssetVersion)
-    fn_ver = func.lower(source_ver.relative_path) if os.name == "nt" else source_ver.relative_path
-    ver_path = func.lower(version.relative_path) if os.name == "nt" else version.relative_path
     version_alias = (
         select(1)
         .select_from(version)
@@ -134,11 +160,16 @@ def _no_restricted_aliases(operation: Operation):
                     occ_ver,
                     and_(occ_ver.container_asset_id == source_ver.id, occ_ver.member_key == ""),
                 )
+                .join(lib_ver, lib_ver.id == source_ver.library_id)
                 .where(
                     source_ver.library_id == Asset.library_id,
-                    fn_ver == ver_path,
+                    func.lower(source_ver.relative_path) == func.lower(version.relative_path),
                     source_ver.id != Asset.id,
                     ~occurrence_access(occ_ver, operation),
+                    or_(
+                        ~_library_case_sensitive_sql(lib_ver),
+                        source_ver.relative_path == version.relative_path,
+                    ),
                 )
                 .correlate(Asset, version)
             ),
@@ -173,14 +204,25 @@ def _automatic_path_access():
     no_auto_libs = ~exists(select(1).select_from(lib_check).where(lib_check.library_type == "automatic"))
     config = case((func.json_valid(Library.discovery_config_json) == 1, Library.discovery_config_json), else_="{}")
     excluded = func.json_each(func.json_extract(config, "$.exclude_paths")).table_valued("value")
-    path, blocked = Asset.relative_path, excluded.c.value
-    if os.name == "nt":
-        path, blocked = func.lower(path), func.lower(blocked)
-    rules = [
-        path == blocked, func.substr(path, 1, func.length(blocked) + 1) == blocked + "/",
-        func.substr(blocked, 1, func.length(path) + 1) == path + "/",
-    ]
-    matches = exists(select(1).select_from(excluded).where(or_(*rules)).correlate(Asset, Library))
+    is_cs = _library_case_sensitive_sql(Library)
+    path_cs, blocked_cs = Asset.relative_path, excluded.c.value
+    path_ci, blocked_ci = func.lower(Asset.relative_path), func.lower(excluded.c.value)
+    cs_rules = or_(
+        path_cs == blocked_cs,
+        func.substr(path_cs, 1, func.length(blocked_cs) + 1) == blocked_cs + "/",
+        func.substr(blocked_cs, 1, func.length(path_cs) + 1) == path_cs + "/",
+    )
+    ci_rules = or_(
+        path_ci == blocked_ci,
+        func.substr(path_ci, 1, func.length(blocked_ci) + 1) == blocked_ci + "/",
+        func.substr(blocked_ci, 1, func.length(path_ci) + 1) == path_ci + "/",
+    )
+    matches = exists(
+        select(1)
+        .select_from(excluded)
+        .where(case((is_cs, cs_rules), else_=ci_rules))
+        .correlate(Asset, Library)
+    )
     software = exists(select(1).where(
         CatalogItem.asset_id == Asset.id, CatalogItem.kind == "software",
     ).correlate(Asset))

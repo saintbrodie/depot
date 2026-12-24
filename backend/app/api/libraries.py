@@ -82,6 +82,7 @@ class ApplyAutomaticPolicyRequest(AutomaticPolicyRequest):
 class ScanRequest(BaseModel):
     force: bool = False
     compute_dir_sizes: bool | None = None
+    allow_empty_root: bool = False
 
 
 class RelocateRequest(BaseModel):
@@ -264,6 +265,7 @@ def test_arbitrary_path(body: TestPathRequest, _admin: User = Depends(require_ad
         "latency_ms": res.latency_ms,
         "entry_count": res.entry_count,
         "resolved_unc": res.resolved_unc,
+        "case_sensitive": res.case_sensitive,
         "error": res.error,
         "access_mode": "read_only",
     }
@@ -278,7 +280,9 @@ def test_library_connection(
     lib = db.get(Library, library_id)
     if lib is None:
         raise HTTPException(status_code=404, detail="Library not found")
-    res = check_library_accessibility(lib.root_path)
+    cfg = json.loads(lib.discovery_config_json or "{}")
+    sentinel = cfg.get("mount_sentinel") if isinstance(cfg, dict) else None
+    res = check_library_accessibility(lib.root_path, mount_sentinel=sentinel if isinstance(sentinel, str) else None)
     lib.health_status = res.status
     lib.last_health_check_at = datetime.now(timezone.utc)
     lib.last_error = res.error
@@ -291,6 +295,7 @@ def test_library_connection(
         "latency_ms": res.latency_ms,
         "entry_count": res.entry_count,
         "resolved_unc": res.resolved_unc,
+        "case_sensitive": res.case_sensitive,
         "error": res.error,
         "access_mode": "read_only",
     }
@@ -432,7 +437,11 @@ def trigger_scan(
         db,
         "scan_library",
         library_id=lib.id,
-        payload={"force": body.force, "compute_dir_sizes": bool(body.compute_dir_sizes) if body.compute_dir_sizes is not None else False},
+        payload={
+            "force": body.force,
+            "compute_dir_sizes": bool(body.compute_dir_sizes) if body.compute_dir_sizes is not None else False,
+            "allow_empty_root": body.allow_empty_root,
+        },
         created_by=admin.id,
     )
     if request:

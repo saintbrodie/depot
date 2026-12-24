@@ -40,13 +40,31 @@ class PolicyReview:
 
 
 def normalized_discovery_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
+    from app.core.path_guard import normalize_relative_path
+
+    if "case_sensitive" in config and config["case_sensitive"] is not None and not isinstance(config["case_sensitive"], bool):
+        raise ValueError("The case_sensitive option must be true, false, or omitted.")
+    extra: dict[str, Any] = {}
+    if "case_sensitive" in config and isinstance(config["case_sensitive"], bool):
+        extra["case_sensitive"] = config["case_sensitive"]
+    if "mount_sentinel" in config and config["mount_sentinel"] is not None:
+        raw_sentinel = config["mount_sentinel"]
+        if not isinstance(raw_sentinel, str):
+            raise ValueError("mount_sentinel must be a relative path string or omitted.")
+        trimmed = raw_sentinel.strip()
+        if trimmed:
+            norm = normalize_relative_path(trimmed)
+            if not norm or len(norm) > 256:
+                raise ValueError("mount_sentinel must be a non-empty relative path up to 256 characters.")
+            extra["mount_sentinel"] = norm
     if kind != "automatic":
-        return config
+        return {**config, **extra} if extra else config
     options = AutomaticOptions.from_config(config)
     return {
         **config, "exclude_paths": list(options.exclude_paths), "allow_software": options.allow_software,
         "exclude_runtime_dirs": options.exclude_runtime_dirs, "exclude_dir_names": list(options.exclude_dir_names),
         "discovery_hint": options.hint, "subtree_hints": dict(options.subtree_hints),
+        **extra,
     }
 
 

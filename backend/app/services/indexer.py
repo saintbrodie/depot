@@ -332,6 +332,15 @@ def _record_scan_coverage(db: Session, library: Library, coverage: ScanCoverage)
     ))
 
 
+def _read_mount_sentinel(library: Library) -> str | None:
+    try:
+        cfg = json.loads(library.discovery_config_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    sentinel = cfg.get("mount_sentinel") if isinstance(cfg, dict) else None
+    return sentinel.strip() if isinstance(sentinel, str) and sentinel.strip() else None
+
+
 def scan_library(
     db: Session,
     library_id: str,
@@ -340,6 +349,7 @@ def scan_library(
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancelled: Callable[[], bool] = lambda: False,
     limits: ResourceLimits | None = None,
+    allow_empty_root: bool = False,
 ) -> dict[str, Any]:
     """Perform an incremental, offline-safe, non-destructive scan of a library."""
     library = db.get(Library, library_id)
@@ -350,7 +360,8 @@ def scan_library(
         progress_cb(0, 0, "Checking read-only storage health")
 
     reader = library_reader(library.id, library.root_path)
-    access = check_library_accessibility(str(reader.configured_root))
+    mount_sentinel = _read_mount_sentinel(library)
+    access = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
     library.last_health_check_at = _utcnow()
     if access.resolved_unc and not library.unc_path:
         library.unc_path = access.resolved_unc
@@ -374,6 +385,43 @@ def scan_library(
             "skipped": 0,
             "marked_missing": 0,
         }
+
+    if access.entry_count == 0 and not allow_empty_root:
+        active_count = db.scalar(
+            select(func.count(Asset.id)).where(
+                Asset.library_id == library.id,
+                Asset.is_demo.is_(False),
+                Asset.availability_status != "missing",
+            )
+        ) or 0
+        if active_count > 0:
+            # Classic unmounted Linux/Docker NAS mountpoint: directory exists locally but is empty.
+            guard_msg = (
+                "Library root directory is empty while catalog contains active assets; "
+                "possible unmounted or disconnected network share. Catalog state preserved."
+            )
+            library.health_status = "offline"
+            library.last_error = guard_msg
+            existing_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
+            for a in existing_assets:
+                a.availability_status = "offline"
+            guard_coverage = ScanCoverage(
+                ScanStatus.OFFLINE,
+                gaps=(CoverageGap("", "empty_mount_guard"),),
+            )
+            _record_scan_coverage(db, library, guard_coverage)
+            db.commit()
+            return {
+                "status": "offline",
+                "reason": "empty_mount_guard",
+                "coverage": asdict(guard_coverage),
+                "error": guard_msg,
+                "preserved_assets": len(existing_assets),
+                "added": 0,
+                "updated": 0,
+                "skipped": 0,
+                "marked_missing": 0,
+            }
 
     library.health_status = access.status
     library.last_error = None
@@ -429,7 +477,7 @@ def scan_library(
     if cancelled():
         coverage = replace(coverage, status=ScanStatus.CANCELLED)
     elif coverage.can_reconcile:
-        checked = check_library_accessibility(str(reader.configured_root))
+        checked = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
         if not checked.accessible or checked.entry_count != access.entry_count:
             coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(CoverageGap("", "root_changed_during_scan"),))
     # Only complete coverage can mark an unseen version or asset missing.
@@ -573,7 +621,8 @@ def _reindex_photo_folder(db: Session, library: Library, asset: Asset) -> dict[s
 def _inspect_relocation(db: Session, library: Library, new_root_path: str):
     """Verify a proposed new library root path and reconcile against existing relative paths."""
     reader = library_reader(library.id, new_root_path)
-    access = check_library_accessibility(str(reader.configured_root))
+    mount_sentinel = _read_mount_sentinel(library)
+    access = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
     if not access.accessible:
         return {
             "accessible": False,
@@ -581,12 +630,29 @@ def _inspect_relocation(db: Session, library: Library, new_root_path: str):
             "old_root_path": library.root_path,
             "new_root_path": new_root_path,
             "resolved_unc": access.resolved_unc,
+            "detected_case_sensitive": None,
             "matched_count": 0,
             "missing_count": 0,
             "new_count": 0,
         }, set(), ScanCoverage(ScanStatus.OFFLINE)
 
     existing_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
+    if access.entry_count == 0 and any(not a.is_demo and a.availability_status != "missing" for a in existing_assets):
+        return {
+            "accessible": False,
+            "reason": "empty_mount_guard",
+            "error": (
+                "Target root directory is empty while the library has active catalog records; "
+                "possible unmounted or disconnected network share."
+            ),
+            "old_root_path": library.root_path,
+            "new_root_path": new_root_path,
+            "resolved_unc": access.resolved_unc,
+            "detected_case_sensitive": access.case_sensitive,
+            "matched_count": 0,
+            "missing_count": 0,
+            "new_count": 0,
+        }, set(), ScanCoverage(ScanStatus.OFFLINE, gaps=(CoverageGap("", "empty_mount_guard"),))
     existing_rels = {a.relative_path for a in existing_assets}
 
     cfg = json.loads(library.discovery_config_json or "{}")
@@ -594,7 +660,7 @@ def _inspect_relocation(db: Session, library: Library, new_root_path: str):
     observation = observe_library(library, DiscoveryRequest(), root=new_root_path, options=cfg)
     observed = {item.relative_path: item for item in observation.assets}
     coverage = observation.coverage
-    checked = check_library_accessibility(str(reader.configured_root))
+    checked = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
     if not checked.accessible or checked.entry_count != access.entry_count:
         coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(*coverage.gaps, CoverageGap("", "root_changed_during_scan")))
     missing: list[str] = []
@@ -622,6 +688,7 @@ def _inspect_relocation(db: Session, library: Library, new_root_path: str):
         "old_root_path": library.root_path,
         "new_root_path": new_root_path,
         "resolved_unc": access.resolved_unc,
+        "detected_case_sensitive": access.case_sensitive,
         "total_existing": len(existing_assets),
         "matched_count": matched,
         "missing_count": len(missing),

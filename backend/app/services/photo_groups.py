@@ -11,6 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
 
+from app.core.path_guard import resolve_library_case_sensitivity
 from app.models.asset import Asset
 from app.models.catalog import CatalogItem, CatalogOccurrence, CatalogRelationship
 from app.models.library import Library
@@ -21,19 +22,20 @@ from app.services.handler_contracts import RelationshipObservation, ScanCoverage
 ORIGINAL_ROLES = ("original", "camera_jpeg")
 
 
-def _capture_key(path: str) -> str:
+def _capture_key(path: str, *, case_sensitive: bool | None = None) -> str:
+    cs = (os.name != "nt") if case_sensitive is None else case_sensitive
     file = PurePosixPath(path)
     key = str(file.with_name(file.stem.casefold()))
-    return key.casefold() if os.name == "nt" else key
+    return key if cs else key.casefold()
 
 
-def _group_id(library_id: str, path: str) -> str:
-    return str(uuid5(NAMESPACE_URL, f"depot:photo:{library_id}:{_capture_key(path)}"))
+def _group_id(library_id: str, path: str, *, case_sensitive: bool | None = None) -> str:
+    return str(uuid5(NAMESPACE_URL, f"depot:photo:{library_id}:{_capture_key(path, case_sensitive=case_sensitive)}"))
 
 
-def _ensure_group(db: Session, library: Library, path: str) -> PhotoGroup:
-    key = _capture_key(path)
-    group_id = _group_id(library.id, path)
+def _ensure_group(db: Session, library: Library, path: str, *, case_sensitive: bool | None = None) -> PhotoGroup:
+    key = _capture_key(path, case_sensitive=case_sensitive)
+    group_id = _group_id(library.id, path, case_sensitive=case_sensitive)
     group = db.get(PhotoGroup, group_id)
     if group is not None:
         return group
@@ -98,6 +100,7 @@ def sync_photo_groups(
         asset.relative_path: asset
         for asset in db.scalars(select(Asset).where(Asset.library_id == library.id, Asset.relative_path.in_(paths)))
     }
+    cs = resolve_library_case_sensitivity(library.discovery_config_json)
     for observation in relationships:
         parent = assets.get(observation.parent_key)
         child = assets.get(observation.child_key)
@@ -105,7 +108,7 @@ def sync_photo_groups(
             coverage.covers(parent.relative_path) and coverage.covers(child.relative_path)
         ):
             continue
-        group = _ensure_group(db, library, parent.relative_path)
+        group = _ensure_group(db, library, parent.relative_path, case_sensitive=cs)
         original_key = (group.id, parent.id, "original")
         if original_key not in seen:
             seen.add(_set_link(
@@ -143,7 +146,7 @@ def sync_photo_groups(
         ):
             group = db.get(PhotoGroup, row.group_id)
             asset = db.get(Asset, row.occurrence_id)
-            if asset and group and _capture_key(path) == group.capture_key and row.source_revision == asset.content_fingerprint:
+            if asset and group and _capture_key(path, case_sensitive=cs) == group.capture_key and row.source_revision == asset.content_fingerprint:
                 _set_link(db, group, asset, role=row.role, method="file_identity", evidence="Observed original",
                           evidence_revision=asset.content_fingerprint, confidence=1.0, decision="accepted")
                 continue

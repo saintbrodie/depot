@@ -72,14 +72,14 @@ For local development (FastAPI auto-reload + Vite HMR):
 .\scripts\dev.ps1
 ```
 
-### Docker (Optional)
+### Docker & Cross-Platform (Linux, macOS Apple Silicon, Windows)
 
 ```bash
 cp .env.example .env
-DEPOT_HOST_ASSET_PATH=/path/to/your/unreal/assets docker compose -f docker/docker-compose.yml up --build
+DEPOT_ASSET_PRIMARY_PATH=/path/to/your/assets docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-The asset directory is mounted strictly read-only (`:ro`).
+The asset directory is mounted strictly read-only (`:ro`) while `/data` stays on local host SSD storage. See [Cross-Platform Development & Deployment](docs/CROSS_PLATFORM_DEPLOYMENT.md) for Linux Docker/Compose, optional dev hot-reload Compose (`docker/docker-compose.dev.yml`), Native Linux & macOS Apple Silicon scripts (`scripts/*.sh`), NAS mount safeguards, and remote LAN inference.
 
 ### First Login & Connecting Your Library
 
@@ -103,16 +103,17 @@ depot/
 │   ├── run_server.py       # Supervised launcher with live LAN/localhost bind reload
 │   └── tests/              # Automated pytest suite
 ├── frontend/               # React + TypeScript + Vite dark obsidian UI (self-hosted fonts)
-├── scripts/                # dev.ps1, start-prod.ps1, init-db.ps1, backup.ps1, restore.ps1, allow-lan-firewall.ps1
-├── docker/                 # Dockerfile & docker-compose.yml (read-only mount)
-├── docs/                   # Architecture, Windows Deployment, Admin Guide, API, Roadmap
-└── .github/workflows/      # GitHub Actions CI (frontend build + backend pytest)
+├── scripts/                # PowerShell (Windows) + Bash (Linux/macOS) setup, dev, prod, backup, restore & update scripts
+├── docker/                 # Production & dev Dockerfile, Compose stacks & entrypoint.sh
+├── docs/                   # Architecture, Windows & Cross-Platform Deployment, Admin Guide, API, Roadmap
+└── .github/workflows/      # Multi-OS CI (Ubuntu/Windows/macOS + Docker smoke) & GHCR release workflow
 ```
 
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Windows Deployment Guide](docs/WINDOWS_DEPLOYMENT.md)
+- [Cross-Platform Development & Deployment](docs/CROSS_PLATFORM_DEPLOYMENT.md)
 - [Administrator Guide](docs/ADMIN_GUIDE.md)
 - [REST API & MCP Reference](docs/API.md)
 - [Development Status](docs/DEVELOPMENT_STATUS.md)

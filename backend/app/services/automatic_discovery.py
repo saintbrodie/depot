@@ -87,13 +87,15 @@ def _extract_referenced_paths(relative: str, extension: str, sample: bytes, *, c
     return sorted(resolved)
 
 
-def _match_key(value: str) -> str:
-    return value.lower() if os.name == "nt" else value
+def _match_key(value: str, *, case_sensitive: bool | None = None) -> str:
+    cs = (os.name != "nt") if case_sensitive is None else case_sensitive
+    return value if cs else value.lower()
 
 
-def _under(path: str, parent: str) -> bool:
-    path, parent = _match_key(path), _match_key(parent)
-    return path == parent or path.startswith(parent + "/")
+def _under(path: str, parent: str, *, case_sensitive: bool | None = None) -> bool:
+    path_k = _match_key(path, case_sensitive=case_sensitive)
+    parent_k = _match_key(parent, case_sensitive=case_sensitive)
+    return path_k == parent_k or path_k.startswith(parent_k + "/")
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +106,14 @@ class AutomaticOptions:
     subtree_hints: tuple[tuple[str, str], ...]
     exclude_runtime_dirs: bool = True
     exclude_dir_names: tuple[str, ...] = ()
+    case_sensitive: bool | None = None
+    mount_sentinel: str | None = None
+
+    @property
+    def is_case_sensitive(self) -> bool:
+        if isinstance(self.case_sensitive, bool):
+            return self.case_sensitive
+        return os.name != "nt"
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> AutomaticOptions:
@@ -119,6 +129,19 @@ class AutomaticOptions:
         exclude_runtime_dirs = config.get("exclude_runtime_dirs", True)
         if not isinstance(exclude_runtime_dirs, bool):
             raise ValueError("The runtime folder exclusion option must be true or false.")
+        case_sensitive = config.get("case_sensitive", None)
+        if case_sensitive is not None and not isinstance(case_sensitive, bool):
+            raise ValueError("The case_sensitive option must be true, false, or omitted.")
+        raw_sentinel = config.get("mount_sentinel", None)
+        mount_sentinel: str | None = None
+        if raw_sentinel is not None:
+            if not isinstance(raw_sentinel, str):
+                raise ValueError("mount_sentinel must be a relative path string or omitted.")
+            trimmed = raw_sentinel.strip()
+            if trimmed:
+                mount_sentinel = normalize_relative_path(trimmed)
+                if not mount_sentinel or len(mount_sentinel) > 256:
+                    raise ValueError("mount_sentinel must be a non-empty relative path up to 256 characters.")
         raw_dir_names = config.get("exclude_dir_names", [])
         if not isinstance(raw_dir_names, list) or len(raw_dir_names) > 64 or any(not isinstance(n, str) for n in raw_dir_names):
             raise ValueError("Excluded folder names must be a list of up to 64 names.")
@@ -132,6 +155,7 @@ class AutomaticOptions:
         raw_hints = config.get("subtree_hints", {})
         if hint not in ("automatic", "unreal") or not isinstance(raw_hints, dict) or len(raw_hints) > 64:
             raise ValueError("Choose Automatic or Unreal discovery hints for up to 64 source-relative subtrees.")
+        eff_cs = case_sensitive if isinstance(case_sensitive, bool) else (os.name != "nt")
         hints = {}
         for path, mode in raw_hints.items():
             if not isinstance(path, str):
@@ -139,7 +163,7 @@ class AutomaticOptions:
             relative = normalize_relative_path(path)
             if not relative or mode not in ("automatic", "unreal") or len(relative) > 1024:
                 raise ValueError("Each subtree hint needs a valid relative path and discovery mode.")
-            key = _match_key(relative)
+            key = _match_key(relative, case_sensitive=eff_cs)
             if key in hints:
                 raise ValueError("Subtree hints must use distinct source-relative paths.")
             hints[key] = (relative, mode)
@@ -148,10 +172,13 @@ class AutomaticOptions:
             tuple(sorted(hints.values(), key=lambda rule: -len(rule[0]))),
             exclude_runtime_dirs=exclude_runtime_dirs,
             exclude_dir_names=tuple(dict.fromkeys(clean_dir_names)),
+            case_sensitive=case_sensitive,
+            mount_sentinel=mount_sentinel,
         )
 
     def excludes(self, relative: str) -> bool:
-        return any(_under(relative, path) for path in self.exclude_paths)
+        cs = self.is_case_sensitive
+        return any(_under(relative, path, case_sensitive=cs) for path in self.exclude_paths)
 
     def excludes_dir_name(self, name: str) -> bool:
         folded = name.casefold()
@@ -160,10 +187,12 @@ class AutomaticOptions:
         return any(folded == item.casefold() for item in self.exclude_dir_names)
 
     def has_excluded_descendant(self, relative: str) -> bool:
-        return any(_under(path, relative) for path in self.exclude_paths)
+        cs = self.is_case_sensitive
+        return any(_under(path, relative, case_sensitive=cs) for path in self.exclude_paths)
 
     def hint_for(self, relative: str) -> str:
-        return next((hint for path, hint in self.subtree_hints if _under(relative, path)), self.hint)
+        cs = self.is_case_sensitive
+        return next((hint for path, hint in self.subtree_hints if _under(relative, path, case_sensitive=cs)), self.hint)
 
 
 def _recognize_unreal_zip(path: Path) -> bool:
@@ -267,10 +296,11 @@ class AutomaticDiscoveryHandler(AssetHandler):
         self, assets: tuple[DiscoveredAsset, ...], prior_links: tuple[RelationshipObservation, ...] = (),
     ) -> GroupResult:
         relationships = list(PhotographyHandler().group(assets, prior_links).relationships)
-        by_path = {_match_key(asset.relative_path): asset for asset in assets}
+        cs = self.options.is_case_sensitive
+        by_path = {_match_key(asset.relative_path, case_sensitive=cs): asset for asset in assets}
         by_folder: dict[str, list[DiscoveredAsset]] = defaultdict(list)
         for asset in assets:
-            by_folder[_match_key(PurePosixPath(asset.relative_path).parent.as_posix())].append(asset)
+            by_folder[_match_key(PurePosixPath(asset.relative_path).parent.as_posix(), case_sensitive=cs)].append(asset)
 
         def _make_rel(
             parent: DiscoveredAsset, child: DiscoveredAsset, role: str, evidence: str, confidence: float,
@@ -288,7 +318,7 @@ class AutomaticDiscoveryHandler(AssetHandler):
         for asset in assets:
             refs = asset.technical_metadata.get("creative", {}).get("referenced_paths") or ()
             for ref in refs:
-                target = by_path.get(_match_key(ref))
+                target = by_path.get(_match_key(ref, case_sensitive=cs))
                 if target is None or target.relative_path == asset.relative_path:
                     continue
                 if target.kind in {"image", "photo", "texture"}:

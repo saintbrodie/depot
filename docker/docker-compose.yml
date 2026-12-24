@@ -1,23 +1,86 @@
+# Production Docker Compose configuration for Depot on Linux.
+#
+# CRITICAL: Keep /data (SQLite database, thumbnails, proxies, and export caches)
+# on local Docker host storage (SSD/NVMe). Do NOT place /data on SMB/NFS shares.
+# Mount every source asset library strictly read-only (:ro).
+# No GPU is required inside the Depot container; connect remote macOS/Windows
+# Ollama or LM Studio workstations through DEPOT_APPROVED_INFERENCE_HOSTS.
+
 services:
   depot:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    container_name: depot
+      args:
+        DEPOT_UID: "${DEPOT_UID:-1000}"
+        DEPOT_GID: "${DEPOT_GID:-1000}"
+    image: "${DEPOT_IMAGE:-depot:local}"
+    container_name: "${DEPOT_CONTAINER_NAME:-depot}"
+    init: true
     ports:
-      - "127.0.0.1:8000:8000"
+      # Default binds localhost only. Set DEPOT_BIND_IP=0.0.0.0 for LAN access.
+      - "${DEPOT_BIND_IP:-127.0.0.1}:${DEPOT_PORT:-8000}:${DEPOT_PORT:-8000}"
     environment:
+      DEPOT_HOST: "0.0.0.0"
+      DEPOT_PORT: "${DEPOT_PORT:-8000}"
       DEPOT_DATA_DIR: /data
-      DEPOT_AUTH_ENABLED: "true"
+      DEPOT_GRACEFUL_TIMEOUT: "${DEPOT_GRACEFUL_TIMEOUT:-15}"
+
+      # Security & initial administrator account
+      DEPOT_AUTH_ENABLED: "${DEPOT_AUTH_ENABLED:-true}"
       DEPOT_SECRET_KEY: "${DEPOT_SECRET_KEY:-change-this-secret-key}"
+      DEPOT_COOKIE_SECURE: "${DEPOT_COOKIE_SECURE:-false}"
+      DEPOT_SESSION_HOURS: "${DEPOT_SESSION_HOURS:-72}"
       DEPOT_ADMIN_USERNAME: "${DEPOT_ADMIN_USERNAME:-admin}"
+      DEPOT_ADMIN_EMAIL: "${DEPOT_ADMIN_EMAIL:-admin@local.depot}"
       DEPOT_ADMIN_PASSWORD: "${DEPOT_ADMIN_PASSWORD:-depot-admin-change-me}"
-      DEPOT_DEFAULT_UNREAL_PATH: /assets/unreal
+
+      # Optional reverse proxy headers (Caddy / Nginx / Traefik)
+      DEPOT_PROXY_HEADERS: "${DEPOT_PROXY_HEADERS:-false}"
+      DEPOT_FORWARDED_ALLOW_IPS: "${DEPOT_FORWARDED_ALLOW_IPS:-127.0.0.1}"
+
+      # Optional preconfigured default Unreal connection (leave blank for UI setup)
+      DEPOT_DEFAULT_UNREAL_PATH: "${DEPOT_DEFAULT_UNREAL_PATH:-}"
+
+      # Bounded local preview, proxy & export caches
+      DEPOT_ARCHIVE_CACHE_MAX_GB: "${DEPOT_ARCHIVE_CACHE_MAX_GB:-20}"
+      DEPOT_DERIVATIVE_CACHE_MAX_MIB: "${DEPOT_DERIVATIVE_CACHE_MAX_MIB:-512}"
+      DEPOT_ZIP_EXPORT_CACHE_MIB: "${DEPOT_ZIP_EXPORT_CACHE_MIB:-512}"
+      DEPOT_VIDEO_PROXY_ENABLED: "${DEPOT_VIDEO_PROXY_ENABLED:-false}"
+      DEPOT_OPTIONAL_DECODERS_ENABLED: "${DEPOT_OPTIONAL_DECODERS_ENABLED:-true}"
+
+      # Remote LAN inference hosts (e.g. macOS Apple Silicon Ollama / Windows LM Studio)
+      DEPOT_SEMANTIC_PROVIDER: "${DEPOT_SEMANTIC_PROVIDER:-none}"
+      DEPOT_SEMANTIC_ENDPOINT: "${DEPOT_SEMANTIC_ENDPOINT:-}"
+      DEPOT_SEMANTIC_MODEL: "${DEPOT_SEMANTIC_MODEL:-}"
+      DEPOT_APPROVED_INFERENCE_HOSTS: "${DEPOT_APPROVED_INFERENCE_HOSTS:-}"
+      DEPOT_INFERENCE_MAX_ACTIVE_JOBS: "${DEPOT_INFERENCE_MAX_ACTIVE_JOBS:-4}"
     volumes:
-      - depot-data:/data
-      # Mount your asset library STRICTLY READ-ONLY (:ro)
-      - "${DEPOT_HOST_ASSET_PATH:-/mnt/assets/Unreal}:/assets/unreal:ro"
+      # Local persistent application state (SQLite WAL, thumbnails, caches, logs)
+      - "${DEPOT_DATA_VOLUME:-depot-data}:/data"
+      # Independent read-only source asset library mounts (:ro)
+      - "${DEPOT_ASSET_PRIMARY_PATH:-/mnt/assets/primary}:/assets/primary:ro"
+      # Add additional independent libraries as needed:
+      # - "${DEPOT_ASSET_SECONDARY_PATH:-/mnt/assets/secondary}:/assets/secondary:ro"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; port = os.environ.get('DEPOT_PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=4).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 20s
     restart: unless-stopped
+    # Reverse proxy integration example (uncomment when using Traefik/Caddy):
+    # labels:
+    #   - "traefik.enable=true"
+    #   - "traefik.http.routers.depot.rule=Host(`depot.internal`)"
+    #   - "traefik.http.services.depot.loadbalancer.server.port=8000"
 
 volumes:
   depot-data:

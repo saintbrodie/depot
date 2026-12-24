@@ -8,15 +8,42 @@ import re
 from pathlib import PurePosixPath
 from typing import Any, Protocol
 
-from sqlalchemy import and_, asc, case, column, desc, func, literal_column, or_, select, table, text, true
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, asc, case, column, desc, exists, func, literal_column, or_, select, table, text, true
+from sqlalchemy.orm import Session, aliased
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
 from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoFavorite, PhotoTag
 from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Tag
-from app.services.catalog_access import Operation, asset_access, library_access, occurrence_access
+from app.services.catalog_access import (
+    Operation, _library_case_sensitive_sql, asset_access, library_access, occurrence_access,
+)
+
+
+def _folder_prefix_filter(folder: str, library_model=None):
+    """Indexable prefix match respecting per-library case sensitivity."""
+    prefix_ci = folder.lower() + "/"
+    prefix_hi = folder.lower() + "0"
+    prefix_cs = folder + "/"
+    lower_rel = func.lower(Asset.relative_path)
+    ci_range = and_(lower_rel >= prefix_ci, lower_rel < prefix_hi)
+    cs_exact = func.substr(Asset.relative_path, 1, len(prefix_cs)) == prefix_cs
+    if library_model is not None:
+        return and_(ci_range, or_(~_library_case_sensitive_sql(library_model), cs_exact))
+    lib_q = aliased(Library)
+    return and_(
+        ci_range,
+        exists(
+            select(1)
+            .select_from(lib_q)
+            .where(
+                lib_q.id == Asset.library_id,
+                or_(~_library_case_sensitive_sql(lib_q), cs_exact),
+            )
+            .correlate(Asset)
+        ),
+    )
 from app.services.photo_groups import photo_membership
 from app.services.photography import CAMERA_JPEGS, RAW_FORMATS
 
@@ -173,9 +200,7 @@ def search_assets(
             CatalogApplication.application == application,
         )))
     if folder:
-        prefix = (folder.lower() if os.name == "nt" else folder) + "/"
-        relative = func.lower(Asset.relative_path) if os.name == "nt" else Asset.relative_path
-        conditions.append(func.substr(relative, 1, len(prefix)) == prefix)
+        conditions.append(_folder_prefix_filter(folder))
     if category_slug:
         cat = db.scalar(select(Category).where(Category.slug == category_slug))
         if cat:
@@ -464,9 +489,7 @@ def search_components(
     if library_id:
         stmt = stmt.where(Asset.library_id == library_id)
     if folder:
-        prefix = (folder.lower() if os.name == "nt" else folder) + "/"
-        relative = func.lower(Asset.relative_path) if os.name == "nt" else Asset.relative_path
-        stmt = stmt.where(func.substr(relative, 1, len(prefix)) == prefix)
+        stmt = stmt.where(_folder_prefix_filter(folder, Library))
     if kind:
         stmt = stmt.where(CatalogItem.kind == kind)
     if package_format:

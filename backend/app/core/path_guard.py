@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.models.library import Library
 
@@ -71,6 +73,68 @@ class AccessibilityResult:
     entry_count: int | None = None
     error: str | None = None
     resolved_unc: str | None = None
+    case_sensitive: bool | None = None
+
+
+def is_windows_style_path(path: str) -> bool:
+    """Return True if path uses a Windows drive letter or UNC prefix."""
+    if not path:
+        return False
+    return path.startswith("\\\\") or bool(_DRIVE_PREFIX_RE.match(path))
+
+
+def probe_filesystem_case_sensitivity(root_path: str) -> bool | None:
+    """Read-only probe of filesystem case sensitivity without writing to the source."""
+    if not root_path or not root_path.strip():
+        return None
+    try:
+        checked = 0
+        with os.scandir(root_path) as it:
+            for entry in it:
+                if checked >= 64:
+                    break
+                checked += 1
+                name = entry.name
+                swapped = name.swapcase()
+                if swapped == name:
+                    continue
+                candidate = os.path.join(root_path, swapped)
+                try:
+                    if not os.path.exists(candidate):
+                        return True
+                    st_orig = os.stat(entry.path)
+                    st_swap = os.stat(candidate)
+                    return not os.path.samestat(st_orig, st_swap)
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    return None
+
+
+def resolve_library_case_sensitivity(
+    config: dict[str, Any] | str | None,
+    root_path: str | None = None,
+) -> bool:
+    """Determine per-library case sensitivity without inferring solely from host OS."""
+    cfg: dict[str, Any] = {}
+    if isinstance(config, dict):
+        cfg = config
+    elif isinstance(config, str) and config.strip():
+        try:
+            parsed = json.loads(config)
+            if isinstance(parsed, dict):
+                cfg = parsed
+        except (TypeError, ValueError):
+            cfg = {}
+    explicit = cfg.get("case_sensitive")
+    if isinstance(explicit, bool):
+        return explicit
+    if root_path:
+        probed = probe_filesystem_case_sensitivity(root_path)
+        if isinstance(probed, bool):
+            return probed
+    return os.name != "nt"
 
 
 def detect_windows_unc(drive_or_path: str) -> str | None:
@@ -103,7 +167,7 @@ def detect_windows_unc(drive_or_path: str) -> str | None:
 
 
 def resolve_display_path(library: Library, relative_path: str, prefer_unc: bool = True) -> str:
-    """Return a user-copyable Windows path (preferring UNC when configured/detected)."""
+    """Return a user-copyable path matching the library's OS style (preferring UNC when configured/detected)."""
     norm_rel = normalize_relative_path(relative_path)
     win_rel = norm_rel.replace("/", "\\")
 
@@ -117,12 +181,24 @@ def resolve_display_path(library: Library, relative_path: str, prefer_unc: bool 
             unc_root = unc_root.rstrip("\\/")
             return f"{unc_root}\\{win_rel}" if win_rel else unc_root
 
-    root = library.root_path.rstrip("\\/")
-    return f"{root}\\{win_rel}" if win_rel else root
+    raw_root = library.root_path or ""
+    if is_windows_style_path(raw_root):
+        root = raw_root.rstrip("\\/")
+        return f"{root}\\{win_rel}" if win_rel else root
+
+    # POSIX path (Linux, Docker container mount, macOS /Volumes/...)
+    if raw_root == "/":
+        return f"/{norm_rel}" if norm_rel else "/"
+    root = raw_root.rstrip("/")
+    return f"{root}/{norm_rel}" if norm_rel else root
 
 
-def check_library_accessibility(root_path: str) -> AccessibilityResult:
-    """Strictly read-only health check: verifies path exists, is a dir, and is listable."""
+def check_library_accessibility(
+    root_path: str,
+    *,
+    mount_sentinel: str | None = None,
+) -> AccessibilityResult:
+    """Strictly read-only health check: verifies path exists, is a dir, optional sentinel, and is listable."""
     t0 = time.perf_counter()
     unc = detect_windows_unc(root_path)
     try:
@@ -153,6 +229,28 @@ def check_library_accessibility(root_path: str) -> AccessibilityResult:
                 resolved_unc=unc,
             )
 
+        if mount_sentinel and mount_sentinel.strip():
+            try:
+                sentinel_rel = normalize_relative_path(mount_sentinel)
+                if sentinel_rel:
+                    sentinel_path = safe_resolve_under_root(root_path, sentinel_rel)
+                    if not sentinel_path.exists():
+                        return AccessibilityResult(
+                            accessible=False,
+                            status="offline",
+                            latency_ms=int((time.perf_counter() - t0) * 1000),
+                            error=f"Configured mount sentinel not found: {mount_sentinel!r}",
+                            resolved_unc=unc,
+                        )
+            except PathSecurityError as exc:
+                return AccessibilityResult(
+                    accessible=False,
+                    status="offline",
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    error=f"Invalid mount sentinel path: {exc}",
+                    resolved_unc=unc,
+                )
+
         count = 0
         with os.scandir(str(p)) as it:
             for _ in it:
@@ -165,6 +263,7 @@ def check_library_accessibility(root_path: str) -> AccessibilityResult:
             latency_ms=latency_ms,
             entry_count=count,
             resolved_unc=unc,
+            case_sensitive=probe_filesystem_case_sensitivity(root_path),
         )
     except PermissionError as exc:
         return AccessibilityResult(
