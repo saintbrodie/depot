@@ -16,10 +16,14 @@ Run **More → Dry-Run Discovery** before scanning a newly connected library. It
 - Sample asset mappings so you can verify how folders are interpreted
 
 ### Scanning & Enrichment
-- **Rescan** runs an incremental scan that only indexes new or modified files.
-- **Enrich** fetches publicly available previews, descriptions, publishers, and tags for un-enriched assets.
-- Use **More → Full Reindex (Force)** or **More → Re-enrich All Assets** when you want to refresh the entire library.
+- **Rescan** runs an incremental scan that only indexes new or modified files without destructive pruning of unseen items.
+- **Offline-by-default external providers:** External marketplace enrichment (`DEPOT_ENRICH_ENABLED=false`, `DEPOT_EXTERNAL_PROVIDERS_ENABLED=false`) and local AI inference are disabled by default. Depot runs cleanly offline using local files, manifests (`product.json`, `README`, `LICENSE`, `.uplugin`/`.uproject`), and local shortcut URLs (`.url`/`.webloc`) without outbound requests.
+- **Enrich** (when explicitly enabled) fetches publicly available previews, descriptions, publishers, and tags for un-enriched assets.
+- Use **More → Full Reindex (Force)** when you want to re-inspect the entire library.
 - Active job progress is shown inline on the Storage page and in the global job banner elsewhere.
+
+### Backup & Restore
+Use `scripts/backup.ps1` / `scripts/restore.ps1` (Windows) or `scripts/backup.sh` / `scripts/restore.sh` (Linux/macOS). Backups use SQLite's WAL-safe online `.backup()` API and verify `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. Restores refuse to overwrite a database while Depot holds `.depot-lock` and clean stale `-wal`/`-shm` sidecars before writing.
 
 ### Relocating a Library (Drive Letter or Server Change)
 When moving shares or switching from a mapped drive letter to a UNC path:

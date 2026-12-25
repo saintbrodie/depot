@@ -167,6 +167,20 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     if (window.innerWidth <= 980) return false;
     return typeof initialPrefs.sidebarOpen === 'boolean' ? initialPrefs.sidebarOpen : true;
   });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let wasWide = window.innerWidth > 980;
+    const onResize = () => {
+      const isWide = window.innerWidth > 980;
+      if (wasWide && !isWide) {
+        setSidebarOpen(false);
+      }
+      wasWide = isWide;
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [thumbSize, setThumbSize] = useState<'sm' | 'md' | 'lg'>(() =>
     initialPrefs.thumbSize && (VALID_THUMB_SIZES as readonly string[]).includes(initialPrefs.thumbSize)
       ? initialPrefs.thumbSize

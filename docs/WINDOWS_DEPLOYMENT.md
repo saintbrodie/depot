@@ -87,11 +87,11 @@ Keep Depot bound to `127.0.0.1:8000` when using a reverse proxy and place IIS, C
 
 ## 7. Backup & Restore
 
-Depot's backup script uses SQLite's online `.backup()` API so backups are safe even while Depot is running:
+Depot's backup script uses SQLite's online `.backup()` API so backups are WAL-safe even while Depot is running, and runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on the resulting snapshot. Both scripts honor `DEPOT_DATA_DIR` and `DEPOT_DATABASE_URL`:
 
 ```powershell
-.\scripts\backup.ps1                  # Writes to .\backups\
-.\scripts\restore.ps1 -BackupFile ... # Stop Depot before restoring
+.\scripts\backup.ps1                  # Writes verified SQLite backup to .\backups\
+.\scripts\restore.ps1 -BackupFile ... # Refuses if .depot-lock is held; removes stale WAL/SHM sidecars
 ```
 
-Source asset libraries are never included in Depot backups because Depot does not modify or duplicate them.
+Source asset libraries are never included in Depot backups because Depot does not modify or duplicate them. External marketplace providers (`DEPOT_ENRICH_ENABLED=false`, `DEPOT_EXTERNAL_PROVIDERS_ENABLED=false`) are disabled by default so restored instances boot completely offline.

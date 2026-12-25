@@ -1,6 +1,9 @@
 # Handler capabilities and coverage
 
-[Plan](IMPLEMENTATION_PLAN.md) · [Acceptance tests](MILESTONES.md) · [Evidence](DEVELOPMENT_STATUS.md)
+[Approved Consolidation Roadmap (Authoritative)](consolidation/IMPLEMENTATION_ROADMAP_AND_RELEASE_GATES.md) · [Product Sources & Marketplace Gates](consolidation/PRODUCT_SOURCES_AND_MARKETPLACE_GATES.md) · [Release Evidence](RELEASE_EVIDENCE.md)
+
+> [!NOTE]
+> This matrix complements the authoritative consolidation roadmap (`docs/consolidation/IMPLEMENTATION_ROADMAP_AND_RELEASE_GATES.md`). External marketplace providers and local AI inference are disabled by default until explicitly enabled and verified against their respective release gates.
 
 ## Three independent capability levels
 

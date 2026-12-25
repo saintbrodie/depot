@@ -65,6 +65,7 @@ def _seed_scale_catalog(db, *, lib_id: str, count: int, restricted_count: int) -
     occs = []
     versions = []
     fts_rows = []
+    items_fts_rows = []
     for i in range(count):
         aid = f"m10-asset-{count}-{i:05d}"
         folder = folders[i % len(folders)]
@@ -147,6 +148,21 @@ def _seed_scale_catalog(db, *, lib_id: str, count: int, restricted_count: int) -
             "tech": fmt,
             "notes": "",
         })
+        items_fts_rows.append({
+            "iid": aid,
+            "lid": lib_id,
+            "title": title,
+            "orig": f"creative_asset_{i:05d}.{fmt}",
+            "desc": "Benchmark synthetic creative item metadata",
+            "pub": f"Studio {i % 12}",
+            "cc": "",
+            "cat": "",
+            "sub": "",
+            "tags": "",
+            "fn": rel,
+            "tech": fmt,
+            "notes": "",
+        })
 
     db.execute(Asset.__table__.insert(), assets)
     db.execute(CatalogItem.__table__.insert(), items)
@@ -161,6 +177,14 @@ def _seed_scale_catalog(db, *, lib_id: str, count: int, restricted_count: int) -
             "VALUES (:aid, :title, :orig, :desc, :pub, :cat, :sub, :tags, :fn, :tech, :notes)"
         ),
         fts_rows,
+    )
+    db.execute(
+        text(
+            "INSERT INTO items_fts (item_id, library_id, title, original_name, description, publisher, "
+            "creator_credits, category_name, subcategory, tags_text, filenames_text, technical_text, notes_text) "
+            "VALUES (:iid, :lid, :title, :orig, :desc, :pub, :cc, :cat, :sub, :tags, :fn, :tech, :notes)"
+        ),
+        items_fts_rows,
     )
     db.commit()
 
@@ -255,6 +279,7 @@ def run_scale_benchmark(sizes: tuple[int, ...] = (1000, 5000, 10000), restricted
 
                     listing = _measure(lambda: client.get("/api/assets", headers=hdrs, params={"page_size": 36}))
                     keyword = _measure(lambda: client.get("/api/assets", headers=hdrs, params={"q": "Material", "page_size": 36}))
+                    exact_name = _measure(lambda: client.get("/api/assets", headers=hdrs, params={"q": "creative_asset_00420.png", "page_size": 36}))
                     context = _measure(lambda: client.post("/api/search/context", headers=hdrs, json={"task": "Material", "limit": 8, "mode": "keyword"}))
                     health = _measure(lambda: client.get("/api/health/catalog", headers=hdrs), runs=3)
 
@@ -267,6 +292,7 @@ def run_scale_benchmark(sizes: tuple[int, ...] = (1000, 5000, 10000), restricted
                         "visible_total": total_seen,
                         "listing_ms": listing,
                         "keyword_ms": keyword,
+                        "exact_filename_ms": exact_name,
                         "agent_context_ms": context,
                         "health_ms": health,
                     })

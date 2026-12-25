@@ -1,8 +1,11 @@
 # Architecture contracts for the universal catalog
 
-[Plan](IMPLEMENTATION_PLAN.md) · [Capability levels](CAPABILITY_MATRIX.md) · [Schema evolution](MIGRATION_STRATEGY.md) · [Tests](MILESTONES.md)
+[Approved Consolidation Roadmap (Authoritative)](consolidation/IMPLEMENTATION_ROADMAP_AND_RELEASE_GATES.md) · [Catalog Identities](consolidation/CATALOG_IDENTITIES_AND_MIGRATION.md) · [Discovery & Delivery](consolidation/DISCOVERY_RETRIEVAL_AND_DELIVERY.md) · [Capability levels](CAPABILITY_MATRIX.md) · [Schema evolution](MIGRATION_STRATEGY.md)
 
-This is the target design. Paths and field names for new interfaces are implementation defaults. Freeze typed schemas and contract tests in M1 before parallel work. Retain the FastAPI service, SQLAlchemy and SQLite catalog, FTS5, React UI, queue, download service and MCP entry point. Add adapters around the existing Unreal code.
+> [!NOTE]
+> Where legacy planning notes below conflict with the approved consolidation specifications under `docs/consolidation/`, the amended roadmap in `docs/consolidation/IMPLEMENTATION_ROADMAP_AND_RELEASE_GATES.md` takes precedence.
+
+Retain the FastAPI service, SQLAlchemy and SQLite catalog, FTS5 (`items_fts`), React UI, queue, unified delivery service (`services/delivery.py`) and MCP entry point. Add adapters around the existing Unreal code.
 
 ## Source, group and content identity
 

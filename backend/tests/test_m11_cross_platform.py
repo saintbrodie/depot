@@ -480,7 +480,7 @@ def test_m11_docker_scripts_and_ci_artifacts_integrity():
 
     assert (PROJECT_ROOT / ".dockerignore").is_file()
     ci_yml = (PROJECT_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for token in ("ubuntu-latest", "windows-latest", "macos-latest", "docker-smoke", "0008_catalog_performance"):
+    for token in ("ubuntu-latest", "windows-latest", "macos-latest", "docker-smoke", "alembic current", "_SCHEMA_FILES"):
         assert token in ci_yml, f"Missing {token!r} in .github/workflows/ci.yml"
 
     rel_yml = (PROJECT_ROOT / ".github" / "workflows" / "release-container.yml").read_text(encoding="utf-8")

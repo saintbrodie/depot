@@ -1,8 +1,20 @@
 # Additive migration and recovery strategy
 
-[Execution plan](IMPLEMENTATION_PLAN.md) · [Contracts](ARCHITECTURE_CONTRACTS.md) · [Acceptance](MILESTONES.md)
+[Approved Consolidation Roadmap (Authoritative)](consolidation/IMPLEMENTATION_ROADMAP_AND_RELEASE_GATES.md) · [Catalog Identities & Migration](consolidation/CATALOG_IDENTITIES_AND_MIGRATION.md) · [Contracts](ARCHITECTURE_CONTRACTS.md)
 
-This is a design for the execution phase. No migration was applied during planning. Use disposable databases and generated fixtures throughout development. Production cutover is a separate deployment decision after evidence exists.
+> [!NOTE]
+> The consolidation roadmap under `docs/consolidation/` is the authoritative specification for revisions `0009` through `0014`. Legacy planning links (`IMPLEMENTATION_PLAN.md`, `MILESTONES.md`) are retained for historical reference.
+
+Use disposable databases and generated fixtures throughout development. Production cutover is a separate deployment decision after evidence exists.
+
+## Consolidation Revisions (`0009`–`0012` shipped)
+
+- `0009_item_identity`: Adds `catalog_groups`, `catalog_memberships`, `catalog_product_fields`, `catalog_product_sources`, and `catalog_product_releases` with item-keyed identity and offline provenance.
+- `0010_item_curation`: Atomically rebuilds `asset_tags`, `favorites`, `collection_assets`, and `asset_notes` to carry canonical `item_id` foreign keys and deterministically migrates legacy `photo_*` curation rows without losing user state.
+- `0011_delivery_snapshots`: Binds `asset_previews` to items/occurrences and adds `delivery_manifests`, `delivery_members`, and `download_history` delivery snapshot bindings.
+- `0012_item_search`: Adds item-keyed `items_fts` FTS5 index, `catalog_search_meta` generation counters for keyset cursor binding, and `catalog_folder_index` for maintained folder navigation.
+
+All backup and restore operations (`scripts/backup.ps1`, `scripts/restore.ps1`, `scripts/backup.sh`, `scripts/restore.sh`) use SQLite's online `.backup()` API (WAL-safe), verify `PRAGMA integrity_check` and `PRAGMA foreign_key_check`, refuse to restore while Depot holds `.depot-lock`, and remove stale `-wal`/`-shm` sidecars before restoring.
 
 ## Why the first migration needs care
 
