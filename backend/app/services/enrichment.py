@@ -347,31 +347,38 @@ def _is_challenge_page(status_code: int, body: str) -> bool:
 
 def _attach_tags(db: Session, asset: Asset, tag_names: list[str], cap: int = 18) -> int:
     """Create missing Tag rows and attach them to `asset` as real searchable AssetTag rows."""
-    existing_slugs = {
+    # Flush any pending tag/link inserts first so autoflush=False never creates duplicate AssetTag rows.
+    db.flush()
+    existing_tag_ids: set[str] = set(
+        db.scalars(select(AssetTag.tag_id).where(AssetTag.asset_id == asset.id)).all()
+    )
+    existing_slugs: set[str] = {
         at.tag.slug for at in asset.asset_tags if at.tag is not None
     }
     added = 0
+    seen_slugs: set[str] = set()
     for raw in tag_names:
-        if len(existing_slugs) + added >= cap:
+        if len(existing_tag_ids) >= cap:
             break
         cleaned = re.sub(r"\s+", " ", (raw or "").strip())
         if len(cleaned) < 2 or len(cleaned) > 60:
             continue
         tslug = slugify(cleaned)
-        if not tslug or tslug in existing_slugs:
+        if not tslug or tslug in existing_slugs or tslug in seen_slugs:
             continue
-        tag = db.scalar(select(Tag).where(Tag.slug == tslug))
+        seen_slugs.add(tslug)
+        tag = db.scalar(select(Tag).where((Tag.slug == tslug) | (Tag.name == cleaned)))
         if tag is None:
             tag = Tag(name=cleaned, slug=tslug)
             db.add(tag)
             db.flush()
-        exists_link = db.scalar(
-            select(AssetTag).where(AssetTag.asset_id == asset.id, AssetTag.tag_id == tag.id)
-        )
-        if exists_link is None:
+        if tag.id not in existing_tag_ids:
             db.add(AssetTag(asset_id=asset.id, tag_id=tag.id))
-            existing_slugs.add(tslug)
+            existing_tag_ids.add(tag.id)
+            existing_slugs.add(tag.slug)
             added += 1
+    if added:
+        db.flush()
     return added
 
 
@@ -1303,8 +1310,16 @@ def enrich_asset_sync(
                 link.status = "error"
                 link.last_error = "Request timed out"
             except Exception as exc:
-                link.status = "error"
-                link.last_error = str(exc)[:400]
+                logger.warning("Enrichment error for asset %s link %s: %s", asset.id, link.id, exc)
+                if not db.is_active:
+                    db.rollback()
+                    refreshed_link = db.get(AssetLink, link.id)
+                    if refreshed_link is not None:
+                        refreshed_link.status = "error"
+                        refreshed_link.last_error = str(exc)[:400]
+                else:
+                    link.status = "error"
+                    link.last_error = str(exc)[:400]
 
         # 3. High-confidence Fab search fallback for unlinked non-Vigilante assets
         #    or blocked legacy UE Marketplace listings (never bypasses Cloudflare!)

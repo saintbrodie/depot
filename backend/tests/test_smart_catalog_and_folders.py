@@ -511,8 +511,8 @@ def test_unreal_assets_inside_automatic_library_enrich_while_non_unreal_stay_loc
     _client, factory, _ = app_client
     root = tmp_path / "auto_with_unreal"
 
-    # Delegated Unreal pack with Fab link
-    ue_pack = root / "Unreal" / "Animations" / "Dragon IK Plugin 5.4"
+    # Delegated Unreal pack with Fab link (title includes 'Realistic' + 'Animation' to exercise overlapping heuristic & Fab tags)
+    ue_pack = root / "Unreal" / "Animations" / "Realistic Dragon Animation Pack 5.4"
     ue_pack.mkdir(parents=True)
     with zipfile.ZipFile(ue_pack / "DragonIK_5.4.zip", "w") as zf:
         zf.writestr("DragonIK/Content/Anim.uasset", b"\xc1\x83\x2a\x9e" + b"\x00" * 32)
@@ -537,22 +537,31 @@ def test_unreal_assets_inside_automatic_library_enrich_while_non_unreal_stay_loc
 
     with factory() as db:
         assert scan_library(db, lib_id, compute_dir_sizes=False)["status"] == "completed"
-        dragon = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Unreal/Animations/Dragon IK Plugin 5.4"))
+        dragon = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Unreal/Animations/Realistic Dragon Animation Pack 5.4"))
         avenger = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Unreal/Vigilante/CL_West_AA_Avenger_v2.0.1.zip"))
         logo = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/logo.png"))
         assert dragon is not None and avenger is not None and logo is not None
+
+        import io
+        img_buf = io.BytesIO()
+        Image.new("RGB", (128, 128), color=(80, 140, 220)).save(img_buf, format="JPEG")
+        jpeg_bytes = img_buf.getvalue()
 
         def _mock_fab(request: httpx.Request) -> httpx.Response:
             if "fab.com/i/listings/950a94a9-b25d-4bad-a108-ba190ac91387" in str(request.url):
                 return httpx.Response(
                     200,
                     json={
-                        "title": "Dragon IK - Universal IK",
+                        "title": "Realistic Dragon Animation Pack",
                         "description": "<p>Full body IK solver for Unreal Engine.</p>",
                         "user": {"sellerName": "Eternal Temple"},
-                        "tags": [{"name": "IK"}, {"name": "Animation"}],
+                        # Overlap 'Realistic' & 'Animation' with local keyword heuristic + include image so db.flush() runs!
+                        "tags": [{"name": "IK"}, {"name": "Animation"}, {"name": "Realistic"}],
+                        "thumbnails": [{"type": "image", "images": [{"url": "https://media.fab.com/test/cover.jpg", "width": 960}]}],
                     },
                 )
+            if "media.fab.com/test/cover.jpg" in str(request.url):
+                return httpx.Response(200, content=jpeg_bytes, headers={"content-type": "image/jpeg"})
             return httpx.Response(404)
 
         with httpx.Client(transport=httpx.MockTransport(_mock_fab)) as mock_http:

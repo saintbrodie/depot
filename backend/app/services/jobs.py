@@ -149,10 +149,24 @@ class JobWorker:
                 logger.exception("Error polling job queue: %s", exc)
 
             if job_id:
-                if lane == "exports":
-                    await asyncio.to_thread(run_zip_export, job_id, stop_event.is_set)
-                else:
-                    await asyncio.to_thread(self._execute_job, job_id)
+                try:
+                    if lane == "exports":
+                        await asyncio.to_thread(run_zip_export, job_id, stop_event.is_set)
+                    else:
+                        await asyncio.to_thread(self._execute_job, job_id)
+                except Exception as exc:
+                    logger.exception("Unhandled error in %s worker for job %s: %s", lane, job_id, exc)
+                    try:
+                        with factory() as err_db:
+                            failed_job = err_db.get(BackgroundJob, job_id)
+                            if failed_job is not None and failed_job.status == "running":
+                                failed_job.status = "failed"
+                                failed_job.stage = "Failed"
+                                failed_job.error_message = str(exc)[:1000]
+                                failed_job.finished_at = _utcnow()
+                                err_db.commit()
+                    except Exception:
+                        logger.exception("Failed recording unhandled error for job %s", job_id)
             else:
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=1.5)
@@ -292,14 +306,23 @@ class JobWorker:
                                     db.commit()
                                     stats["local_enriched"] += 1
                                     continue
-                                res = enrich_asset_sync(
-                                    db,
-                                    aid,
-                                    client=client,
-                                    allow_fab_search_fallback=True,
-                                    rate_limit_sec=0.35,
-                                    max_images=5,
-                                )
+                                try:
+                                    res = enrich_asset_sync(
+                                        db,
+                                        aid,
+                                        client=client,
+                                        allow_fab_search_fallback=True,
+                                        rate_limit_sec=0.35,
+                                        max_images=5,
+                                    )
+                                except Exception as item_exc:
+                                    logger.warning("Enrichment failed for asset %s: %s", aid, item_exc)
+                                    db.rollback()
+                                    job = db.get(BackgroundJob, job_id)
+                                    if job is None or job.status == "cancelled":
+                                        return
+                                    stats["failed"] += 1
+                                    continue
                                 st = res.get("status", "failed")
                                 if st == "enriched":
                                     stats["enriched"] += 1
@@ -351,17 +374,23 @@ class JobWorker:
                 job.finished_at = _utcnow()
                 db.commit()
             except Exception as exc:
-                logger.exception("Job %s (%s) failed", job.id, job.job_type)
-                job.status = "failed"
-                job.error_message = str(exc)[:1000]
-                job.stage = "Failed"
-                if current_details:
-                    current_details["phase"] = "failed"
-                    current_details["eta_seconds"] = None
-                    current_details["updated_at"] = _utcnow().isoformat()
-                    job.checkpoint_json = json.dumps(current_details, default=str)
-                job.finished_at = _utcnow()
-                db.commit()
+                logger.exception("Job %s (%s) failed", job_id, getattr(job, "job_type", "unknown"))
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                failed_job = db.get(BackgroundJob, job_id)
+                if failed_job is not None:
+                    failed_job.status = "failed"
+                    failed_job.error_message = str(exc)[:1000]
+                    failed_job.stage = "Failed"
+                    if current_details:
+                        current_details["phase"] = "failed"
+                        current_details["eta_seconds"] = None
+                        current_details["updated_at"] = _utcnow().isoformat()
+                        failed_job.checkpoint_json = json.dumps(current_details, default=str)
+                    failed_job.finished_at = _utcnow()
+                    db.commit()
 
 
 job_worker = JobWorker()
