@@ -24,7 +24,12 @@ import { api, formatJobType } from '../api';
 import { useAuth } from '../AuthContext';
 import { BackgroundJob } from '../types';
 import { DepotLogo } from './DepotLogo';
-import { formatJobHeadlineMetric, getJobElapsedSeconds, useLiveTick } from './JobProgress';
+import {
+  formatCompletedResultSummary,
+  formatJobHeadlineMetric,
+  getJobElapsedSeconds,
+  useLiveTick,
+} from './JobProgress';
 import { Modal } from './Modal';
 
 interface Props {
@@ -55,6 +60,8 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
   const [activeJobList, setActiveJobList] = useState<BackgroundJob[]>([]);
   const [recentFinished, setRecentFinished] = useState<BackgroundJob | null>(null);
   const [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(new Set());
+  const seenFinishedIdsRef = useRef<Set<string>>(new Set());
+  const seenFirstBatchIdsRef = useRef<Set<string>>(new Set());
   const [lanExposed, setLanExposed] = useState(false);
   const activeJobs = activeJobList.length;
   useLiveTick(activeJobs > 0);
@@ -117,10 +124,26 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
       try {
         const res = await api<{ active: BackgroundJob[]; recently_finished: BackgroundJob[] }>('/api/jobs/active');
         if (!alive) return;
-        setActiveJobList(res.active || []);
-        const latestDone = (res.recently_finished || []).find((j) => !dismissedJobIds.has(j.id)) || null;
+        const activeList = res.active || [];
+        const finishedList = res.recently_finished || [];
+        setActiveJobList(activeList);
+        // Trigger a catalog refresh once on first committed scan batch and once at terminal status
+        for (const job of activeList) {
+          const addedOrUpdated = (job.progress_details?.added || 0) + (job.progress_details?.updated || 0);
+          if (job.job_type === 'scan_library' && addedOrUpdated > 0 && !seenFirstBatchIdsRef.current.has(job.id)) {
+            seenFirstBatchIdsRef.current.add(job.id);
+            window.dispatchEvent(new CustomEvent('depot:catalog-updated', { detail: job }));
+          }
+        }
+        for (const job of finishedList) {
+          if (!seenFinishedIdsRef.current.has(job.id)) {
+            seenFinishedIdsRef.current.add(job.id);
+            window.dispatchEvent(new CustomEvent('depot:catalog-updated', { detail: job }));
+          }
+        }
+        const latestDone = finishedList.find((j) => !dismissedJobIds.has(j.id)) || null;
         setRecentFinished(latestDone);
-        const nextMs = (res.active || []).length > 0 ? 1200 : 5000;
+        const nextMs = activeList.length > 0 ? 1200 : 5000;
         timer = setTimeout(poll, nextMs);
       } catch {
         if (!alive) return;
@@ -488,7 +511,10 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
               )}
               <strong>{formatJobTitle(recentFinished)}</strong>
               <span style={{ color: 'var(--text-secondary)' }}>
-                {recentFinished.error_message || `${recentFinished.status}: ${recentFinished.stage}`}
+                {recentFinished.error_message ||
+                  formatCompletedResultSummary(recentFinished) ||
+                  recentFinished.stage ||
+                  recentFinished.status}
               </span>
             </div>
             <button

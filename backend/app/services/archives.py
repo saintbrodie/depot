@@ -293,50 +293,151 @@ def clear_archive_cache() -> dict[str, Any]:
     return enforce_archive_cache_limit(max_bytes_override=0)
 
 
+def _collect_verified_directory_entries(source_dir: Path) -> list[tuple[Path, str, tuple[int, ...]]]:
+    """Deterministically enumerate regular files under source_dir, failing closed on any unsafe or unreadable entry."""
+    from app.services.folder_delivery import BundleError, regular_file_revision
+
+    try:
+        if not _regular_source(source_dir, directory=True):
+            raise BundleError("Source directory is unavailable or linked", 403)
+    except OSError as exc:
+        raise BundleError("Source directory is unavailable", 503) from exc
+
+    entries: list[tuple[Path, str, tuple[int, ...]]] = []
+    stack: list[Path] = [source_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(str(current)) as it:
+                children = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            raise BundleError("Failed reading source directory during delivery", 503) from exc
+
+        subdirs: list[Path] = []
+        for entry in children:
+            name = entry.name
+            if name in (".DS_Store", "Thumbs.db") or name.startswith("._"):
+                continue
+            full_p = Path(entry.path)
+            try:
+                info = full_p.lstat()
+            except OSError as exc:
+                raise BundleError("Failed reading source entry during delivery", 503) from exc
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                # Exclude symlinks/junctions safely without ever traversing or including them.
+                continue
+            rel_inside = os.path.relpath(str(full_p), str(source_dir)).replace("\\", "/")
+            safe_resolve_under_root(str(source_dir), rel_inside)
+            if stat.S_ISDIR(info.st_mode):
+                subdirs.append(full_p)
+            elif stat.S_ISREG(info.st_mode):
+                entries.append((full_p, rel_inside, regular_file_revision(full_p)))
+            else:
+                raise BundleError("Unsupported special file encountered during delivery", 422)
+        for sd in reversed(subdirs):
+            stack.append(sd)
+    entries.sort(key=lambda item: item[1])
+    return entries
+
+
+def stage_verified_directory_zip(
+    source_dir: Path,
+    asset: Asset,
+    version: AssetVersion | None = None,
+):
+    """Build a fresh verified ZIP of source_dir in private temporary storage.
+
+    Phase 1B: Bypasses weak parent-mtime directory ZIP cache reuse, validates every
+    input file revision before and after reading, and fails closed on any read error
+    or concurrent modification. Caller owns the returned open BinaryIO handle.
+    """
+    import tempfile
+
+    from app.services.folder_delivery import (
+        BundleError,
+        file_revision,
+        readonly_source_opener,
+        regular_file_revision,
+    )
+
+    settings = get_settings()
+    cache_dir = settings.archive_cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    sources = _collect_verified_directory_entries(source_dir)
+    comp_method = zipfile.ZIP_STORED if settings.archive_compression_level == 0 else zipfile.ZIP_DEFLATED
+    comp_level = None if settings.archive_compression_level == 0 else settings.archive_compression_level
+    arc_root = source_dir.name
+    chunk_size = 1024 * 1024
+
+    output = tempfile.TemporaryFile(mode="w+b", dir=cache_dir)
+    try:
+        with zipfile.ZipFile(
+            output, "w", compression=comp_method, compresslevel=comp_level, allowZip64=True
+        ) as zf:
+            for full_p, rel_inside, expected in sources:
+                arcname = f"{arc_root}/{rel_inside}"
+                try:
+                    with open(full_p, "rb", opener=readonly_source_opener) as src, zf.open(arcname, "w") as dst:
+                        if file_revision(os.fstat(src.fileno())) != expected:
+                            raise BundleError("Source file changed during delivery", 409)
+                        remaining = expected[2]
+                        while remaining > 0:
+                            chunk = src.read(min(chunk_size, remaining))
+                            if not chunk:
+                                raise BundleError("Source file truncated during delivery", 409)
+                            dst.write(chunk)
+                            remaining -= len(chunk)
+                        extra = src.read(1)
+                        if extra:
+                            raise BundleError("Source file grew during delivery", 409)
+                        if file_revision(os.fstat(src.fileno())) != expected:
+                            raise BundleError("Source file changed during delivery", 409)
+                except BundleError:
+                    raise
+                except OSError as exc:
+                    raise BundleError("Source file became unreadable during delivery", 503) from exc
+
+        # Re-enumerate and verify every entry still matches before publishing bytes.
+        after_sources = _collect_verified_directory_entries(source_dir)
+        if [(rel, rev) for _, rel, rev in after_sources] != [(rel, rev) for _, rel, rev in sources]:
+            raise BundleError("Source directory changed during delivery", 409)
+
+        output.flush()
+        output.seek(0)
+        return output
+    except BaseException:
+        output.close()
+        raise
+
+
 def build_cached_zip_for_directory(
     source_dir: Path,
     asset: Asset,
     version: AssetVersion | None = None,
 ) -> Path:
-    """Create (or reuse) a compressed ZIP of an extracted directory inside Depot's separate cache."""
+    """Create a freshly verified ZIP of an extracted directory without reusing weak parent-mtime cache keys."""
     settings = get_settings()
     cache_dir = settings.archive_cache_dir
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     ver_key = version.id if version else "root"
-    fp_key = (asset.content_fingerprint or "nofp")[:12]
-    final_path = cache_dir / f"{asset.id}_{ver_key}_{fp_key}.zip"
-    if final_path.is_file() and final_path.stat().st_size > 0:
-        try:
-            os.utime(final_path, None)
-        except OSError:
-            pass
-        return final_path
-
-    tmp_path = cache_dir / f".tmp_{asset.id}_{ver_key}_{int(time.time() * 1000)}.zip"
-    comp_method = zipfile.ZIP_STORED if settings.archive_compression_level == 0 else zipfile.ZIP_DEFLATED
-    comp_level = None if settings.archive_compression_level == 0 else settings.archive_compression_level
-    arc_root = source_dir.name
+    unique_nonce = f"{time.time_ns()}"
+    final_path = cache_dir / f"{asset.id}_{ver_key}_{unique_nonce}.zip"
+    tmp_path = cache_dir / f".tmp_{asset.id}_{ver_key}_{unique_nonce}.zip"
 
     try:
-        with zipfile.ZipFile(tmp_path, "w", compression=comp_method, compresslevel=comp_level, allowZip64=True) as zf:
-            for dirpath, dirnames, filenames in os.walk(str(source_dir), followlinks=False):
-                dirnames[:] = [name for name in dirnames if _regular_source(Path(dirpath, name), directory=True)]
-                for fname in filenames:
-                    if fname in (".DS_Store", "Thumbs.db") or fname.startswith("._"):
-                        continue
-                    full_p = Path(dirpath) / fname
-                    try:
-                        if not _regular_source(full_p):
-                            continue
-                        rel_inside = os.path.relpath(str(full_p), str(source_dir))
-                        safe_resolve_under_root(str(source_dir), rel_inside)
-                        arcname = f"{arc_root}/{rel_inside}".replace("\\", "/")
-                        zf.write(str(full_p), arcname=arcname)
-                    except OSError:
-                        continue
+        with stage_verified_directory_zip(source_dir, asset, version) as staged:
+            with tmp_path.open("wb") as out:
+                while True:
+                    chunk = staged.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
         tmp_path.replace(final_path)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()

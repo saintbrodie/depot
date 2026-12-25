@@ -44,7 +44,7 @@ DEFAULT_APP_SETTINGS = {
     "archive_compression_level": (1, "ZIP compression level for extracted folders (0=store, 1=fast, 6=balanced)"),
     "max_concurrent_compressions": (2, "Maximum simultaneous on-demand ZIP compression jobs"),
     "scan_concurrency": (4, "Default parallel directory inspection concurrency"),
-    "enrich_enabled": (True, "Enable automatic public store metadata enrichment when internet is available"),
+    "enrich_enabled": (False, "Enable automatic public store metadata enrichment when authorized"),
     "enrich_rate_limit_sec": (1.5, "Minimum delay (seconds) between requests to the same marketplace host"),
     "compute_dir_sizes": (True, "Calculate extracted directory sizes during indexing (bounded by timeout)"),
     "dir_size_timeout_sec": (2.5, "Per-asset directory size walk timeout in seconds"),

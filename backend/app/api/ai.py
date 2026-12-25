@@ -341,7 +341,7 @@ def get_library_ai_policy(
     row = db.get(AiLibraryPolicy, library_id)
     return {
         "library_id": library_id,
-        "allow_inference": True if row is None else bool(row.allow_inference),
+        "allow_inference": False if row is None else bool(row.allow_inference),
         "allow_unreviewed_retrieval": False if row is None else bool(row.allow_unreviewed_retrieval),
     }
 
@@ -356,7 +356,7 @@ def update_library_ai_policy(
     row = db.get(AiLibraryPolicy, library_id)
     if row is None:
         row = AiLibraryPolicy(
-            library_id=library_id, allow_inference=True, allow_unreviewed_retrieval=False, updated_at=_iso_now(),
+            library_id=library_id, allow_inference=False, allow_unreviewed_retrieval=False, updated_at=_iso_now(),
         )
         db.add(row)
     if body.allow_inference is not None:

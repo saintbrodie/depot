@@ -230,6 +230,16 @@ def search_by_image(
     limit: int = 24,
 ) -> dict[str, Any]:
     """Strip metadata, embed query image on an active image_embed host, and rank authorized matches."""
+    if library_id:
+        row = db.get(AiLibraryPolicy, library_id)
+        if row is None or not row.allow_inference:
+            return {"items": [], "unavailable_reason": "inference_disabled_for_library"}
+    else:
+        has_any = db.scalar(
+            select(AiLibraryPolicy.library_id).where(AiLibraryPolicy.allow_inference.is_(True)).limit(1)
+        )
+        if has_any is None:
+            return {"items": [], "unavailable_reason": "inference_disabled_for_scope"}
     found = find_active_host_for_op(db, "image_embed")
     if found is None:
         return {"items": [], "unavailable_reason": "image_embedding_provider_unavailable"}

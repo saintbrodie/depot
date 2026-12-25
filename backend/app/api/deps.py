@@ -24,7 +24,9 @@ from app.models.job import AppSetting
 from app.models.library import Library
 from app.models.taxonomy import Favorite
 from app.models.user import ApiToken, User
-from app.services.catalog_access import Operation, asset_access, token_operations, visible_asset
+from app.services.catalog_access import (
+    Operation, asset_access, check_download_eligibility, token_operations, visible_asset,
+)
 
 
 def get_bool_setting(db: Session, key: str, default: bool) -> bool:
@@ -276,6 +278,32 @@ def serialize_asset_summary(
     }
 
 
+def _serialize_version_entry(
+    db: Session,
+    asset: Asset,
+    v: Any,
+    *,
+    show_download: bool,
+    show_path: bool,
+) -> dict[str, Any]:
+    eligible, blocked_reason, _ = check_download_eligibility(db, asset, v)
+    allow_dl = show_download and eligible
+    return {
+        "id": v.id,
+        "label": v.label,
+        "ue_version": v.ue_version,
+        "package_format": v.package_format,
+        "relative_path": v.relative_path if show_path else None,
+        "part_count": len(json.loads(v.part_paths_json or "[]")),
+        "size_bytes": v.size_bytes,
+        "is_primary": v.is_primary,
+        "availability_status": v.availability_status,
+        "requires_zip_build": v.package_format in ("extracted_folder", "uproject", "uplugin", "vaultcache"),
+        "download_url": f"/api/downloads/assets/{asset.id}?version_id={v.id}" if allow_dl else None,
+        "download_blocked_reason": blocked_reason if (show_download and not eligible) else None,
+    }
+
+
 def serialize_asset_detail(
     db: Session,
     asset: Asset,
@@ -342,19 +370,7 @@ def serialize_asset_detail(
             "technical_metadata": json.loads(asset.technical_metadata_json or "{}"),
             "manual_override_fields": json.loads(asset.manual_override_fields_json or "[]"),
             "versions": [
-                {
-                    "id": v.id,
-                    "label": v.label,
-                    "ue_version": v.ue_version,
-                    "package_format": v.package_format,
-                    "relative_path": v.relative_path if show_path else None,
-                    "part_count": len(json.loads(v.part_paths_json or "[]")),
-                    "size_bytes": v.size_bytes,
-                    "is_primary": v.is_primary,
-                    "availability_status": v.availability_status,
-                    "requires_zip_build": v.package_format in ("extracted_folder", "uproject", "uplugin", "vaultcache"),
-                    "download_url": f"/api/downloads/assets/{asset.id}?version_id={v.id}" if show_download else None,
-                }
+                _serialize_version_entry(db, asset, v, show_download=show_download, show_path=show_path)
                 for v in sorted(asset.versions, key=lambda x: (not x.is_primary, -(x.size_bytes or 0)))
             ],
             "links": [

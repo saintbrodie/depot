@@ -31,6 +31,7 @@ from app.services.enrichment import (
     enrich_asset_sync,
     enrich_from_zip_archive,
     enrich_vigilante_and_local_heuristics,
+    external_enrichment_allowed,
 )
 from app.services.folder_delivery import BundleError
 from app.services.indexer import reindex_single_asset, scan_library
@@ -232,7 +233,7 @@ class JobWorker:
                     result = reindex_single_asset(db, job.asset_id)
                     _progress(1, 1, "Reindex complete")
                 elif job.job_type == "enrich_asset" and job.asset_id:
-                    _progress(0, 1, "Fetching public marketplace metadata")
+                    _progress(0, 1, "Extracting local metadata")
                     result = enrich_asset_sync(db, job.asset_id, rate_limit_sec=0.35, max_images=5)
                     _progress(1, 1, f"Enrichment: {result.get('status')}")
                 elif job.job_type == "enrich_library" and job.library_id:
@@ -250,6 +251,7 @@ class JobWorker:
                         )
                     asset_ids = list(db.scalars(stmt.order_by(Asset.relative_path)).all())
                     total = len(asset_ids)
+                    allow_external = external_enrichment_allowed(db)
                     stats = {
                         "status": "completed",
                         "total": total,
@@ -258,20 +260,29 @@ class JobWorker:
                         "blocked": 0,
                         "broken": 0,
                         "failed": 0,
+                        "external_blocked": not allow_external,
                     }
                     if total == 0:
                         _progress(0, 0, "All assets already enriched")
                         result = stats
                     else:
                         lib = db.get(Library, job.library_id)
-                        headers = {
-                            "User-Agent": USER_AGENT,
-                            "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
-                            "Accept-Language": "en-US,en;q=0.8",
-                        }
                         enrich_started = time.monotonic()
                         recent_enriched: deque[str] = deque(maxlen=8)
-                        with httpx.Client(headers=headers, follow_redirects=True, timeout=14.0) as client:
+                        client = (
+                            httpx.Client(
+                                headers={
+                                    "User-Agent": USER_AGENT,
+                                    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+                                    "Accept-Language": "en-US,en;q=0.8",
+                                },
+                                follow_redirects=True,
+                                timeout=14.0,
+                            )
+                            if allow_external
+                            else None
+                        )
+                        try:
                             for idx, aid in enumerate(asset_ids, start=1):
                                 db.refresh(job)
                                 if job.status == "cancelled":
@@ -286,7 +297,7 @@ class JobWorker:
                                 eta = int(round((total - idx) / rate)) if rate > 0 and idx < total else 0
                                 _update_details({
                                     "phase": "enriching",
-                                    "phase_label": "Enriching metadata",
+                                    "phase_label": "Extracting local metadata" if not allow_external else "Enriching metadata",
                                     "current_path": (asset.relative_path or asset.original_name or "")[:180],
                                     "completed": stats["enriched"] + stats["local_enriched"],
                                     "failed": stats["failed"] + stats["broken"],
@@ -295,7 +306,7 @@ class JobWorker:
                                     "eta_seconds": eta,
                                     "recent_items": list(reversed(recent_enriched)),
                                 })
-                                _progress(idx, total, f"Enriching {idx:,}/{total:,} — {title_short}")
+                                _progress(idx, total, f"Processing {idx:,}/{total:,} — {title_short}")
                                 rel_parts = [p for p in asset.relative_path.replace("\\", "/").casefold().split("/") if p]
                                 is_vig = "vigilante" in rel_parts[:2]
                                 if is_vig and not asset.links:
@@ -311,7 +322,7 @@ class JobWorker:
                                         db,
                                         aid,
                                         client=client,
-                                        allow_fab_search_fallback=True,
+                                        allow_fab_search_fallback=False,
                                         rate_limit_sec=0.35,
                                         max_images=5,
                                     )
@@ -332,8 +343,11 @@ class JobWorker:
                                     stats["blocked"] += 1
                                 elif st == "broken":
                                     stats["broken"] += 1
-                                else:
+                                elif st != "local_only":
                                     stats["failed"] += 1
+                        finally:
+                            if client is not None:
+                                client.close()
                         result = stats
                 elif job.job_type == "generate_derivatives" and job.asset_id:
                     _progress(0, 1, "Generating derivatives")
@@ -363,11 +377,30 @@ class JobWorker:
                 db.refresh(job)
                 if job.status == "cancelled":
                     return
-                job.status = "cancelled" if result.get("status") == "cancelled" else "completed"
+                domain_status = str(result.get("status") or "completed")
+                if domain_status == "cancelled":
+                    job.status = "cancelled"
+                    job.stage = "Cancelled"
+                elif domain_status == "failed":
+                    job.status = "failed"
+                    job.stage = "Failed"
+                    if result.get("error"):
+                        job.error_message = str(result["error"])[:1000]
+                elif domain_status == "offline":
+                    job.status = "completed"
+                    job.stage = "Offline — source unavailable"
+                    if result.get("error"):
+                        job.error_message = str(result["error"])[:1000]
+                elif domain_status == "partial":
+                    job.status = "completed"
+                    job.stage = "Partial coverage"
+                else:
+                    job.status = "completed"
+                    job.stage = "Completed"
                 job.result_json = json.dumps(result, default=str)
-                job.stage = result.get("status", "Completed")
                 if current_details:
-                    current_details["phase"] = job.status
+                    current_details["phase"] = domain_status
+                    current_details["coverage_status"] = domain_status
                     current_details["eta_seconds"] = None
                     current_details["updated_at"] = _utcnow().isoformat()
                     job.checkpoint_json = json.dumps(current_details, default=str)

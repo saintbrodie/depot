@@ -239,9 +239,12 @@ def sync_zip_member_items(
     asset: Asset,
     *,
     allow_software: bool = False,
+    coverage: ScanCoverage | None = None,
 ) -> None:
     """Index bounded standalone ZIP entries as independently searchable L1 components."""
     if asset.package_format != "zip" or not asset.relative_path.lower().endswith(".zip"):
+        return
+    if coverage is not None and not coverage.covers(asset.relative_path):
         return
     from app.services.creative_formats import classify_file, software_extension
     from app.services.folder_delivery import BundleError, readonly_source_opener
@@ -256,6 +259,7 @@ def sync_zip_member_items(
     except (BundleError, OSError, PathSecurityError, CatalogSchemaError):
         return
 
+    all_member_names = {member.name for member in members}
     observed_keys: set[str] = set()
     capabilities = json.dumps({
         "cataloging": "available", "metadata": "unsupported",
@@ -336,10 +340,13 @@ def sync_zip_member_items(
             if name not in by_app:
                 db.add(CatalogApplication(item_id=member.id, application=name, version="", evidence=evidence))
 
-    for occurrence in existing_occs.values():
-        if occurrence.member_key not in observed_keys:
-            item = db.get(CatalogItem, occurrence.item_id)
-            db.delete(occurrence)
-            if item is not None and item.asset_id is None:
-                db.delete(item)
+    # Phase 1A: Only remove prior ZIP member records on complete coverage when the member
+    # is genuinely absent from the archive (never on incomplete or software-filtered inspection).
+    if coverage is not None and coverage.can_reconcile and coverage.covers(asset.relative_path):
+        for occurrence in existing_occs.values():
+            if occurrence.member_key not in all_member_names:
+                item = db.get(CatalogItem, occurrence.item_id)
+                db.delete(occurrence)
+                if item is not None and item.asset_id is None:
+                    db.delete(item)
     db.flush()

@@ -890,7 +890,7 @@ export const AssetDetailPage: React.FC = () => {
                   return (
                     <a
                       key={v.id}
-                      href={v.download_url}
+                      href={v.download_url || undefined}
                       className={`btn ${v.is_primary ? 'btn-primary' : ''}`}
                       style={{ justifyContent: 'space-between', height: 'auto', padding: '9px 12px', gap: 8 }}
                     >
@@ -900,7 +900,7 @@ export const AssetDetailPage: React.FC = () => {
                           <div style={{ fontWeight: 600, fontSize: 13 }}>{displayLabel}</div>
                           <div style={{ fontSize: 11, opacity: 0.8 }}>
                             {fmtLabel}
-                            {v.requires_zip_build ? ' · On-demand ZIP' : ''}
+                            {v.requires_zip_build ? ' · Verified ZIP' : ''}
                           </div>
                         </span>
                       </span>
@@ -908,6 +908,22 @@ export const AssetDetailPage: React.FC = () => {
                     </a>
                   );
                 })}
+                {(asset.download_blocked_reason || asset.versions.some((v) => v.download_blocked_reason)) && (
+                  <div
+                    role="status"
+                    style={{
+                      fontSize: 12.5,
+                      color: '#fcd34d',
+                      background: 'rgba(245, 158, 11, 0.1)',
+                      border: '1px solid rgba(245, 158, 11, 0.3)',
+                      borderRadius: 'var(--radius-sm)',
+                      padding: '8px 10px',
+                    }}
+                  >
+                    {asset.download_blocked_reason ||
+                      asset.versions.find((v) => v.download_blocked_reason)?.download_blocked_reason}
+                  </div>
+                )}
               </div>
             </div>}
             {photo && asset.photo_group && (

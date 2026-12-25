@@ -31,10 +31,11 @@ from app.models.asset import Asset, AssetVersion
 from app.models.job import DownloadHistory
 from app.models.library import Library
 from app.models.user import User
-from app.services.archives import build_cached_zip_for_directory, get_compression_semaphore
-from app.services.catalog_access import Operation, asset_access, intact_container_allowed
+from app.services.archives import get_compression_semaphore, stage_verified_directory_zip
+from app.services.catalog_access import Operation, asset_access, check_download_eligibility, intact_container_allowed
 from app.services.folder_delivery import (
-    MAX_MEMBERS, BundleError, approve_folder_manifest, resolve_folder_plan, stage_folder_bundle,
+    MAX_MEMBERS, BundleError, approve_folder_manifest, readonly_source_opener, regular_file_revision,
+    resolve_folder_plan, stage_folder_bundle,
 )
 from app.services.handlers import library_reader
 from app.services.schema import CatalogSchemaError
@@ -67,7 +68,7 @@ def attachment_header(filename: str) -> str:
 
 
 def _stream_file_range(file_path: Path, start: int, end: int):
-    with file_path.open("rb") as f:
+    with open(file_path, "rb", opener=readonly_source_opener) as f:
         f.seek(start)
         remaining = end - start + 1
         while remaining > 0:
@@ -76,6 +77,17 @@ def _stream_file_range(file_path: Path, start: int, end: int):
                 break
             remaining -= len(chunk)
             yield chunk
+
+
+def _stream_handle_range(handle, start: int, end: int):
+    handle.seek(start)
+    remaining = end - start + 1
+    while remaining > 0:
+        chunk = handle.read(min(STREAM_CHUNK, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        yield chunk
 
 
 @router.put("/assets/{asset_id}/bundle-manifest")
@@ -161,8 +173,6 @@ async def download_asset(
     db: Session = Depends(get_db),
 ):
     asset = require_asset(db, asset_id, user, Operation.DOWNLOAD)
-    if not intact_container_allowed(db, asset.id, Operation.DOWNLOAD):
-        raise HTTPException(status_code=404, detail="Asset not found")
     library = db.get(Library, asset.library_id)
     if library is None:
         raise HTTPException(status_code=404, detail="Library not found")
@@ -177,30 +187,48 @@ async def download_asset(
             asset.versions[0] if asset.versions else None
         )
 
+    eligible, blocked_reason, blocked_status = check_download_eligibility(db, asset, version)
+    if not eligible:
+        raise HTTPException(status_code=blocked_status, detail=blocked_reason or "Download unavailable")
+
     rel_path = version.relative_path if version else asset.relative_path
     try:
         source_path = library_reader(library.id, library.root_path).resolve_path(rel_path)
-        source_mode = source_path.stat().st_mode
+        source_mode = source_path.lstat().st_mode
     except (PathSecurityError, CatalogSchemaError) as exc:
         raise HTTPException(status_code=403, detail="Source path is outside the read-only library scope") from exc
     except OSError as exc:
         raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage") from exc
 
     delivery_mode = "direct"
+    staged_handle = None
     if stat.S_ISDIR(source_mode):
-        # Build/reuse cached ZIP inside Depot's separate archive cache (never writes to source!)
+        # Build a freshly verified ZIP in Depot's private scratch (never reuses weak parent-mtime cache!)
         sem = get_compression_semaphore()
-        async with sem:
-            served_path = await asyncio.to_thread(build_cached_zip_for_directory, source_path, asset, version)
+        try:
+            async with sem:
+                staged_handle = await asyncio.to_thread(stage_verified_directory_zip, source_path, asset, version)
+        except BundleError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except (PathSecurityError, CatalogSchemaError) as exc:
+            raise HTTPException(status_code=403, detail="Source path is outside the read-only library scope") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Source directory is unavailable during delivery") from exc
         download_name = f"{source_path.name}.zip"
         delivery_mode = "zip_cache"
+        file_size = os.fstat(staged_handle.fileno()).st_size
     elif stat.S_ISREG(source_mode):
-        served_path = source_path
+        try:
+            regular_file_revision(source_path)
+        except BundleError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage") from exc
         download_name = source_path.name
+        file_size = source_path.stat().st_size
     else:
         raise HTTPException(status_code=403, detail="Source is not a regular file or directory")
 
-    file_size = served_path.stat().st_size
     content_type = mimetypes.guess_type(download_name)[0] or "application/octet-stream"
 
     # HTTP Range support for resumable direct downloads
@@ -226,6 +254,8 @@ async def download_asset(
                 start = max(0, file_size - suffix)
                 end = file_size - 1
             if start >= file_size or start > end:
+                if staged_handle is not None:
+                    staged_handle.close()
                 raise HTTPException(status_code=416, detail="Requested range not satisfiable")
             end = min(end, file_size - 1)
             status_code = 206
@@ -263,8 +293,18 @@ async def download_asset(
             ip_address=get_client_ip(request),
         )
 
+    if staged_handle is not None:
+        response = BundleResponse(
+            _stream_handle_range(staged_handle, start, end),
+            status_code=status_code,
+            media_type=content_type,
+            headers=headers,
+        )
+        response.close = staged_handle.close
+        return response
+
     return StreamingResponse(
-        _stream_file_range(served_path, start, end),
+        _stream_file_range(source_path, start, end),
         status_code=status_code,
         media_type=content_type,
         headers=headers,

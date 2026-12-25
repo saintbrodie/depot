@@ -87,8 +87,14 @@ export function formatCompletedResultSummary(job: BackgroundJob): string | null 
   const r = job.result;
   if (!r || typeof r !== 'object') return null;
   if (job.job_type === 'scan_library') {
+    if (r.status === 'offline') {
+      const preserved = typeof r.preserved_assets === 'number' ? ` (${r.preserved_assets.toLocaleString()} preserved)` : '';
+      return `Source offline${preserved}`;
+    }
     const parts: string[] = [];
-    if (typeof r.discovered === 'number') parts.push(`${r.discovered.toLocaleString()} assets`);
+    if (r.status === 'partial') parts.push('Partial coverage');
+    if (r.status === 'cancelled') parts.push('Cancelled');
+    if (typeof r.discovered === 'number') parts.push(`${r.discovered.toLocaleString()} items found`);
     if (typeof r.added === 'number' && r.added > 0) parts.push(`${r.added.toLocaleString()} new`);
     if (typeof r.updated === 'number' && r.updated > 0) parts.push(`${r.updated.toLocaleString()} updated`);
     if (typeof r.skipped === 'number' && r.skipped > 0) parts.push(`${r.skipped.toLocaleString()} unchanged`);

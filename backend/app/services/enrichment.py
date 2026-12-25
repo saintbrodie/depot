@@ -30,6 +30,7 @@ from app.config import get_settings
 from app.core.path_guard import safe_resolve_under_root
 from app.models.asset import Asset, AssetLink, AssetPreview
 from app.models.catalog import CatalogItem
+from app.models.job import AppSetting
 from app.models.library import Library
 from app.models.taxonomy import AssetTag, Tag
 from app.services.descriptors import extract_ue_versions, slugify
@@ -113,6 +114,27 @@ _domain_locks: dict[str, float] = {}
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def external_enrichment_allowed(db: Session | None = None) -> bool:
+    """Phase 1C gate: block all external provider requests unless explicitly authorized (Milestone M)."""
+    settings = get_settings()
+    if not settings.external_providers_enabled or not settings.enrich_enabled:
+        return False
+    if db is not None:
+        row = db.get(AppSetting, "enrich_enabled")
+        if row is None:
+            return False
+        try:
+            val = json.loads(row.value_json)
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                return val.lower() in ("true", "1", "yes")
+            return bool(val)
+        except Exception:
+            return False
+    return True
 
 
 def _rate_limit_sync(host: str, min_interval: float) -> None:
@@ -899,6 +921,8 @@ def enrich_vigilante_from_wikipedia(
     min_interval: float = 0.25,
 ) -> dict[str, Any]:
     """Fetch authoritative real-world military info + reference photo from Wikipedia REST API."""
+    if not external_enrichment_allowed(db):
+        return {"matched": False, "external_blocked": True, "reason": "external_providers_disabled"}
     query, tokens = build_vigilante_wiki_query(asset.original_name)
     if not query:
         return {"matched": False}
@@ -1226,6 +1250,23 @@ def enrich_asset_sync(
         sync_asset_fts(db, asset.id)
         db.commit()
         return {"status": "enriched", "skipped_remote": True}
+
+    # Phase 1C: Gate all external provider fetches (Fab listing, Fab search, HTML fallback,
+    # remote artwork downloads) at execution and retry pending Milestone M clearance.
+    if not external_enrichment_allowed(db):
+        has_cached_img = any(p.media_type == "image" and p.cached_filename for p in asset.previews)
+        asset.enrichment_status = "local_enriched" if (has_cached_img and asset.description) else "local_only"
+        sync_asset_fts(db, asset.id)
+        db.commit()
+        return {
+            "status": asset.enrichment_status,
+            "enriched": False,
+            "blocked": False,
+            "broken": False,
+            "skipped_remote": True,
+            "external_blocked": True,
+            "reason": "external_providers_disabled",
+        }
 
     interval = rate_limit_sec if rate_limit_sec is not None else settings.enrich_rate_limit_sec
     owns_client = client is None

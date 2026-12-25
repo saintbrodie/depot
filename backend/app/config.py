@@ -66,8 +66,9 @@ class Settings(BaseSettings):
     zip_export_ttl_seconds: int = Field(default=86400, ge=1, le=604800)
     zip_export_queue_limit: int = Field(default=24, ge=1, le=256)
 
-    # Metadata enrichment
-    enrich_enabled: bool = True
+    # Metadata enrichment (Phase 1C: external provider requests blocked by default pending Milestone M)
+    enrich_enabled: bool = False
+    external_providers_enabled: bool = False
     enrich_rate_limit_sec: float = Field(default=1.5, ge=0.2)
     enrich_timeout_sec: float = Field(default=12.0, ge=2.0)
 

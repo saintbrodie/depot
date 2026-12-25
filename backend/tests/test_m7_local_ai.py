@@ -39,10 +39,14 @@ def _login(client, username="admin"):
     assert client.post("/api/auth/login", json={"username": username, "password": pw}).status_code == 200
 
 
-def _create_lib(client, root: Path, kind: str = "automatic") -> str:
+def _create_lib(client, root: Path, kind: str = "automatic", *, allow_inference: bool = True) -> str:
     resp = client.post("/api/libraries", json={"name": root.name, "root_path": str(root), "library_type": kind})
     assert resp.status_code == 201, resp.text
-    return resp.json()["id"]
+    lib_id = resp.json()["id"]
+    if allow_inference:
+        pol = client.patch(f"/api/ai/libraries/{lib_id}/policy", json={"allow_inference": True})
+        assert pol.status_code == 200, pol.text
+    return lib_id
 
 
 def _make_mock_transport(handler):

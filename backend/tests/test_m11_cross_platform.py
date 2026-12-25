@@ -367,6 +367,7 @@ def test_m11_remote_lan_inference_and_offline_resilience(app_client, tmp_path: P
         "/api/libraries",
         json={"name": "LAN Inference Lib", "library_type": "automatic", "root_path": str(root)},
     ).json()["id"]
+    assert client.patch(f"/api/ai/libraries/{lib_id}/policy", json={"allow_inference": True}).status_code == 200
 
     with factory() as db:
         assert scan_library(db, lib_id, compute_dir_sizes=False)["status"] == "completed"

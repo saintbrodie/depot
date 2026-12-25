@@ -126,15 +126,12 @@ def test_creative_bundle_and_sequence_collapsing(tmp_path: Path):
     assert key_pack.kind == "document"
     assert not any("Levi.key/Data" in p for p in by_rel)
 
-    # Numbered render sequence collapsed to 1 image_sequence using middle frame
-    seq_assets = [a for a in res.assets if a.kind == "image_sequence"]
-    assert len(seq_assets) == 1
-    seq = seq_assets[0]
-    assert seq.category_slug == "motion-video"
-    assert seq.technical_metadata["sequence"]["frame_count"] == 12
-    assert seq.file_count == 12
-    assert seq.previews and "0007" in seq.previews[0].relative_path
-    assert not any("RADIOWAVES GLOW0001.png" in p for p in by_rel)
+    # Phase 1A: Numbered render sequence collapse is suppressed until virtual sequence IDs exist;
+    # all 12 frames remain independently addressable physical assets (no middle-frame substitution).
+    seq_frames = [a for a in res.assets if a.relative_path.startswith("VFX/Glow/RADIOWAVES GLOW")]
+    assert len(seq_frames) == 12
+    assert all(a.kind != "image_sequence" for a in seq_frames)
+    assert "VFX/Glow/RADIOWAVES GLOW0001.png" in by_rel
 
     # Camera roll NOT collapsed (all 10 remain individual photography assets)
     cam_assets = [a for a in res.assets if a.relative_path.startswith("Photos/Vacation/IMG_")]
@@ -459,18 +456,20 @@ def test_rescan_refreshes_categories_prunes_superseded_children_and_serves_safe_
         db.add(stale_child)
         db.commit()
 
-    # Normal incremental rescan (force=False) MUST fix stale categories & prune the collapsed child row!
+    # Normal incremental rescan (force=False) MUST fix stale categories and MUST NOT hard-delete
+    # existing records under changed boundaries (Phase 1A: preserve history + emit review warning).
     with factory() as db:
         rescan = scan_library(db, lib_id, force=False)
         assert rescan["status"] == "completed"
-        assert rescan["pruned"] == 1
+        assert rescan["pruned"] == 0
+        assert any("Preserved" in w and "review required" in w for w in rescan["warnings"])
         badge = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/badge.png"))
         star = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/star.svg"))
         wav = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Sounds/beep.wav"))
         assert db.get(Category, badge.category_id).slug == "graphics"
         assert db.get(Category, star.category_id).slug == "graphics"
         assert db.get(Category, wav.category_id).slug == "audio"
-        assert db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Video/IntroPack/(Footage)/clip_frame.png")) is None
+        assert db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Video/IntroPack/(Footage)/clip_frame.png")) is not None
         star_id = star.id
         wav_id = wav.id
         artist = db.scalar(select(User).where(User.username == "artist"))
@@ -542,38 +541,22 @@ def test_unreal_assets_inside_automatic_library_enrich_while_non_unreal_stay_loc
         logo = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/logo.png"))
         assert dragon is not None and avenger is not None and logo is not None
 
-        import io
-        img_buf = io.BytesIO()
-        Image.new("RGB", (128, 128), color=(80, 140, 220)).save(img_buf, format="JPEG")
-        jpeg_bytes = img_buf.getvalue()
+        outbound_calls: list[str] = []
 
         def _mock_fab(request: httpx.Request) -> httpx.Response:
-            if "fab.com/i/listings/950a94a9-b25d-4bad-a108-ba190ac91387" in str(request.url):
-                return httpx.Response(
-                    200,
-                    json={
-                        "title": "Realistic Dragon Animation Pack",
-                        "description": "<p>Full body IK solver for Unreal Engine.</p>",
-                        "user": {"sellerName": "Eternal Temple"},
-                        # Overlap 'Realistic' & 'Animation' with local keyword heuristic + include image so db.flush() runs!
-                        "tags": [{"name": "IK"}, {"name": "Animation"}, {"name": "Realistic"}],
-                        "thumbnails": [{"type": "image", "images": [{"url": "https://media.fab.com/test/cover.jpg", "width": 960}]}],
-                    },
-                )
-            if "media.fab.com/test/cover.jpg" in str(request.url):
-                return httpx.Response(200, content=jpeg_bytes, headers={"content-type": "image/jpeg"})
+            outbound_calls.append(str(request.url))
             return httpx.Response(404)
 
+        # Phase 1C: External provider fetches are blocked by default pending Milestone M;
+        # zero outbound requests may fire, while local extraction/heuristics still succeed.
         with httpx.Client(transport=httpx.MockTransport(_mock_fab)) as mock_http:
             res_dragon = enrich_asset_sync(db, dragon.id, client=mock_http, rate_limit_sec=0.0)
             res_avenger = enrich_asset_sync(db, avenger.id, client=mock_http, allow_fab_search_fallback=False, rate_limit_sec=0.0)
             res_logo = enrich_asset_sync(db, logo.id, client=mock_http, rate_limit_sec=0.0)
 
-        assert res_dragon["status"] == "enriched"
-        db.refresh(dragon)
-        assert dragon.enrichment_status == "enriched"
-        assert dragon.publisher == "Eternal Temple"
-        assert "IK solver" in dragon.description
+        assert outbound_calls == []
+        assert res_dragon["external_blocked"] is True
+        assert res_dragon["status"] in ("local_only", "local_enriched")
 
         db.refresh(avenger)
         assert avenger.publisher == "Vigilante"

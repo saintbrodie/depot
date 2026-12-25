@@ -233,46 +233,33 @@ def _ensure_quick_local_preview(
 
 
 def _prune_superseded_assets(db: Session, asset_ids: list[str]) -> int:
-    """Cleanly delete stale child/container assets superseded by updated pack boundaries."""
-    if not asset_ids:
-        return 0
-    chunk_size = 400
-    tables_by_asset = (
-        "UPDATE background_jobs SET asset_id = NULL WHERE asset_id IN ({ph})",
-        "DELETE FROM photo_links WHERE occurrence_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN ({ph}) OR item_id IN ({ph})) "
-        "OR anchor_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN ({ph}) OR item_id IN ({ph}))",
-        "DELETE FROM catalog_relationships WHERE parent_id IN ({ph}) "
-        "OR occurrence_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN ({ph}) OR item_id IN ({ph}))",
-        "DELETE FROM catalog_occurrences WHERE container_asset_id IN ({ph}) OR item_id IN ({ph}) OR id IN ({ph})",
-        "DELETE FROM catalog_applications WHERE item_id IN ({ph})",
-        "DELETE FROM catalog_items WHERE id IN ({ph})",
-        "DELETE FROM ai_suggestions WHERE asset_id IN ({ph})",
-        "DELETE FROM ai_observations WHERE asset_id IN ({ph})",
-        "DELETE FROM catalog_vectors WHERE asset_id IN ({ph})",
-        "DELETE FROM asset_content_hashes WHERE asset_id IN ({ph})",
-        "DELETE FROM inference_jobs WHERE asset_id IN ({ph})",
-        "DELETE FROM zip_export_requests WHERE asset_id IN ({ph})",
-        "DELETE FROM folder_delivery_manifests WHERE asset_id IN ({ph})",
-        "DELETE FROM download_history WHERE asset_id IN ({ph})",
-        "DELETE FROM asset_notes WHERE asset_id IN ({ph})",
-        "DELETE FROM favorites WHERE asset_id IN ({ph})",
-        "DELETE FROM collection_assets WHERE asset_id IN ({ph})",
-        "DELETE FROM asset_tags WHERE asset_id IN ({ph})",
-        "DELETE FROM asset_embeddings WHERE asset_id IN ({ph})",
-        "DELETE FROM asset_file_manifests WHERE asset_id IN ({ph})",
-        "DELETE FROM asset_previews WHERE asset_id IN ({ph})",
-        "DELETE FROM asset_links WHERE asset_id IN ({ph})",
-        "DELETE FROM asset_versions WHERE asset_id IN ({ph})",
-        "DELETE FROM assets_fts WHERE asset_id IN ({ph})",
-        "DELETE FROM assets WHERE id IN ({ph})",
-    )
-    for start in range(0, len(asset_ids), chunk_size):
-        chunk = asset_ids[start : start + chunk_size]
-        params = {f"a{i}": aid for i, aid in enumerate(chunk)}
-        ph = ", ".join(f":a{i}" for i in range(len(chunk)))
-        for sql_tmpl in tables_by_asset:
-            db.execute(text(sql_tmpl.format(ph=ph)), params)
-    return len(asset_ids)
+    """Disabled in Phase 1A: normal scans must never hard-delete catalog history or curation."""
+    if asset_ids:
+        logger.warning(
+            "Suppressed destructive pruning of %d superseded asset(s); review boundary changes instead.",
+            len(asset_ids),
+        )
+    return 0
+
+
+def _is_legacy_sequence_anchor(db: Session, asset: Asset) -> bool:
+    """Return True if an existing Asset row is a pre-existing legacy image_sequence anchor."""
+    item = db.get(CatalogItem, asset.id)
+    if item is not None and item.kind == "image_sequence":
+        return True
+    try:
+        tech = json.loads(asset.technical_metadata_json or "{}")
+    except (TypeError, ValueError):
+        tech = {}
+    if isinstance(tech, dict):
+        if tech.get("discovery_reason") == "image_sequence":
+            return True
+        if isinstance(tech.get("sequence"), dict):
+            return True
+        creative = tech.get("creative")
+        if isinstance(creative, dict) and creative.get("kind") == "image_sequence":
+            return True
+    return False
 
 
 def _upsert_discovered_asset(
@@ -283,6 +270,7 @@ def _upsert_discovered_asset(
     force: bool = False,
     coverage: ScanCoverage | None = None,
     reconcile_versions: bool = True,
+    warnings: list[str] | None = None,
 ) -> str:
     """Upsert a discovered asset incrementally. Returns 'added' | 'updated' | 'skipped'."""
     existing = db.scalar(
@@ -295,6 +283,18 @@ def _upsert_discovered_asset(
 
     is_new = existing is None
     if existing is not None:
+        # Phase 1A: Preserve pre-existing legacy image_sequence anchors occupying a frame's path;
+        # skip conflicting frame overwrites with a review warning instead of destroying history.
+        if _is_legacy_sequence_anchor(db, existing) and disc.kind != "image_sequence":
+            existing.availability_status = "available"
+            msg = (
+                f"Preserved legacy image_sequence anchor at {existing.relative_path}; "
+                "skipped conflicting frame write (review required)."
+            )
+            if warnings is not None and msg not in warnings:
+                warnings.append(msg)
+            logger.warning(msg)
+            return "skipped"
         photo_status_changed = False
         if disc.handler_id == "photography":
             prev_photo = json.loads(existing.technical_metadata_json or "{}").get("photography", {})
@@ -330,7 +330,11 @@ def _upsert_discovered_asset(
                 _ensure_quick_local_preview(db, library, existing, disc, is_new=False)
             if library.library_type == "automatic" and disc.handler_id == "automatic" and disc.package_format == "zip":
                 cfg = json.loads(library.discovery_config_json or "{}")
-                sync_zip_member_items(db, library, existing, allow_software=bool(cfg.get("allow_software", False)))
+                sync_zip_member_items(
+                    db, library, existing,
+                    allow_software=bool(cfg.get("allow_software", False)),
+                    coverage=coverage,
+                )
             if cat_updated:
                 sync_asset_fts(
                     db, existing.id, is_new=False, asset=existing,
@@ -404,7 +408,11 @@ def _upsert_discovered_asset(
     _sync_item_observation(db, library, asset, disc, is_new=is_new)
     if library.library_type == "automatic" and disc.handler_id == "automatic" and disc.package_format == "zip":
         cfg = json.loads(library.discovery_config_json or "{}")
-        sync_zip_member_items(db, library, asset, allow_software=bool(cfg.get("allow_software", False)))
+        sync_zip_member_items(
+            db, library, asset,
+            allow_software=bool(cfg.get("allow_software", False)),
+            coverage=coverage,
+        )
 
     # Sync versions (skip lazy SELECT on brand-new assets)
     existing_vers = {} if is_new else {v.relative_path: v for v in asset.versions}
@@ -546,11 +554,13 @@ def _sync_item_observation(
 
 
 def _reconcile_versions(asset: Asset, seen: set[str], coverage: ScanCoverage | None) -> None:
+    if coverage is None or not coverage.can_reconcile:
+        return
     for version in asset.versions:
         if version.relative_path in seen:
             continue
         paths = [version.relative_path, *json.loads(version.part_paths_json or "[]")]
-        if coverage is None or all(coverage.covers(path) for path in paths):
+        if all(coverage.covers(path) for path in paths):
             version.availability_status = "missing"
 
 
@@ -729,7 +739,7 @@ def scan_library(
         seen_rel_paths.add(disc.relative_path)
         res = _upsert_discovered_asset(
             db, library, cat_map, disc, force=force, coverage=coverage,
-            reconcile_versions=False,
+            reconcile_versions=False, warnings=warnings,
         )
         if res == "added":
             added += 1
@@ -833,7 +843,7 @@ def scan_library(
         return False
 
     confirmed_absent: set[str] = set()
-    superseded_ids: list[str] = []
+    boundary_conflicts: list[str] = []
     for a in all_lib_assets:
         if a.is_demo or a.relative_path in seen_rel_paths or not coverage.covers(a.relative_path):
             continue
@@ -851,22 +861,24 @@ def scan_library(
                 and coverage.can_reconcile
                 and _is_superseded_boundary(a.relative_path)
             ):
-                superseded_ids.append(a.id)
-    superseded_set = set(superseded_ids)
+                # Phase 1A: Preserve existing records across boundary changes instead of hard-deleting.
+                boundary_conflicts.append(a.relative_path)
+    if boundary_conflicts:
+        warnings.append(
+            f"Preserved {len(boundary_conflicts)} existing record(s) under changed boundaries (review required): "
+            + ", ".join(boundary_conflicts[:5])
+        )
     for a in all_lib_assets:
-        if not coverage.covers(a.relative_path) or a.is_demo or a.id in superseded_set:
+        if not coverage.covers(a.relative_path) or a.is_demo:
             continue
         if a.relative_path in confirmed_absent:
             if a.availability_status != "missing":
                 a.availability_status = "missing"
                 marked_missing += 1
             _reconcile_versions(a, set(), coverage)
-        elif a.relative_path in seen_rel_paths:
+        elif a.relative_path in seen_rel_paths and not _is_legacy_sequence_anchor(db, a):
             _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
     pruned_superseded = 0
-    if superseded_ids and coverage.can_reconcile and not cancelled():
-        pruned_superseded = _prune_superseded_assets(db, superseded_ids)
-        db.commit()
 
     if coverage.can_reconcile and library.library_type in {"automatic", "photography", "mixed"} and (total > 0 or all_lib_assets):
         if details_cb:
@@ -976,11 +988,13 @@ def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
         db.commit()
         return {"status": "missing", "coverage": asdict(observation.coverage)}
     categories = {c.slug: c for c in db.scalars(select(Category)).all()}
+    reindex_warnings = list(observation.warnings)
     outcome = _upsert_discovered_asset(
         db, library, categories, observation.assets[0], force=True, coverage=observation.coverage,
+        warnings=reindex_warnings,
     )
     db.commit()
-    return {"status": "completed", "outcome": outcome, "warnings": list(observation.warnings)}
+    return {"status": "completed", "outcome": outcome, "warnings": reindex_warnings}
 
 
 def _reindex_photo_folder(db: Session, library: Library, asset: Asset) -> dict[str, Any]:

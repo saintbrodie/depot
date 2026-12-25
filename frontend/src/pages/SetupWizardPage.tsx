@@ -127,8 +127,8 @@ export const SetupWizardPage: React.FC = () => {
   const [aiVisionModel, setAiVisionModel] = useState('');
   const [aiSaveBusy, setAiSaveBusy] = useState(false);
 
-  // Step 4 — Finish
-  const [enrichEnabled, setEnrichEnabled] = useState(true);
+  // Step 4 — Finish (external provider metadata lookup defaults off pending authorization)
+  const [enrichEnabled, setEnrichEnabled] = useState(false);
   const [finishBusy, setFinishBusy] = useState(false);
   const [stepError, setStepError] = useState('');
 

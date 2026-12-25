@@ -175,7 +175,8 @@ export interface AssetVersion {
   is_primary: boolean;
   availability_status: string;
   requires_zip_build: boolean;
-  download_url: string;
+  download_url: string | null;
+  download_blocked_reason?: string | null;
 }
 
 export interface AssetLink {
@@ -243,6 +244,7 @@ export interface AssetDetail extends AssetSummary {
   handler_id?: string;
   photo_role?: PhotoFile['role'];
   download_url?: string | null;
+  download_blocked_reason?: string | null;
   component_bundle_url?: string;
   zip_member_selection?: boolean;
   catalog_kind?: string;

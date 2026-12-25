@@ -110,9 +110,10 @@ def host_allows_library(host: InferenceHost, library_id: str) -> bool:
 
 
 def library_ai_policy(db: Session, library_id: str) -> tuple[bool, bool]:
+    """Phase 1C: Absent library AI policy defaults to denied (False, False)."""
     row = db.get(AiLibraryPolicy, library_id)
     if row is None:
-        return True, False
+        return False, False
     return bool(row.allow_inference), bool(row.allow_unreviewed_retrieval)
 
 
@@ -811,6 +812,8 @@ def review_ai_suggestion(db: Session, suggestion_id: str, reviewer_id: str, deci
             if "description" in overrides:
                 raise ReviewConflictError("Description was manually edited and is protected from AI overwrite", 409)
             asset.description = str(value)
+            overrides.add("description")
+            asset.manual_override_fields_json = json.dumps(sorted(overrides))
         elif sug.field_name == "category_slug":
             if "category_id" in overrides:
                 raise ReviewConflictError("Category was manually edited and is protected from AI overwrite", 409)
@@ -818,6 +821,8 @@ def review_ai_suggestion(db: Session, suggestion_id: str, reviewer_id: str, deci
             if cat is None:
                 raise ReviewConflictError("Proposed category does not exist", 422)
             asset.category_id = cat.id
+            overrides.add("category_id")
+            asset.manual_override_fields_json = json.dumps(sorted(overrides))
         elif sug.field_name == "tags":
             tag_list = value if isinstance(value, list) else [str(value)]
             for raw_tag in tag_list:

@@ -18,6 +18,7 @@ from app.models.catalog import CatalogApplication, CatalogItem, CatalogRelations
 from app.models.user import User
 from app.services.catalog_access import (
     Operation,
+    check_download_eligibility,
     intact_container_allowed,
     relationship_access,
     visible_asset,
@@ -231,10 +232,11 @@ def _build_candidate(
         effective_ops.append(Operation.SEARCH.value)
     if Operation.PREVIEW in allowed_ops and visible_asset(db, asset.id, user.id, Operation.PREVIEW) is not None:
         effective_ops.append(Operation.PREVIEW.value)
+    download_eligible, download_blocked_reason, _ = check_download_eligibility(db, asset)
     if (
         Operation.DOWNLOAD in allowed_ops
         and visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is not None
-        and intact_container_allowed(db, asset.id, Operation.DOWNLOAD)
+        and download_eligible
     ):
         effective_ops.append(Operation.DOWNLOAD.value)
     if (
@@ -275,6 +277,13 @@ def _build_candidate(
     }
     if summary:
         candidate["summary"] = summary
+    if (
+        Operation.DOWNLOAD in allowed_ops
+        and visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is not None
+        and not download_eligible
+        and download_blocked_reason
+    ):
+        candidate["download_blocked_reason"] = download_blocked_reason
     technical = _compact_technical(asset)
     if technical:
         candidate["technical"] = technical

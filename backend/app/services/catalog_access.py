@@ -292,6 +292,70 @@ def intact_container_allowed(db: Session, asset_id: str, operation: Operation) -
     ).limit(1)) is None
 
 
+def check_download_eligibility(
+    db: Session,
+    asset: Asset,
+    version: AssetVersion | None = None,
+) -> tuple[bool, str | None, int]:
+    """Centralized Phase 1B fail-closed delivery guard shared by every download/detail/context route.
+
+    Refuses:
+    - Legacy image_sequence representative downloads (single frame standing in for a multi-frame set).
+    - Multipart archive single-part downloads (part 1 standing in for the whole multi-part set).
+    - Restricted intact containers (denied descendant occurrence).
+    """
+    if not intact_container_allowed(db, asset.id, Operation.DOWNLOAD):
+        return False, "Asset not found", 404
+
+    item = db.get(CatalogItem, asset.id)
+    try:
+        tech = json.loads(asset.technical_metadata_json or "{}")
+    except (TypeError, ValueError):
+        tech = {}
+    if not isinstance(tech, dict):
+        tech = {}
+    seq_meta = tech.get("sequence") if isinstance(tech.get("sequence"), dict) else None
+    is_sequence = (
+        (item is not None and item.kind == "image_sequence")
+        or tech.get("discovery_reason") == "image_sequence"
+        or seq_meta is not None
+    )
+    if is_sequence:
+        frame_count = int((seq_meta or {}).get("frame_count") or asset.file_count or 0)
+        if frame_count != 1:
+            return (
+                False,
+                "Image sequence set delivery is unavailable; downloading a single representative frame for a multi-frame set is disabled.",
+                422,
+            )
+
+    effective_version = version
+    if effective_version is None and asset.versions:
+        effective_version = next((v for v in asset.versions if v.is_primary), None) or asset.versions[0]
+
+    part_paths: list[str] = []
+    if effective_version is not None:
+        try:
+            raw_parts = json.loads(effective_version.part_paths_json or "[]")
+            if isinstance(raw_parts, list):
+                part_paths = [str(p) for p in raw_parts if p]
+        except (TypeError, ValueError):
+            part_paths = []
+    effective_format = (
+        (effective_version.package_format if effective_version is not None else None)
+        or asset.package_format
+        or ""
+    ).casefold()
+    if len(part_paths) > 1 or effective_format.startswith("multipart_"):
+        return (
+            False,
+            "Multipart archive set delivery is unavailable; returning only part 1 for a multi-part set is disabled.",
+            422,
+        )
+
+    return True, None, 200
+
+
 def relationship_access(db: Session, relationship_id: str, user_id: str, operation: Operation) -> bool:
     """A link must never borrow grants from another context or an identical copy."""
     rel = CatalogRelationship

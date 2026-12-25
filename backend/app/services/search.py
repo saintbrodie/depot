@@ -449,8 +449,26 @@ def search_assets(
                     keyword_ranked.append(aid)
 
         if mode in {"semantic", "hybrid"}:
-            active_host = find_active_host_for_op(db, "text_embed")
-            if active_host is None:
+            from app.services.inference import library_ai_policy
+
+            scope_allows_embed = True
+            if library_id:
+                scope_allows_embed, _ = library_ai_policy(db, library_id)
+            else:
+                from app.models.ai import AiLibraryPolicy
+
+                scope_allows_embed = (
+                    db.scalar(
+                        select(AiLibraryPolicy.library_id)
+                        .where(AiLibraryPolicy.allow_inference.is_(True))
+                        .limit(1)
+                    )
+                    is not None
+                )
+            active_host = find_active_host_for_op(db, "text_embed") if scope_allows_embed else None
+            if not scope_allows_embed:
+                fallback_reason = "inference_disabled_for_scope"
+            elif active_host is None:
                 fallback_reason = "embedding_provider_unavailable"
             else:
                 from app.config import get_settings

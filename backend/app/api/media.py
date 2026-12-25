@@ -5,7 +5,7 @@ from __future__ import annotations
 import mimetypes
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import request_token, require_preview
@@ -17,6 +17,9 @@ from app.models.catalog import CatalogItem
 from app.models.library import Library
 from app.models.user import User
 from app.services.catalog_access import Operation, visible_asset
+from app.services.folder_delivery import BundleError, regular_file_revision
+from app.services.handlers import library_reader
+from app.services.schema import CatalogSchemaError
 
 router = APIRouter(prefix="/api/media", tags=["media"])
 
@@ -87,10 +90,7 @@ def serve_preview(
             except PathSecurityError:
                 raise HTTPException(status_code=403, detail="Invalid preview source path")
 
-    # 3. Fallback redirect to allowed remote URL (e.g., marketplace video)
-    if preview.remote_url and preview.remote_url.startswith(("http://", "https://")):
-        return RedirectResponse(url=preview.remote_url)
-
+    # Phase 1C: Automatic remote preview redirects are blocked pending Milestone M.
     raise HTTPException(status_code=404, detail="Preview file unavailable")
 
 
@@ -122,10 +122,11 @@ def stream_media(
     if lib is None:
         raise HTTPException(status_code=404, detail="Library not found")
     try:
-        local_file = safe_resolve_under_root(lib.root_path, asset.relative_path)
-    except PathSecurityError:
+        local_file = library_reader(lib.id, lib.root_path).resolve_path(asset.relative_path)
+        regular_file_revision(local_file)
+    except (PathSecurityError, CatalogSchemaError):
         raise HTTPException(status_code=403, detail="Invalid media source path")
-    if not local_file.is_file():
+    except (BundleError, OSError):
         raise HTTPException(status_code=404, detail="Media file unavailable")
     media_type = _STREAMABLE_MEDIA_TYPES.get(local_file.suffix.lower())
     if media_type is None:

@@ -289,11 +289,17 @@ export const AiHostsPanel: React.FC = () => {
         await api(`/api/ai/hosts/${host.id}/resume`, { method: 'POST' });
         notify(`Resumed "${host.name}"`, 'success');
       } else if (action === 'dispatch') {
-        const res = await api<{ processed?: number; succeeded?: number; failed?: number }>(
+        const res = await api<{
+          dispatched?: number;
+          completed?: number;
+          processed?: number;
+          succeeded?: number;
+          failed?: number;
+        }>(
           `/api/ai/hosts/${host.id}/dispatch?manual=true`,
           { method: 'POST' }
         );
-        const processed = res.processed ?? 0;
+        const processed = res.completed ?? res.dispatched ?? res.processed ?? 0;
         notify(
           processed > 0
             ? `Processed ${processed} queued job${processed === 1 ? '' : 's'} on "${host.name}"`
@@ -313,15 +319,20 @@ export const AiHostsPanel: React.FC = () => {
     if (!selectedLibId) return;
     setEnqueueBusy(true);
     try {
-      const res = await api<{ queued?: number; skipped?: number }>(`/api/ai/libraries/${selectedLibId}/enqueue`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      const queued = res.queued ?? 0;
+      const res = await api<{ enqueued?: number; queued?: number; skipped_reason?: string }>(
+        `/api/ai/libraries/${selectedLibId}/enqueue`,
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+        }
+      );
+      const queued = res.enqueued ?? res.queued ?? 0;
       notify(
         queued > 0
           ? `Queued ${queued} AI analysis job${queued === 1 ? '' : 's'}`
-          : 'No new AI jobs queued (connect a host with models assigned first)',
+          : res.skipped_reason === 'inference_disabled_for_library'
+            ? 'AI analysis is disabled for this library. Enable library AI opt-in first.'
+            : 'No new AI jobs queued (connect a host with models assigned first)',
         queued > 0 ? 'success' : 'info'
       );
       await loadAll();

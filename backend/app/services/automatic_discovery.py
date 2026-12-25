@@ -857,10 +857,9 @@ class AutomaticDiscoveryHandler(AssetHandler):
                     version.label = version.package_format.upper()
                 item.technical_metadata["discovery_reason"] = "multipart_sequence"
                 append(replace(item, handler_id="automatic", kind="archive", ue_versions=[]))
-            if target is None and self.max_items is None and loose:
-                seq_assets, loose = _extract_image_sequences(root, directory, loose)
-                for seq_asset in seq_assets:
-                    append(seq_asset)
+            # Phase 1A: Automatic sequence collapse and middle-frame substitution are
+            # suppressed until virtual sequence IDs and human overrides are introduced.
+            # Numbered frames remain individual physical assets with stable IDs.
 
             if pool is not None and len(loose) >= 4:
                 futures = [pool.submit(_probe_loose_file, entry, directory) for entry in loose]

@@ -516,6 +516,18 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     return () => clearTimeout(t);
   }, [loadAssets, searchQuery]);
 
+  // Refresh results, facets, and folder counts automatically when scans/jobs commit or finish
+  useEffect(() => {
+    const onCatalogUpdated = () => {
+      facetsLoadedRef.current = false;
+      folderTreeLibRef.current = null;
+      setFolderRefreshNonce((n) => n + 1);
+      loadAssets();
+    };
+    window.addEventListener('depot:catalog-updated', onCatalogUpdated);
+    return () => window.removeEventListener('depot:catalog-updated', onCatalogUpdated);
+  }, [loadAssets]);
+
   const toggleSelect = (id: string, shiftKey = false) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -790,30 +802,24 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     }
   };
 
-  const triggerQuickAction = async (kind: 'scan' | 'enrich') => {
-    const targetLibId = libraryId || facets?.libraries[0]?.id;
-    if (!targetLibId) {
-      notify('No library configured', 'error');
-      return;
-    }
+  const triggerScanForSelectedLibrary = async (targetLibId: string) => {
     try {
-      const endpoint = kind === 'scan' ? `/api/libraries/${targetLibId}/scan` : `/api/libraries/${targetLibId}/enrich`;
-      const body = kind === 'scan' ? { force: false } : { only_pending: true };
-      const res = await api<{ already_running?: boolean }>(endpoint, {
+      const res = await api<{ already_running?: boolean }>(`/api/libraries/${targetLibId}/scan`, {
         method: 'POST',
-        body: JSON.stringify(body),
+        body: JSON.stringify({ force: false }),
       });
       const targetLib = facets?.libraries.find((l) => l.id === targetLibId);
-      const isInitialScan = kind === 'scan' && (targetLib ? targetLib.count === 0 : total === 0);
+      const isInitialScan = targetLib ? targetLib.count === 0 : total === 0;
+      const libLabel = targetLib ? ` "${targetLib.name}"` : '';
       notify(
         res.already_running
-          ? `A ${kind} job is already running`
-          : `${kind === 'scan' ? (isInitialScan ? 'Library scan' : 'Library rescan') : 'Library enrichment'} started`,
+          ? `A scan job is already running for${libLabel || ' this library'}`
+          : `${isInitialScan ? 'Scan' : 'Rescan'} started for${libLabel || ' library'}`,
         res.already_running ? 'info' : 'success'
       );
       window.dispatchEvent(new Event('depot:jobs-changed'));
     } catch (err: any) {
-      notify(err.message || `Failed to start ${kind}`, 'error');
+      notify(err.message || 'Failed to start scan', 'error');
     }
   };
 
@@ -1352,27 +1358,26 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
 
           <div className="toolbar-group" style={{ flexWrap: 'wrap' }}>
             {user?.role === 'admin' && facets && facets.libraries.length > 0 && (() => {
-              const targetLib = (libraryId && facets.libraries.find((l) => l.id === libraryId)) || facets.libraries[0];
-              const hasScanned = targetLib ? targetLib.count > 0 : total > 0;
+              const targetLib = libraryId
+                ? facets.libraries.find((l) => l.id === libraryId)
+                : facets.libraries.length === 1
+                  ? facets.libraries[0]
+                  : null;
+              if (!targetLib) return null;
+              const hasScanned = targetLib.count > 0;
               return (
-              <>
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => triggerQuickAction('scan')}
-                  title={hasScanned ? 'Incrementally rescan library for new or changed assets' : 'Scan library to import assets'}
+                  onClick={() => triggerScanForSelectedLibrary(targetLib.id)}
+                  title={
+                    hasScanned
+                      ? `Incrementally rescan "${targetLib.name}" for new or changed assets`
+                      : `Scan "${targetLib.name}" to import assets`
+                  }
                 >
                   <RefreshCw size={13} /> {hasScanned ? 'Rescan' : 'Scan'}
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => triggerQuickAction('enrich')}
-                  title="Enrich pending or failed assets with images, descriptions, and tags"
-                >
-                  <Sparkles size={13} /> Enrich
-                </button>
-              </>
               );
             })()}
 

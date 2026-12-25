@@ -40,7 +40,8 @@ from app.models.user import User
 from app.services.agent_context import DEFAULT_LIMIT, DEFAULT_MAX_BYTES, MAX_LIMIT, MAX_MAX_BYTES, MIN_MAX_BYTES, build_agent_context
 from app.services.archives import get_or_build_manifest
 from app.services.catalog_access import (
-    Operation, asset_access, intact_container_allowed, occurrence_access, relationship_access, token_operations, visible_asset,
+    Operation, asset_access, check_download_eligibility, intact_container_allowed,
+    occurrence_access, relationship_access, token_operations, visible_asset,
 )
 from app.services.descriptors import slugify
 from app.services.folder_context import build_folder_browser
@@ -405,12 +406,14 @@ def _visible_detail(db: Session, asset: Asset, user: User, request: Request):
         return token_allows(request, operation) and visible_asset(db, asset.id, user.id, operation) is not None
 
     download = allowed(Operation.DOWNLOAD)
-    intact_download = download and intact_container_allowed(db, asset.id, Operation.DOWNLOAD)
+    eligible, blocked_reason, _ = check_download_eligibility(db, asset)
+    intact_download = download and eligible
     detail = serialize_asset_detail(
-        db, asset, user, show_download=intact_download, show_path=intact_download and request_token(request) is None,
+        db, asset, user, show_download=download, show_path=download and intact_container_allowed(db, asset.id, Operation.DOWNLOAD) and request_token(request) is None,
         show_previews=allowed(Operation.PREVIEW),
     )
     detail["download_url"] = f"/api/downloads/assets/{asset.id}" if intact_download else None
+    detail["download_blocked_reason"] = blocked_reason if (download and not eligible) else None
     if not intact_container_allowed(db, asset.id, Operation.SEARCH):
         detail["manifest_entry_count"] = None
         detail["file_count"] = None
@@ -637,14 +640,17 @@ def get_asset_download_info(
     db: Session = Depends(get_db),
 ):
     asset = require_asset(db, asset_id, user, Operation.DOWNLOAD)
-    if not intact_container_allowed(db, asset.id, Operation.DOWNLOAD):
-        raise HTTPException(status_code=404, detail="Asset not found")
+    selected_version = None
     if version_id:
-        if not any(v.id == version_id for v in asset.versions):
+        selected_version = next((v for v in asset.versions if v.id == version_id), None)
+        if selected_version is None:
             raise HTTPException(status_code=404, detail="Asset version not found")
         url = f"/api/downloads/assets/{asset.id}?version_id={version_id}"
     else:
         url = f"/api/downloads/assets/{asset.id}"
+    eligible, blocked_reason, blocked_status = check_download_eligibility(db, asset, selected_version)
+    if not eligible:
+        raise HTTPException(status_code=blocked_status, detail=blocked_reason or "Download unavailable")
     return {
         "asset_id": asset.id,
         "download_url": url,
