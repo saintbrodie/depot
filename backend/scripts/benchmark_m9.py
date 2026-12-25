@@ -145,6 +145,7 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
         "DEPOT_ADMIN_PASSWORD": "m9-bench-admin-pass",
     })
 
+    from sqlalchemy import select
     from app.config import get_settings
     from app.core.security import create_api_token, hash_password
     from app.database import get_engine, get_session_factory, reset_engine_for_tests
@@ -584,7 +585,251 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
         shutil.rmtree(base, ignore_errors=True)
 
 
+def run_phase5_brief_benchmark() -> dict[str, Any]:
+    """Phase 5 Gate benchmark: 30 labeled creative briefs (15 known-item + 15 obscure filenames)
+    comparing keyword, human-approved descriptions, hybrid vectors (provider double), and opt-in unreviewed evidence.
+    """
+    from sqlalchemy import select
+    from app.config import get_settings
+    from app.core.security import create_api_token, hash_password
+    from app.database import get_engine, get_session_factory, reset_engine_for_tests
+    from app.main import create_app
+    from app.models.ai import AiObservation, InferenceHost
+    from app.models.asset import Asset
+    from app.models.library import Library
+    from app.models.user import User
+    from app.services.indexer import scan_library
+    from app.services.inference import (
+        dispatch_host_jobs,
+        enqueue_inference_for_library,
+        set_library_ai_policy,
+    )
+    from app.services.inference_adapters import set_inference_transport_for_tests
+    from app.services.search import sync_asset_fts
+    from app.services.seed import ensure_schema, seed_defaults
+
+    base = Path(tempfile.mkdtemp(prefix="depot_phase5_30briefs_"))
+    data_dir = base / "data"
+    root = base / "media"
+    data_dir.mkdir(parents=True)
+    root.mkdir(parents=True)
+    db_path = data_dir / "p5.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+
+    saved_env = {k: os.environ.get(k) for k in (
+        "DEPOT_DATA_DIR", "DEPOT_DATABASE_URL", "DEPOT_DEFAULT_UNREAL_PATH",
+        "DEPOT_DEFAULT_UNREAL_UNC", "DEPOT_ENRICH_ENABLED",
+        "DEPOT_EXTERNAL_PROVIDERS_ENABLED", "DEPOT_ADMIN_PASSWORD",
+    )}
+    os.environ.update({
+        "DEPOT_DATA_DIR": str(data_dir),
+        "DEPOT_DATABASE_URL": db_url,
+        "DEPOT_DEFAULT_UNREAL_PATH": "",
+        "DEPOT_DEFAULT_UNREAL_UNC": "",
+        "DEPOT_ENRICH_ENABLED": "false",
+        "DEPOT_EXTERNAL_PROVIDERS_ENABLED": "false",
+        "DEPOT_ADMIN_PASSWORD": "p5-bench-password",
+    })
+
+    known_specs = [
+        ("brand/alpha_studio_logo.png", "alpha studio logo", "brand"),
+        ("brand/monogram_emblem.png", "monogram emblem", "brand"),
+        ("motion/lower_third_broadcast.zip", "lower third broadcast", "motion"),
+        ("motion/kinetic_title_intro.zip", "kinetic title intro", "motion"),
+        ("textures/oak_plank_albedo.png", "oak plank albedo", "texture"),
+        ("textures/brushed_brass_roughness.png", "brushed brass roughness", "texture"),
+        ("textures/wet_cobblestone_normal.png", "wet cobblestone normal", "texture"),
+        ("audio/thunder_clap_heavy.wav", "thunder clap heavy", "audio"),
+        ("audio/forest_rain_loop.wav", "forest rain loop", "audio"),
+        ("audio/ui_hover_chime.wav", "ui hover chime", "audio"),
+        ("docs/lighting_pipeline_guide.md", "lighting pipeline guide", "doc"),
+        ("docs/color_grading_checklist.md", "color grading checklist", "doc"),
+        ("models/harbor_lantern_prop.zip", "harbor lantern prop", "model"),
+        ("models/industrial_crate_kit.zip", "industrial crate kit", "model"),
+        ("footage/alpine_ridge_aerial.png", "alpine ridge aerial", "footage"),
+    ]
+    obscure_specs = [
+        ("raw/CLIP_0942.png", "atmospheric smoke overlay footage", "Atmospheric white smoke vapor overlay footage on dark studio backdrop"),
+        ("raw/TEX_8812.png", "distressed dark metal texture", "Distressed dark steel metal surface with oxidized rust texture"),
+        ("raw/IMG_4410.png", "neon alley puddle reflection", "Rainy cyberpunk neon alley puddle reflection at dusk"),
+        ("raw/IMG_4411.png", "terracotta roof tiles mediterranean", "Sunlit mediterranean terracotta clay roof tiles closeup"),
+        ("raw/IMG_4412.png", "frosted glass condensation droplets", "Macro frosted window glass with morning condensation droplets"),
+        ("raw/IMG_4413.png", "vintage typewriter mechanical keys", "Close up vintage brass typewriter mechanical keys"),
+        ("raw/IMG_4414.png", "aurora borealis snowy pine silhouette", "Green aurora borealis over snowy pine forest silhouette"),
+        ("raw/IMG_4415.png", "ceramic pottery kiln glaze cracked", "Handcrafted stoneware ceramic pottery with cracked celadon glaze"),
+        ("raw/IMG_4416.png", "mossy forest boulder fern floor", "Damp mossy granite boulder surrounded by woodland ferns"),
+        ("raw/IMG_4417.png", "brutalist concrete stairwell shadows", "Geometric brutalist raw concrete stairwell with sharp sunlight shadows"),
+        ("raw/IMG_4418.png", "desert sand dunes wind ripples", "Golden hour desert sand dunes with fine wind ripples"),
+        ("raw/IMG_4419.png", "submarine sonar radar console glow", "Dim amber submarine sonar radar control console glow"),
+        ("raw/IMG_4420.png", "bioluminescent jellyfish deep ocean", "Glowing cobalt bioluminescent jellyfish floating in deep ocean"),
+        ("raw/IMG_4421.png", "rusted shipping container harbor crane", "Weathered rusted red shipping container under harbor gantry crane"),
+        ("raw/IMG_4422.png", "stained glass cathedral rose window", "Backlit gothic cathedral stained glass rose window mosaic"),
+    ]
+
+    for rel, _, _ in known_specs:
+        p = root / rel
+        if rel.endswith(".png"):
+            _write_png(p, (80, 120, 160))
+        elif rel.endswith(".wav"):
+            _write_wav(p)
+        elif rel.endswith(".zip"):
+            _write_zip(p, "manifest.txt", rel.encode())
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"# {rel}\nReference guide.\n", encoding="utf-8")
+    for idx, (rel, _, _) in enumerate(obscure_specs):
+        _write_png(root / rel, (40 + idx * 10, 70 + idx * 5, 110))
+
+    # Build deterministic vocabulary basis for the provider double across all 30 briefs
+    vocab = sorted({
+        tok
+        for _, q, desc in (known_specs + obscure_specs)
+        for tok in (q + " " + desc).lower().split()
+        if len(tok) >= 3
+    })
+    vocab_idx = {w: i for i, w in enumerate(vocab)}
+
+    def _vocab_embed(text: str) -> list[float]:
+        vec = [0.01] * len(vocab)
+        for tok in text.lower().replace("_", " ").replace("/", " ").split():
+            if tok in vocab_idx:
+                vec[vocab_idx[tok]] += 1.0
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        return [round(v / norm, 6) for v in vec]
+
+    try:
+        get_settings.cache_clear()
+        reset_engine_for_tests(db_url)
+        ensure_schema(get_engine())
+        get_settings().ensure_directories()
+        factory = get_session_factory()
+
+        with factory() as db:
+            seed_defaults(db)
+            lib = Library(name="Phase5 Bench", library_type="automatic", root_path=str(root), health_status="online")
+            user = User(
+                username="p5_bench", email="p5@local.depot", display_name="P5 Bench",
+                password_hash=hash_password("p5-pass"), role="user", is_active=True,
+            )
+            db.add_all([lib, user])
+            db.flush()
+            lib_id = lib.id
+            user_id = user.id
+            scan_library(db, lib_id, compute_dir_sizes=False)
+            asset_by_rel = {
+                a.relative_path: a.id
+                for a in db.scalars(select(Asset).where(Asset.library_id == lib_id)).all()
+            }
+            tok, _ = create_api_token(db, user, name="p5-tok", scopes=["search"])
+
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        def _eval_mode(client: TestClient, mode: str) -> dict[str, float]:
+            known_hits, obscure_hits = [], []
+            for rel, q_text, _ in known_specs:
+                r = client.get("/api/assets", headers=headers, params={"q": q_text, "mode": mode, "page_size": 5, "library_id": lib_id})
+                top5 = [it["id"] for it in r.json().get("items", [])[:5]]
+                known_hits.append(1.0 if asset_by_rel[rel] in top5 else 0.0)
+            for rel, q_text, _ in obscure_specs:
+                r = client.get("/api/assets", headers=headers, params={"q": q_text, "mode": mode, "page_size": 5, "library_id": lib_id})
+                top5 = [it["id"] for it in r.json().get("items", [])[:5]]
+                obscure_hits.append(1.0 if asset_by_rel[rel] in top5 else 0.0)
+            all_hits = known_hits + obscure_hits
+            return {
+                "overall_hit_at_5": round(statistics.mean(all_hits), 3),
+                "known_item_hit_at_5": round(statistics.mean(known_hits), 3),
+                "obscure_item_hit_at_5": round(statistics.mean(obscure_hits), 3),
+            }
+
+        results: dict[str, Any] = {}
+        app = create_app()
+        with TestClient(app) as client:
+            # 1. Pure keyword baseline (no AI observations, no reviewed descriptions)
+            results["keyword_baseline"] = _eval_mode(client, "keyword")
+
+            # 2. Seed unreviewed observations for the 15 obscure items -> test opt-in unreviewed evidence
+            now_iso = datetime.now(timezone.utc).isoformat()
+            with factory() as db:
+                set_library_ai_policy(db, lib_id, processing_mode="manual", allow_unreviewed_retrieval=True)
+                for rel, _, desc in obscure_specs:
+                    aid = asset_by_rel[rel]
+                    a = db.get(Asset, aid)
+                    db.add(AiObservation(
+                        id=str(uuid4()), asset_id=aid, source_revision=a.content_fingerprint or "",
+                        modality="vision", provider="ollama", model="double-vl", prompt_revision="v1",
+                        short_description=desc, structured_json=json.dumps({"short_description": desc, "confidence": 0.9}),
+                        confidence=0.9, status="active", created_at=now_iso,
+                    ))
+                db.commit()
+            results["opt_in_unreviewed"] = _eval_mode(client, "keyword")
+
+            # 3. Disable unreviewed retrieval, approve descriptions into canonical Asset.description + FTS
+            with factory() as db:
+                set_library_ai_policy(db, lib_id, allow_unreviewed_retrieval=False)
+                for rel, _, desc in obscure_specs:
+                    a = db.get(Asset, asset_by_rel[rel])
+                    a.description = desc
+                    sync_asset_fts(db, a.id)
+                db.commit()
+            results["approved_descriptions"] = _eval_mode(client, "keyword")
+
+            # 4. Hybrid mode with deterministic provider double vectors
+            with factory() as db:
+                host = InferenceHost(
+                    id=str(uuid4()), name="P5 Double", provider="ollama",
+                    endpoint_url="http://127.0.0.1:11434", enabled=True, paused=False,
+                    enabled_operations_json='["text_embed"]', models_json='{"text_embed":"double-emb"}',
+                    schedule_mode="immediate", window_timezone="UTC", window_start_hour=0, window_end_hour=24,
+                    max_active_jobs=8, max_queue_depth=256, max_input_bytes=4194304, max_pixels=2073600,
+                    batch_size=1, timeout_seconds=10.0, max_retries=1, rate_limit_rpm=60,
+                    created_at=now_iso, updated_at=now_iso,
+                )
+                db.add(host)
+                db.commit()
+                host_id = host.id
+
+            def _handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content)
+                return httpx.Response(200, json={"embeddings": [_vocab_embed(str(body.get("input", "")))]})
+
+            set_inference_transport_for_tests(lambda: httpx.MockTransport(_handler))
+            with factory() as db:
+                enqueue_inference_for_library(db, lib_id, host_id=host_id, operations=["text_embed"])
+                for _ in range(10):
+                    if dispatch_host_jobs(db, host_id, manual=True)["dispatched"] == 0:
+                        break
+            results["hybrid_provider_double"] = _eval_mode(client, "hybrid")
+
+        obscure_gain_pp = round(
+            (results["approved_descriptions"]["obscure_item_hit_at_5"] - results["keyword_baseline"]["obscure_item_hit_at_5"]) * 100.0,
+            1,
+        )
+        known_regression = results["approved_descriptions"]["known_item_hit_at_5"] < results["keyword_baseline"]["known_item_hit_at_5"]
+        return {
+            "brief_count": len(known_specs) + len(obscure_specs),
+            "known_item_briefs": len(known_specs),
+            "obscure_item_briefs": len(obscure_specs),
+            "provider_mode": "deterministic_provider_double",
+            "real_approved_llm_host_verified": False,
+            "obscure_hit_at_5_gain_pp": obscure_gain_pp,
+            "known_item_regression": known_regression,
+            "modes": results,
+        }
+    finally:
+        set_inference_transport_for_tests(None)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        get_settings.cache_clear()
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main() -> None:
+    if "--phase5" in sys.argv:
+        print(json.dumps(run_phase5_brief_benchmark(), indent=2))
+        return
     report = run_m9_benchmark(workload_files=120)
     print(json.dumps(report, indent=2))
 

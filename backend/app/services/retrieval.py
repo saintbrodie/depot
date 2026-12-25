@@ -55,7 +55,12 @@ def cosine_similarity(a: list[float], b: list[float]) -> float | None:
     return dot / (na * nb)
 
 
-def find_active_host_for_op(db: Session, operation: str) -> tuple[InferenceHost, str] | None:
+def find_active_host_for_op(
+    db: Session,
+    operation: str,
+    *,
+    library_ids: set[str] | None = None,
+) -> tuple[InferenceHost, str] | None:
     hosts = db.scalars(
         select(InferenceHost)
         .where(InferenceHost.enabled.is_(True), InferenceHost.paused.is_(False))
@@ -68,6 +73,10 @@ def find_active_host_for_op(db: Session, operation: str) -> tuple[InferenceHost,
             model = str(models.get(operation) or "").strip()
             if operation in ops and model:
                 validate_inference_endpoint(host.endpoint_url)
+                if library_ids is not None and host.allowed_libraries_json is not None:
+                    allowed = json.loads(host.allowed_libraries_json)
+                    if not isinstance(allowed, list) or not library_ids.issubset(set(allowed)):
+                        continue
                 return host, model
         except (ValueError, InferencePolicyError):
             continue
@@ -85,12 +94,14 @@ def search_compatible_vectors(
     eligible_ids: set[str],
     limit: int = 200,
 ) -> list[tuple[str, float]]:
-    """Rank ONLY compatible active vectors belonging to already-authorized eligible assets."""
+    """Rank ONLY compatible active vectors belonging to authorized assets whose libraries currently permit AI."""
     if not query_vector or not eligible_ids:
         return []
     dims = len(query_vector)
     rows = db.execute(
         select(CatalogVector.asset_id, CatalogVector.vector_json)
+        .join(Asset, Asset.id == CatalogVector.asset_id)
+        .join(AiLibraryPolicy, AiLibraryPolicy.library_id == Asset.library_id)
         .where(
             CatalogVector.modality == modality,
             CatalogVector.provider == provider,
@@ -99,6 +110,7 @@ def search_compatible_vectors(
             CatalogVector.dimensions == dims,
             CatalogVector.is_active.is_(True),
             CatalogVector.asset_id.in_(eligible_ids),
+            AiLibraryPolicy.allow_inference.is_(True),
         )
     ).all()
     best: dict[str, float] = {}
@@ -134,6 +146,7 @@ def search_unreviewed_observations(
         .where(
             AiObservation.status == "active",
             AiObservation.asset_id.in_(eligible_ids),
+            AiLibraryPolicy.allow_inference.is_(True),
             AiLibraryPolicy.allow_unreviewed_retrieval.is_(True),
             AiObservation.source_revision == Asset.content_fingerprint,
         )

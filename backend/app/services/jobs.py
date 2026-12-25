@@ -99,12 +99,60 @@ class JobWorker:
         self._tasks = [
             asyncio.create_task(self._loop(lane="general"), name="depot-job-worker"),
             asyncio.create_task(self._loop(lane="exports"), name="depot-export-worker"),
+            asyncio.create_task(self._inference_loop(), name="depot-inference-worker"),
             *[
                 asyncio.create_task(self._loop(lane="derivatives"), name=f"depot-derivative-worker-{idx}")
                 for idx in range(concurrency)
             ],
         ]
         logger.info("Background job worker started")
+
+    async def _inference_loop(self) -> None:
+        stop_event = self._stop_event
+        if stop_event is None:
+            return
+        while not stop_event.is_set():
+            try:
+                await asyncio.to_thread(self._run_inference_tick)
+            except Exception as exc:
+                logger.exception("Error in automatic inference worker tick: %s", exc)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+
+    def _run_inference_tick(self) -> None:
+        from app.models.ai import AiLibraryPolicy, InferenceHost, InferenceJob
+        from app.services.inference import run_automatic_inference_tick
+
+        factory = get_session_factory()
+        with factory() as db:
+            has_host = db.scalar(
+                select(InferenceHost.id)
+                .where(
+                    InferenceHost.enabled.is_(True),
+                    InferenceHost.paused.is_(False),
+                    InferenceHost.schedule_mode != "manual",
+                )
+                .limit(1)
+            )
+            if has_host is None:
+                return
+            has_work = db.scalar(
+                select(AiLibraryPolicy.library_id)
+                .where(
+                    AiLibraryPolicy.allow_inference.is_(True),
+                    AiLibraryPolicy.processing_mode == "automatic",
+                )
+                .limit(1)
+            ) or db.scalar(
+                select(InferenceJob.id)
+                .where(InferenceJob.status.in_(("queued", "running")))
+                .limit(1)
+            )
+            if has_work is None:
+                return
+            run_automatic_inference_tick(db)
 
     async def stop(self) -> None:
         if self._stop_event:

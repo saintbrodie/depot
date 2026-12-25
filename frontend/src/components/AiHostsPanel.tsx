@@ -73,7 +73,47 @@ export interface AiHostRecord {
   max_active_jobs: number;
   timeout_seconds: number;
   last_probe: AiProbeResponse | null;
+  last_probe_at?: string | null;
+  capabilities?: Record<string, { supported: boolean; model?: string; dimensions?: number; error?: string }>;
+  consecutive_failures?: number;
   last_error: string | null;
+}
+
+interface AiCoverageItem {
+  library_id: string;
+  library_name: string;
+  processing_mode: 'off' | 'manual' | 'automatic';
+  allow_inference: boolean;
+  allow_unreviewed_retrieval: boolean;
+  policy_revision: number;
+  input_scope: { metadata: boolean; derivatives: boolean; team_notes: boolean; private_notes: boolean; originals: boolean };
+  total_assets: number;
+  text_vector_assets: number;
+  image_vector_assets: number;
+  observed_assets: number;
+  pending_suggestions: number;
+  queued_jobs: number;
+  failed_jobs: number;
+}
+
+interface AiFailedJob {
+  id: string;
+  host_name: string;
+  asset_title: string;
+  operation: string;
+  model: string;
+  attempts: number;
+  max_retries: number;
+  last_error: string | null;
+  updated_at: string;
+}
+
+interface AiPayloadPreview {
+  library_id: string;
+  sample_asset_id: string | null;
+  input_scope: Record<string, boolean>;
+  text_payload_example: Record<string, unknown>;
+  excluded_fields: string[];
 }
 
 interface AiStatusSummary {
@@ -116,6 +156,11 @@ export const AiHostsPanel: React.FC = () => {
   const { notify } = useAuth();
   const [hosts, setHosts] = useState<AiHostRecord[]>([]);
   const [status, setStatus] = useState<AiStatusSummary | null>(null);
+  const [coverage, setCoverage] = useState<AiCoverageItem[]>([]);
+  const [failedJobs, setFailedJobs] = useState<AiFailedJob[]>([]);
+  const [payloadPreview, setPayloadPreview] = useState<AiPayloadPreview | null>(null);
+  const [policyBusyLib, setPolicyBusyLib] = useState<string | null>(null);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
   const [libraries, setLibraries] = useState<LibraryOption[]>([]);
   const [selectedLibId, setSelectedLibId] = useState('');
   const [enqueueBusy, setEnqueueBusy] = useState(false);
@@ -146,13 +191,17 @@ export const AiHostsPanel: React.FC = () => {
 
   const loadAll = useCallback(async () => {
     try {
-      const [hRes, sRes, lRes] = await Promise.all([
+      const [hRes, sRes, lRes, cRes, jRes] = await Promise.all([
         api<{ items: AiHostRecord[] }>('/api/ai/hosts'),
         api<AiStatusSummary>('/api/ai/status'),
         api<{ items: LibraryOption[] }>('/api/libraries'),
+        api<{ items: AiCoverageItem[] }>('/api/ai/coverage').catch(() => ({ items: [] })),
+        api<{ items: AiFailedJob[] }>('/api/ai/jobs?status=failed&limit=25').catch(() => ({ items: [] })),
       ]);
       setHosts(hRes.items || []);
       setStatus(sRes);
+      setCoverage(cRes.items || []);
+      setFailedJobs(jRes.items || []);
       const libs = lRes.items || [];
       setLibraries(libs);
       setSelectedLibId((prev) => (prev && libs.some((l) => l.id === prev) ? prev : libs[0]?.id || ''));
@@ -162,6 +211,51 @@ export const AiHostsPanel: React.FC = () => {
       setLoading(false);
     }
   }, [notify]);
+
+  const handleUpdateLibraryPolicy = async (
+    libId: string,
+    patch: {
+      processing_mode?: 'off' | 'manual' | 'automatic';
+      allow_unreviewed_retrieval?: boolean;
+      input_scope?: Record<string, boolean>;
+    }
+  ) => {
+    setPolicyBusyLib(libId);
+    try {
+      await api(`/api/ai/libraries/${libId}/policy`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      notify('Updated library AI policy', 'success');
+      await loadAll();
+    } catch (err: any) {
+      notify(err.message || 'Failed updating library AI policy', 'error');
+    } finally {
+      setPolicyBusyLib(null);
+    }
+  };
+
+  const handlePreviewPayload = async (libId: string) => {
+    try {
+      const res = await api<AiPayloadPreview>(`/api/ai/libraries/${libId}/payload-preview`);
+      setPayloadPreview(res);
+    } catch (err: any) {
+      notify(err.message || 'Failed loading payload preview', 'error');
+    }
+  };
+
+  const handleRetryJob = async (jobId: string) => {
+    setRetryingJobId(jobId);
+    try {
+      await api(`/api/ai/jobs/${jobId}/retry`, { method: 'POST' });
+      notify('Re-queued failed AI job', 'success');
+      await loadAll();
+    } catch (err: any) {
+      notify(err.message || 'Failed retrying AI job', 'error');
+    } finally {
+      setRetryingJobId(null);
+    }
+  };
 
   useEffect(() => {
     loadAll();
@@ -373,6 +467,160 @@ export const AiHostsPanel: React.FC = () => {
         </div>
       </div>
 
+      {/* Per-Library Consent, Mode & Coverage */}
+      {coverage.length > 0 && (
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: 16 }}>Library Processing Policy &amp; Coverage</h2>
+            <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              Each library defaults to <strong>Off</strong>. Private notes, root paths, and original media are never sent to AI hosts.
+            </p>
+          </div>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+              <thead>
+                <tr style={{ borderBottom: '1px solid var(--border-subtle)', textAlign: 'left', color: 'var(--text-muted)' }}>
+                  <th style={{ padding: '6px 8px' }}>Library</th>
+                  <th style={{ padding: '6px 8px' }}>Mode</th>
+                  <th style={{ padding: '6px 8px' }}>Input Scope</th>
+                  <th style={{ padding: '6px 8px' }}>Coverage</th>
+                  <th style={{ padding: '6px 8px' }}>Queue</th>
+                  <th style={{ padding: '6px 8px' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {coverage.map((c) => {
+                  const busy = policyBusyLib === c.library_id;
+                  return (
+                    <tr key={c.library_id} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                      <td style={{ padding: '8px', fontWeight: 600 }}>{c.library_name}</td>
+                      <td style={{ padding: '8px' }}>
+                        <select
+                          className="select"
+                          aria-label={`Processing mode for ${c.library_name}`}
+                          value={c.processing_mode}
+                          disabled={busy}
+                          onChange={(e) =>
+                            handleUpdateLibraryPolicy(c.library_id, {
+                              processing_mode: e.target.value as 'off' | 'manual' | 'automatic',
+                            })
+                          }
+                        >
+                          <option value="off">Off</option>
+                          <option value="manual">Manual</option>
+                          <option value="automatic">Automatic</option>
+                        </select>
+                      </td>
+                      <td style={{ padding: '8px' }}>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(c.input_scope?.team_notes)}
+                              disabled={busy}
+                              onChange={(e) =>
+                                handleUpdateLibraryPolicy(c.library_id, {
+                                  input_scope: { ...c.input_scope, team_notes: e.target.checked },
+                                })
+                              }
+                            />
+                            Team notes
+                          </label>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                            <input
+                              type="checkbox"
+                              checked={c.allow_unreviewed_retrieval}
+                              disabled={busy || !c.allow_inference}
+                              onChange={(e) =>
+                                handleUpdateLibraryPolicy(c.library_id, {
+                                  allow_unreviewed_retrieval: e.target.checked,
+                                })
+                              }
+                            />
+                            Unreviewed search
+                          </label>
+                        </div>
+                      </td>
+                      <td style={{ padding: '8px' }} className="mono">
+                        {c.text_vector_assets}/{c.total_assets} vec · {c.observed_assets} obs
+                      </td>
+                      <td style={{ padding: '8px' }} className="mono">
+                        {c.queued_jobs} queued{c.failed_jobs > 0 ? ` · ${c.failed_jobs} failed` : ''}
+                      </td>
+                      <td style={{ padding: '8px' }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => handlePreviewPayload(c.library_id)}
+                        >
+                          Preview Payload
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {payloadPreview && (
+            <div style={{ padding: 12, borderRadius: 'var(--radius-sm)', background: 'var(--bg-input)', border: '1px solid var(--border-subtle)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <strong style={{ fontSize: 12.5 }}>Outbound-Safe Payload Example (never sent automatically)</strong>
+                <button type="button" className="btn btn-sm" onClick={() => setPayloadPreview(null)}>Close</button>
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 6 }}>
+                Excluded fields: <span className="mono">{payloadPreview.excluded_fields.join(', ')}</span>
+              </div>
+              <pre className="mono" style={{ margin: 0, fontSize: 11.5, whiteSpace: 'pre-wrap', overflowX: 'auto' }}>
+                {JSON.stringify(payloadPreview.text_payload_example, null, 2)}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Failed Jobs Explicit Retry */}
+      {failedJobs.length > 0 && (
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <h2 style={{ margin: 0, fontSize: 16 }}>Failed AI Jobs ({failedJobs.length})</h2>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {failedJobs.map((j) => (
+              <div
+                key={j.id}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: '8px 10px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: '1px solid var(--border-subtle)',
+                  background: 'var(--bg-input)',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ minWidth: 0, flex: '1 1 260px' }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>
+                    {j.asset_title} <span className="badge badge-neutral">{j.operation}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: '#fda4af' }}>
+                    {j.host_name} ({j.model}) · attempts {j.attempts}/{j.max_retries}: {j.last_error || 'Failed'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={retryingJobId === j.id}
+                  onClick={() => handleRetryJob(j.id)}
+                >
+                  {retryingJobId === j.id ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />} Retry
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Run AI Indexing Bar */}
       <div
         className="panel"
@@ -496,12 +744,20 @@ export const AiHostsPanel: React.FC = () => {
                     {modelEntries.length === 0 ? (
                       <span style={{ color: 'var(--text-muted)' }}>No models assigned yet</span>
                     ) : (
-                      modelEntries.map(([op, modelName]) => (
-                        <span key={op} className="badge badge-neutral">
-                          {op === 'text_embed' ? 'Embedding' : op === 'vision' ? 'Vision' : op === 'image_embed' ? 'Image Embed' : op}:{' '}
-                          <span className="mono">{modelName}</span>
-                        </span>
-                      ))
+                      modelEntries.map(([op, modelName]) => {
+                        const cap = host.capabilities?.[op];
+                        return (
+                          <span key={op} className="badge badge-neutral">
+                            {op === 'text_embed' ? 'Embedding' : op === 'vision' ? 'Vision' : op === 'image_embed' ? 'Image Embed' : op}:{' '}
+                            <span className="mono">{modelName}</span>
+                            {cap && (
+                              <span style={{ marginLeft: 4, color: cap.supported ? '#4ade80' : '#fda4af' }}>
+                                {cap.supported ? (cap.dimensions ? `✓ ${cap.dimensions}d` : '✓') : '✗'}
+                              </span>
+                            )}
+                          </span>
+                        );
+                      })
                     )}
                     <span style={{ color: 'var(--text-muted)' }}>·</span>
                     <span>{formatScheduleSummary(host)}</span>

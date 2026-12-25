@@ -963,6 +963,16 @@ def scan_library(
     bump_catalog_generation(db)
     db.commit()
 
+    # Phase 5: Bounded automatic AI queue refill when library opted into automatic processing
+    try:
+        from app.services.inference import get_library_ai_policy_record, refill_automatic_queues
+
+        pol = get_library_ai_policy_record(db, library.id)
+        if pol["allow_inference"] and pol["processing_mode"] == "automatic":
+            refill_automatic_queues(db, library_id=library.id)
+    except Exception:
+        logger.debug("Skipped post-scan automatic inference refill for library %s", library.id, exc_info=True)
+
     return {
         "status": "completed" if coverage.can_reconcile else coverage.status.value,
         "coverage": asdict(coverage),

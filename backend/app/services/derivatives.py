@@ -282,6 +282,27 @@ def generate_asset_derivatives(
         db.flush()
         sync_asset_fts(db, asset.id)
         db.commit()
+        try:
+            from app.models.ai import InferenceHost
+            from app.services.inference import enqueue_inference_for_asset, get_library_ai_policy_record
+
+            pol = get_library_ai_policy_record(db, asset.library_id)
+            if pol["allow_inference"] and pol["processing_mode"] == "automatic":
+                hosts = db.scalars(
+                    select(InferenceHost).where(
+                        InferenceHost.enabled.is_(True),
+                        InferenceHost.paused.is_(False),
+                        InferenceHost.schedule_mode != "manual",
+                    )
+                ).all()
+                enq_any = False
+                for h in hosts:
+                    if enqueue_inference_for_asset(db, h, asset, trigger_mode="immediate"):
+                        enq_any = True
+                if enq_any:
+                    db.commit()
+        except Exception:
+            logger.debug("Skipped post-derivative automatic inference enqueue for %s", asset.id, exc_info=True)
         return {
             "status": "completed",
             "asset_id": asset.id,

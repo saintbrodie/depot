@@ -29,12 +29,17 @@ from app.models.user import User
 from app.services.catalog_access import asset_access
 from app.services.inference import (
     ReviewConflictError,
+    build_payload_preview,
     compute_library_hashes,
     dispatch_host_jobs,
     enqueue_inference_for_library,
     find_exact_duplicates,
+    get_library_ai_policy_record,
+    probe_host_capabilities,
     reject_ai_observation,
+    retry_inference_job,
     review_ai_suggestion,
+    set_library_ai_policy,
 )
 from app.services.inference_adapters import (
     InferencePolicyError,
@@ -77,6 +82,9 @@ def _serialize_host(host: InferenceHost) -> dict[str, Any]:
         "max_retries": host.max_retries,
         "rate_limit_rpm": host.rate_limit_rpm,
         "last_probe": json.loads(host.last_probe_json) if host.last_probe_json else None,
+        "last_probe_at": getattr(host, "last_probe_at", None),
+        "capabilities": json.loads(getattr(host, "capabilities_json", "{}") or "{}"),
+        "consecutive_failures": int(getattr(host, "consecutive_failures", 0) or 0),
         "last_error": host.last_error,
         "created_at": host.created_at,
         "updated_at": host.updated_at,
@@ -128,6 +136,9 @@ class HostUpdateRequest(BaseModel):
 class LibraryAiPolicyRequest(BaseModel):
     allow_inference: bool | None = None
     allow_unreviewed_retrieval: bool | None = None
+    processing_mode: Literal["off", "manual", "automatic"] | None = None
+    input_scope: dict[str, bool] | None = None
+    allow_query_embedding: bool | None = None
 
 
 class EnqueueInferenceRequest(BaseModel):
@@ -146,6 +157,7 @@ class ProbeEndpointRequest(BaseModel):
 
 class ReviewSuggestionRequest(BaseModel):
     decision: Literal["approved", "rejected"]
+    override_value: Any | None = None
 
 
 @router.post("/ai/probe")
@@ -281,23 +293,16 @@ def delete_host(host_id: str, _admin: User = Depends(require_admin), db: Session
 
 
 @router.post("/ai/hosts/{host_id}/probe")
-def probe_host(host_id: str, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    host = db.get(InferenceHost, host_id)
-    if host is None:
-        raise HTTPException(status_code=404, detail="Inference host not found")
+def probe_host(
+    host_id: str,
+    verify_operations: bool = Query(default=True),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     try:
-        result = get_adapter(host.provider).probe(
-            host.endpoint_url, timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
-        )
-        host.last_probe_json = json.dumps(result)
-        host.last_error = None
-    except (InferencePolicyError, InferenceUnavailableError) as exc:
-        result = {"reachable": False, "provider": host.provider, "error": str(exc)[:240]}
-        host.last_probe_json = json.dumps(result)
-        host.last_error = str(exc)[:240]
-    host.updated_at = _iso_now()
-    db.commit()
-    return result
+        return probe_host_capabilities(db, host_id, verify_operations=verify_operations)
+    except ReviewConflictError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
 
 @router.post("/ai/hosts/{host_id}/pause")
@@ -317,6 +322,7 @@ def resume_host(host_id: str, _admin: User = Depends(require_admin), db: Session
     if host is None:
         raise HTTPException(status_code=404, detail="Inference host not found")
     host.paused = False
+    host.consecutive_failures = 0
     host.updated_at = _iso_now()
     db.commit()
     return _serialize_host(host)
@@ -338,12 +344,7 @@ def get_library_ai_policy(
 ):
     if db.get(Library, library_id) is None:
         raise HTTPException(status_code=404, detail="Library not found")
-    row = db.get(AiLibraryPolicy, library_id)
-    return {
-        "library_id": library_id,
-        "allow_inference": False if row is None else bool(row.allow_inference),
-        "allow_unreviewed_retrieval": False if row is None else bool(row.allow_unreviewed_retrieval),
-    }
+    return get_library_ai_policy_record(db, library_id)
 
 
 @router.patch("/ai/libraries/{library_id}/policy")
@@ -353,23 +354,142 @@ def update_library_ai_policy(
 ):
     if db.get(Library, library_id) is None:
         raise HTTPException(status_code=404, detail="Library not found")
-    row = db.get(AiLibraryPolicy, library_id)
-    if row is None:
-        row = AiLibraryPolicy(
-            library_id=library_id, allow_inference=False, allow_unreviewed_retrieval=False, updated_at=_iso_now(),
+    try:
+        return set_library_ai_policy(
+            db,
+            library_id,
+            allow_inference=body.allow_inference,
+            allow_unreviewed_retrieval=body.allow_unreviewed_retrieval,
+            processing_mode=body.processing_mode,
+            input_scope=body.input_scope,
+            allow_query_embedding=body.allow_query_embedding,
         )
-        db.add(row)
-    if body.allow_inference is not None:
-        row.allow_inference = body.allow_inference
-    if body.allow_unreviewed_retrieval is not None:
-        row.allow_unreviewed_retrieval = body.allow_unreviewed_retrieval
-    row.updated_at = _iso_now()
-    db.commit()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/ai/libraries/{library_id}/payload-preview")
+def preview_library_ai_payload(
+    library_id: str,
+    asset_id: str | None = Query(default=None),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    if db.get(Library, library_id) is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    return build_payload_preview(db, library_id, asset_id=asset_id)
+
+
+@router.get("/ai/jobs")
+def list_inference_jobs(
+    status: str | None = Query(default=None),
+    host_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    stmt = (
+        select(InferenceJob, Asset.title, InferenceHost.name)
+        .join(Asset, Asset.id == InferenceJob.asset_id)
+        .join(InferenceHost, InferenceHost.id == InferenceJob.host_id)
+    )
+    if status:
+        stmt = stmt.where(InferenceJob.status == status)
+    if host_id:
+        stmt = stmt.where(InferenceJob.host_id == host_id)
+    rows = db.execute(stmt.order_by(InferenceJob.updated_at.desc()).limit(limit)).all()
     return {
-        "library_id": library_id,
-        "allow_inference": bool(row.allow_inference),
-        "allow_unreviewed_retrieval": bool(row.allow_unreviewed_retrieval),
+        "items": [
+            {
+                "id": j.id,
+                "host_id": j.host_id,
+                "host_name": hname,
+                "asset_id": j.asset_id,
+                "asset_title": title,
+                "operation": j.operation,
+                "model": j.model,
+                "status": j.status,
+                "attempts": j.attempts,
+                "max_retries": j.max_retries,
+                "next_retry_at": j.next_retry_at,
+                "policy_revision": j.policy_revision,
+                "last_error": j.last_error,
+                "created_at": j.created_at,
+                "updated_at": j.updated_at,
+            }
+            for j, title, hname in rows
+        ]
     }
+
+
+@router.post("/ai/jobs/{job_id}/retry")
+def retry_inference_job_endpoint(
+    job_id: str,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        return retry_inference_job(db, job_id)
+    except ReviewConflictError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+
+@router.get("/ai/coverage")
+def get_ai_coverage(_admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    libraries = db.scalars(select(Library).order_by(Library.name.asc())).all()
+    items = []
+    for lib in libraries:
+        pol = get_library_ai_policy_record(db, lib.id)
+        total_assets = db.scalar(
+            select(func.count(Asset.id)).where(Asset.library_id == lib.id, Asset.availability_status == "available")
+        ) or 0
+        text_vecs = db.scalar(
+            select(func.count(func.distinct(CatalogVector.asset_id)))
+            .join(Asset, Asset.id == CatalogVector.asset_id)
+            .where(Asset.library_id == lib.id, CatalogVector.modality == "text", CatalogVector.is_active.is_(True))
+        ) or 0
+        image_vecs = db.scalar(
+            select(func.count(func.distinct(CatalogVector.asset_id)))
+            .join(Asset, Asset.id == CatalogVector.asset_id)
+            .where(Asset.library_id == lib.id, CatalogVector.modality == "image", CatalogVector.is_active.is_(True))
+        ) or 0
+        active_obs = db.scalar(
+            select(func.count(func.distinct(AiObservation.asset_id)))
+            .join(Asset, Asset.id == AiObservation.asset_id)
+            .where(Asset.library_id == lib.id, AiObservation.status == "active")
+        ) or 0
+        pending_sugs = db.scalar(
+            select(func.count(AiSuggestion.id))
+            .join(Asset, Asset.id == AiSuggestion.asset_id)
+            .where(Asset.library_id == lib.id, AiSuggestion.decision == "pending")
+        ) or 0
+        queued_jobs = db.scalar(
+            select(func.count(InferenceJob.id))
+            .join(Asset, Asset.id == InferenceJob.asset_id)
+            .where(Asset.library_id == lib.id, InferenceJob.status.in_(("queued", "running")))
+        ) or 0
+        failed_jobs = db.scalar(
+            select(func.count(InferenceJob.id))
+            .join(Asset, Asset.id == InferenceJob.asset_id)
+            .where(Asset.library_id == lib.id, InferenceJob.status == "failed")
+        ) or 0
+        items.append({
+            "library_id": lib.id,
+            "library_name": lib.name,
+            "processing_mode": pol["processing_mode"],
+            "allow_inference": pol["allow_inference"],
+            "allow_unreviewed_retrieval": pol["allow_unreviewed_retrieval"],
+            "policy_revision": pol["policy_revision"],
+            "input_scope": pol["input_scope"],
+            "total_assets": total_assets,
+            "text_vector_assets": text_vecs,
+            "image_vector_assets": image_vecs,
+            "observed_assets": active_obs,
+            "pending_suggestions": pending_sugs,
+            "queued_jobs": queued_jobs,
+            "failed_jobs": failed_jobs,
+        })
+    return {"items": items}
 
 
 @router.post("/ai/libraries/{library_id}/enqueue")
@@ -437,7 +557,9 @@ def review_suggestion_endpoint(
     admin: User = Depends(require_admin), db: Session = Depends(get_db),
 ):
     try:
-        res = review_ai_suggestion(db, suggestion_id, admin.id, body.decision)
+        res = review_ai_suggestion(
+            db, suggestion_id, admin.id, body.decision, override_value=body.override_value,
+        )
     except ReviewConflictError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
     log_audit(db, "ai_suggestion_review", "ai_suggestion", suggestion_id, user=admin,

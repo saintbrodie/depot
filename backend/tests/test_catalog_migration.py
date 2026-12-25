@@ -12,7 +12,7 @@ from sqlalchemy import create_engine
 from app.config import get_settings
 from app.services import schema
 
-CURRENT_HEAD = schema.ITEM_SEARCH
+CURRENT_HEAD = schema.INFERENCE_POLICY
 
 _PROTECTED_PROJECTIONS = {
     "asset_tags": "id, asset_id, tag_id, added_by, created_at",

@@ -249,24 +249,6 @@ from app.services.photo_groups import photo_membership
 from app.services.photography import CAMERA_JPEGS, RAW_FORMATS
 
 
-class SemanticSearchProvider(Protocol):
-    """Extension hook for Phase 4 local (Ollama) or external semantic vector search."""
-
-    def is_enabled(self) -> bool: ...
-    def search(self, db: Session, query: str, limit: int = 50) -> list[tuple[str, float]]: ...
-
-
-class NoopSemanticProvider:
-    def is_enabled(self) -> bool:
-        return False
-
-    def search(self, db: Session, query: str, limit: int = 50) -> list[tuple[str, float]]:
-        return []
-
-
-semantic_provider: SemanticSearchProvider = NoopSemanticProvider()
-
-
 def _asset_summary_eager_options():
     return (
         selectinload(Asset.library),
@@ -781,12 +763,6 @@ def search_assets(
                     rank_map[aid] = min(rank_map.get(aid, 0.0), -500.0)
                     if aid not in keyword_ranked:
                         keyword_ranked.insert(0, aid)
-        if semantic_provider.is_enabled():
-            candidates = dict(semantic_provider.search(db, q, limit=100))
-            for aid in db.scalars(eligible.where(Asset.id.in_(candidates))):
-                rank_map[aid] = min(rank_map.get(aid, 0.0), -candidates[aid] * 5.0)
-                if aid not in keyword_ranked:
-                    keyword_ranked.append(aid)
 
         # Opt-in retrieval-only observations (strictly off by default per library policy)
         from app.services.retrieval import (
@@ -805,23 +781,38 @@ def search_assets(
                     keyword_ranked.append(aid)
 
         if mode in {"semantic", "hybrid"}:
+            from app.models.ai import AiLibraryPolicy
             from app.services.inference import library_ai_policy
 
-            scope_allows_embed = True
+            requested_libs: set[str]
+            scope_allows_embed = False
             if library_id:
+                requested_libs = {library_id}
                 scope_allows_embed, _ = library_ai_policy(db, library_id)
             else:
-                from app.models.ai import AiLibraryPolicy
-
-                scope_allows_embed = (
-                    db.scalar(
-                        select(AiLibraryPolicy.library_id)
-                        .where(AiLibraryPolicy.allow_inference.is_(True))
-                        .limit(1)
+                requested_libs = set(
+                    db.scalars(
+                        select(Asset.library_id).where(Asset.id.in_(eligible_ids)).distinct()
+                    ).all()
+                ) if eligible_ids else set()
+                if requested_libs:
+                    enabled_libs = set(
+                        db.scalars(
+                            select(AiLibraryPolicy.library_id).where(
+                                AiLibraryPolicy.library_id.in_(requested_libs),
+                                AiLibraryPolicy.allow_inference.is_(True),
+                            )
+                        ).all()
                     )
-                    is not None
-                )
-            active_host = find_active_host_for_op(db, "text_embed") if scope_allows_embed else None
+                    # Require permitted routing for the whole requested scope; fall back locally on incompatible mixed scopes
+                    scope_allows_embed = requested_libs.issubset(enabled_libs)
+                else:
+                    scope_allows_embed = False
+            active_host = (
+                find_active_host_for_op(db, "text_embed", library_ids=requested_libs)
+                if scope_allows_embed
+                else None
+            )
             if not scope_allows_embed:
                 fallback_reason = "inference_disabled_for_scope"
             elif active_host is None:
@@ -844,14 +835,17 @@ def search_assets(
                         modality="text", provider=host.provider, model=model,
                         model_revision="default", eligible_ids=eligible_ids, limit=200,
                     )
-                    sem_ranked = [aid for aid, _ in sem_hits]
-                    if mode == "semantic":
-                        rank_map = {aid: -score for aid, score in sem_hits}
-                        search_mode_actual = "semantic"
+                    if not sem_hits:
+                        fallback_reason = "empty_vector_index"
                     else:
-                        fused = reciprocal_rank_fusion([keyword_ranked, sem_ranked], k=get_settings().rrf_k)
-                        rank_map = {aid: -score for aid, score in fused}
-                        search_mode_actual = "hybrid"
+                        sem_ranked = [aid for aid, _ in sem_hits]
+                        if mode == "semantic":
+                            rank_map = {aid: -score for aid, score in sem_hits}
+                            search_mode_actual = "semantic"
+                        else:
+                            fused = reciprocal_rank_fusion([keyword_ranked, sem_ranked], k=get_settings().rrf_k)
+                            rank_map = {aid: -score for aid, score in fused}
+                            search_mode_actual = "hybrid"
                 except (InferencePolicyError, InferenceUnavailableError):
                     fallback_reason = "embedding_provider_unavailable"
         stmt = stmt.where(Asset.id.in_(rank_map))

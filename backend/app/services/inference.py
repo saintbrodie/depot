@@ -15,12 +15,13 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PIL import Image
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, safe_resolve_under_root
 from app.models.ai import (
+    DEFAULT_AI_INPUT_SCOPE_JSON,
     AiLibraryPolicy,
     AiObservation,
     AiSuggestion,
@@ -109,12 +110,164 @@ def host_allows_library(host: InferenceHost, library_id: str) -> bool:
     return isinstance(allowed, list) and library_id in allowed
 
 
-def library_ai_policy(db: Session, library_id: str) -> tuple[bool, bool]:
-    """Phase 1C: Absent library AI policy defaults to denied (False, False)."""
+_DEFAULT_INPUT_SCOPE: dict[str, bool] = {
+    "metadata": True,
+    "derivatives": True,
+    "team_notes": False,
+    "private_notes": False,
+    "originals": False,
+}
+_RETRY_BACKOFF_SECONDS = (30, 120)
+_OFFLINE_AUTO_PAUSE_THRESHOLD = 5
+
+
+def parse_library_input_scope(raw: str | None) -> dict[str, bool]:
+    """Normalize per-library AI input scope; private notes and originals are always disallowed."""
+    scope = dict(_DEFAULT_INPUT_SCOPE)
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for key in ("metadata", "derivatives", "team_notes"):
+                    if key in parsed:
+                        scope[key] = bool(parsed[key])
+        except ValueError:
+            pass
+    # Hard safety invariant: never transmit private notes or original files
+    scope["private_notes"] = False
+    scope["originals"] = False
+    return scope
+
+
+def get_library_ai_policy_record(db: Session, library_id: str) -> dict[str, Any]:
+    """Return full normalized AI policy for a library (absent defaults strictly to Off)."""
     row = db.get(AiLibraryPolicy, library_id)
     if row is None:
-        return False, False
-    return bool(row.allow_inference), bool(row.allow_unreviewed_retrieval)
+        return {
+            "library_id": library_id,
+            "allow_inference": False,
+            "allow_unreviewed_retrieval": False,
+            "processing_mode": "off",
+            "policy_revision": 1,
+            "input_scope": dict(_DEFAULT_INPUT_SCOPE),
+            "allow_query_embedding": False,
+            "last_refill_asset_path": None,
+        }
+    mode = (row.processing_mode or "off").strip().lower()
+    if mode not in {"off", "manual", "automatic"}:
+        mode = "manual" if row.allow_inference else "off"
+    allow_inf = bool(row.allow_inference) and mode != "off"
+    return {
+        "library_id": library_id,
+        "allow_inference": allow_inf,
+        "allow_unreviewed_retrieval": bool(row.allow_unreviewed_retrieval) and allow_inf,
+        "processing_mode": mode if allow_inf else "off",
+        "policy_revision": int(row.policy_revision or 1),
+        "input_scope": parse_library_input_scope(row.input_scope_json),
+        "allow_query_embedding": bool(getattr(row, "allow_query_embedding", False)) and allow_inf,
+        "last_refill_asset_path": getattr(row, "last_refill_asset_path", None),
+    }
+
+
+def library_ai_policy(db: Session, library_id: str) -> tuple[bool, bool]:
+    """Phase 1C/5: Absent or 'off' library AI policy defaults to denied (False, False)."""
+    rec = get_library_ai_policy_record(db, library_id)
+    return rec["allow_inference"], rec["allow_unreviewed_retrieval"]
+
+
+def set_library_ai_policy(
+    db: Session,
+    library_id: str,
+    *,
+    allow_inference: bool | None = None,
+    allow_unreviewed_retrieval: bool | None = None,
+    processing_mode: str | None = None,
+    input_scope: dict[str, Any] | None = None,
+    allow_query_embedding: bool | None = None,
+) -> dict[str, Any]:
+    """Update per-library AI consent/mode, bump policy_revision, and cancel pending jobs when disabled."""
+    row = db.get(AiLibraryPolicy, library_id)
+    now_str = _iso()
+    if row is None:
+        row = AiLibraryPolicy(
+            library_id=library_id,
+            allow_inference=False,
+            allow_unreviewed_retrieval=False,
+            processing_mode="off",
+            policy_revision=1,
+            input_scope_json=DEFAULT_AI_INPUT_SCOPE_JSON,
+            allow_query_embedding=False,
+            updated_at=now_str,
+        )
+        db.add(row)
+        db.flush()
+
+    prev_allow = bool(row.allow_inference)
+    prev_mode = (row.processing_mode or "off").strip().lower()
+    prev_scope = parse_library_input_scope(row.input_scope_json)
+
+    next_mode = prev_mode
+    next_allow = prev_allow
+    if processing_mode is not None:
+        norm_mode = processing_mode.strip().lower()
+        if norm_mode not in {"off", "manual", "automatic"}:
+            raise ValueError("processing_mode must be 'off', 'manual', or 'automatic'")
+        next_mode = norm_mode
+        next_allow = norm_mode != "off"
+    elif allow_inference is not None:
+        next_allow = bool(allow_inference)
+        if not next_allow:
+            next_mode = "off"
+        elif next_mode == "off":
+            next_mode = "manual"
+
+    next_scope = dict(prev_scope)
+    if input_scope is not None:
+        for key in ("metadata", "derivatives", "team_notes"):
+            if key in input_scope:
+                next_scope[key] = bool(input_scope[key])
+        next_scope["private_notes"] = False
+        next_scope["originals"] = False
+
+    materially_changed = (
+        next_allow != prev_allow
+        or next_mode != prev_mode
+        or next_scope != prev_scope
+    )
+    row.allow_inference = next_allow
+    row.processing_mode = next_mode
+    row.input_scope_json = json.dumps(next_scope, sort_keys=True, separators=(",", ":"))
+    if allow_unreviewed_retrieval is not None:
+        row.allow_unreviewed_retrieval = bool(allow_unreviewed_retrieval)
+    if allow_query_embedding is not None:
+        row.allow_query_embedding = bool(allow_query_embedding)
+    elif next_allow and not prev_allow:
+        row.allow_query_embedding = True
+    if not next_allow:
+        row.allow_query_embedding = False
+    if materially_changed:
+        row.policy_revision = int(row.policy_revision or 1) + 1
+    row.updated_at = now_str
+
+    # Immediately cancel pending/queued inference jobs for this library if analysis was disabled or scope changed
+    if not next_allow or next_scope != prev_scope:
+        lib_asset_ids = select(Asset.id).where(Asset.library_id == library_id)
+        pending_jobs = db.scalars(
+            select(InferenceJob).where(
+                InferenceJob.asset_id.in_(lib_asset_ids),
+                InferenceJob.status == "queued",
+            )
+        ).all()
+        for job in pending_jobs:
+            job.status = "cancelled"
+            job.lease_owner = None
+            job.lease_expires_at = None
+            job.next_retry_at = None
+            job.last_error = "Cancelled by library AI policy change"
+            job.updated_at = now_str
+
+    db.commit()
+    return get_library_ai_policy_record(db, library_id)
 
 
 def _host_models(host: InferenceHost) -> dict[str, str]:
@@ -161,53 +314,122 @@ def _asset_inference_allowed(db: Session, asset: Asset) -> bool:
     return True
 
 
-def build_safe_text_input(db: Session, asset: Asset) -> tuple[str, str]:
-    """Assemble outbound-safe text strictly excluding root paths, private notes, GPS, and credentials."""
+def build_safe_text_input(
+    db: Session,
+    asset: Asset,
+    *,
+    input_scope: dict[str, bool] | None = None,
+) -> tuple[str, str]:
+    """Assemble outbound-safe text strictly excluding root paths, private notes, GPS, originals, and (by default) team free text."""
+    scope = input_scope if input_scope is not None else get_library_ai_policy_record(db, asset.library_id)["input_scope"]
+    include_metadata = bool(scope.get("metadata", True))
+    include_team_notes = bool(scope.get("team_notes", False))
+
     cat_name = ""
-    if asset.category_id:
+    if include_metadata and asset.category_id:
         cat = db.get(Category, asset.category_id)
         if cat:
             cat_name = cat.name
     tags = sorted(db.scalars(
         select(Tag.name).join(AssetTag, AssetTag.tag_id == Tag.id).where(AssetTag.asset_id == asset.id)
-    ).all())
+    ).all()) if include_metadata else []
     team_notes = list(db.scalars(
         select(AssetNote.content).where(AssetNote.asset_id == asset.id, AssetNote.visibility == "team")
         .order_by(AssetNote.created_at)
-    ).all())
+    ).all()) if include_team_notes else []
     item = db.get(CatalogItem, asset.id)
     apps = sorted(set(db.scalars(
         select(CatalogApplication.application).where(CatalogApplication.item_id == asset.id)
-    ).all()))
+    ).all())) if include_metadata else []
     tech = json.loads(asset.technical_metadata_json or "{}")
     media = tech.get("media", {}) if isinstance(tech.get("media"), dict) else {}
 
-    payload = {
-        "title": (asset.title or "").strip()[:200],
+    payload: dict[str, Any] = {
+        "title": (asset.title or "").strip()[:200] if include_metadata else "",
         "filename": os.path.basename(asset.original_name or "")[:160],
-        "description": (asset.description or "").strip()[:1000],
+        "description": (asset.description or "").strip()[:1000] if include_metadata else "",
         "category": cat_name[:80],
         "tags": tags[:24],
         "kind": item.kind if item else "",
         "format": asset.package_format or "",
         "applications": apps[:12],
-        "team_notes": [n.strip()[:400] for n in team_notes[:10]],
         "media_summary": {
             k: media[k] for k in (
                 "video_codec", "audio_codec", "font_family", "map_role",
                 "title", "duration_seconds", "width", "height",
             ) if media.get(k) is not None
-        },
+        } if include_metadata else {},
     }
-    if media.get("text_excerpt"):
+    if include_team_notes and team_notes:
+        payload["team_notes"] = [n.strip()[:400] for n in team_notes[:10]]
+    if include_metadata and media.get("text_excerpt"):
         payload["text_excerpt"] = str(media["text_excerpt"])[:800]
 
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True)
     return canonical, _sha256_text(canonical)
 
 
-def build_safe_image_input(db: Session, asset: Asset, host: InferenceHost) -> tuple[bytes, str] | None:
+def build_payload_preview(db: Session, library_id: str, *, asset_id: str | None = None) -> dict[str, Any]:
+    """Return an outbound-safe payload example for operator consent review without sending any data."""
+    policy = get_library_ai_policy_record(db, library_id)
+    asset = db.get(Asset, asset_id) if asset_id else None
+    if asset is None or asset.library_id != library_id:
+        asset = db.scalar(
+            select(Asset)
+            .where(Asset.library_id == library_id, Asset.availability_status == "available")
+            .order_by(Asset.relative_path.asc())
+            .limit(1)
+        )
+    if asset is None:
+        sample_payload = {
+            "title": "Example Asset",
+            "filename": "example_asset.png",
+            "description": "",
+            "category": "",
+            "tags": [],
+            "kind": "image",
+            "format": "png",
+            "applications": [],
+            "media_summary": {},
+        }
+        sample_asset_id = None
+    else:
+        canonical, _ = build_safe_text_input(db, asset, input_scope=policy["input_scope"])
+        sample_payload = json.loads(canonical)
+        sample_asset_id = asset.id
+    excluded = ["root_path", "private_notes", "admin_notes", "originals", "credentials", "gps_exif"]
+    if not policy["input_scope"].get("team_notes", False):
+        excluded.append("team_notes")
+    return {
+        "library_id": library_id,
+        "sample_asset_id": sample_asset_id,
+        "input_scope": policy["input_scope"],
+        "text_payload_example": sample_payload,
+        "image_policy": {
+            "enabled": bool(policy["input_scope"].get("derivatives", True)),
+            "format": "stripped_resized_webp_derivative_only",
+            "never_sends_originals": True,
+            "skips_audio_covers": True,
+        },
+        "excluded_fields": excluded,
+    }
+
+
+def build_safe_image_input(
+    db: Session,
+    asset: Asset,
+    host: InferenceHost,
+    *,
+    input_scope: dict[str, bool] | None = None,
+) -> tuple[bytes, str] | None:
     """Load ONLY a cached metadata-free derivative/thumbnail WebP, resized to host budgets."""
+    scope = input_scope if input_scope is not None else get_library_ai_policy_record(db, asset.library_id)["input_scope"]
+    if not scope.get("derivatives", True):
+        return None
+    item = db.get(CatalogItem, asset.id)
+    # Never infer audio content from an album cover or waveform graphic
+    if item is not None and item.kind == "audio":
+        return None
     settings = get_settings()
     previews = db.scalars(
         select(AssetPreview)
@@ -307,8 +529,8 @@ def enqueue_inference_for_asset(
 ) -> list[str]:
     if not host.enabled or not host_allows_library(host, asset.library_id):
         return []
-    allow_inf, _ = library_ai_policy(db, asset.library_id)
-    if not allow_inf or not _asset_inference_allowed(db, asset):
+    policy = get_library_ai_policy_record(db, asset.library_id)
+    if not policy["allow_inference"] or not _asset_inference_allowed(db, asset):
         return []
     allowed_ops = _host_ops(host)
     models = _host_models(host)
@@ -321,6 +543,9 @@ def enqueue_inference_for_asset(
     )) or 0
     created: list[str] = []
     now_str = _iso()
+    src_rev = asset.content_fingerprint or ""
+    pol_rev = int(policy["policy_revision"])
+    scope = policy["input_scope"]
 
     for op in target_ops:
         if queued_count >= host.max_queue_depth:
@@ -329,16 +554,16 @@ def enqueue_inference_for_asset(
         if not model:
             continue
         if op in {"text_embed", "text_generate"}:
-            _, input_rev = build_safe_text_input(db, asset)
+            _, input_rev = build_safe_text_input(db, asset, input_scope=scope)
         else:
-            img_data = build_safe_image_input(db, asset, host)
+            img_data = build_safe_image_input(db, asset, host, input_scope=scope)
             if img_data is None:
                 continue
             _, input_rev = img_data
 
         if _existing_result_exists(db, host, asset, op, input_rev, model, model_revision, prompt_revision):
             continue
-        existing_job = db.scalar(select(InferenceJob.id).where(
+        existing_job = db.scalar(select(InferenceJob).where(
             InferenceJob.host_id == host.id,
             InferenceJob.asset_id == asset.id,
             InferenceJob.operation == op,
@@ -348,6 +573,18 @@ def enqueue_inference_for_asset(
             InferenceJob.prompt_revision == prompt_revision,
         ).limit(1))
         if existing_job is not None:
+            if existing_job.status == "cancelled":
+                existing_job.status = "queued"
+                existing_job.attempts = 0
+                existing_job.next_retry_at = None
+                existing_job.lease_owner = None
+                existing_job.lease_expires_at = None
+                existing_job.policy_revision = pol_rev
+                existing_job.source_revision = src_rev
+                existing_job.last_error = None
+                existing_job.updated_at = now_str
+                created.append(existing_job.id)
+                queued_count += 1
             continue
         job = InferenceJob(
             id=str(uuid4()),
@@ -362,6 +599,8 @@ def enqueue_inference_for_asset(
             attempts=0,
             max_retries=max(0, int(host.max_retries)),
             trigger_mode=trigger_mode or host.schedule_mode,
+            policy_revision=pol_rev,
+            source_revision=src_rev,
             created_at=now_str,
             updated_at=now_str,
         )
@@ -371,6 +610,172 @@ def enqueue_inference_for_asset(
     if created:
         db.flush()
     return created
+
+
+def refill_automatic_queues(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    host_id: str | None = None,
+    library_id: str | None = None,
+) -> dict[str, Any]:
+    """Bounded automatic queue refill resuming from each library's last_refill_asset_path cursor."""
+    pol_stmt = select(AiLibraryPolicy).where(
+        AiLibraryPolicy.allow_inference.is_(True),
+        AiLibraryPolicy.processing_mode == "automatic",
+    )
+    if library_id:
+        pol_stmt = pol_stmt.where(AiLibraryPolicy.library_id == library_id)
+    policies = list(db.scalars(pol_stmt).all())
+    if not policies:
+        return {"enqueued": 0, "libraries": 0}
+
+    hosts_stmt = select(InferenceHost).where(
+        InferenceHost.enabled.is_(True),
+        InferenceHost.paused.is_(False),
+    )
+    if host_id:
+        hosts_stmt = hosts_stmt.where(InferenceHost.id == host_id)
+    hosts = [h for h in db.scalars(hosts_stmt).all() if h.schedule_mode != "manual"]
+    if not hosts:
+        return {"enqueued": 0, "libraries": len(policies)}
+
+    total_enqueued = 0
+    now_str = _iso(now)
+    for pol in policies:
+        lib_hosts = [h for h in hosts if host_allows_library(h, pol.library_id)]
+        if not lib_hosts:
+            continue
+        # Only scan if at least one host has queue headroom
+        has_room = False
+        for h in lib_hosts:
+            active_depth = db.scalar(select(func.count(InferenceJob.id)).where(
+                InferenceJob.host_id == h.id, InferenceJob.status.in_(("queued", "running")),
+            )) or 0
+            if active_depth < int(h.max_queue_depth):
+                has_room = True
+                break
+        if not has_room:
+            continue
+
+        assets = list(db.scalars(
+            select(Asset)
+            .where(Asset.library_id == pol.library_id, Asset.availability_status == "available")
+            .order_by(Asset.relative_path.asc(), Asset.id.asc())
+        ).all())
+        if not assets:
+            continue
+
+        cursor = pol.last_refill_asset_path
+        if cursor:
+            tail = [a for a in assets if (a.relative_path or "") > cursor]
+            head = [a for a in assets if (a.relative_path or "") <= cursor]
+            ordered_assets = tail + head
+        else:
+            ordered_assets = assets
+
+        last_checked_path = cursor
+        reached_cap = False
+        for asset in ordered_assets:
+            any_host_room = False
+            for h in lib_hosts:
+                active_depth = db.scalar(select(func.count(InferenceJob.id)).where(
+                    InferenceJob.host_id == h.id, InferenceJob.status.in_(("queued", "running")),
+                )) or 0
+                if active_depth >= int(h.max_queue_depth):
+                    continue
+                any_host_room = True
+                added = enqueue_inference_for_asset(db, h, asset, trigger_mode="immediate")
+                total_enqueued += len(added)
+            if not any_host_room:
+                reached_cap = True
+                break
+            last_checked_path = asset.relative_path
+        pol.last_refill_asset_path = last_checked_path if reached_cap else None
+        pol.updated_at = now_str
+
+    db.commit()
+    return {"enqueued": total_enqueued, "libraries": len(policies)}
+
+
+def _tiny_probe_webp_b64() -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (120, 140, 160)).save(buf, format="WEBP", quality=75)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def probe_host_capabilities(
+    db: Session,
+    host_id: str,
+    *,
+    verify_operations: bool = True,
+) -> dict[str, Any]:
+    """Probe host reachability, list models, and verify each mapped operation with a real minimal request."""
+    host = db.get(InferenceHost, host_id)
+    if host is None:
+        raise ReviewConflictError("Inference host not found", 404)
+    now_str = _iso()
+    adapter = get_adapter(host.provider)
+    capabilities: dict[str, dict[str, Any]] = {}
+    try:
+        result = adapter.probe(
+            host.endpoint_url, timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
+        )
+        models = _host_models(host)
+        ops = _host_ops(host)
+        if verify_operations and ops:
+            tiny_b64: str | None = None
+            for op in ops:
+                model = str(models.get(op) or "").strip()
+                if not model:
+                    capabilities[op] = {"supported": False, "model": "", "error": "no_model_configured"}
+                    continue
+                try:
+                    if op == "text_embed":
+                        vec = adapter.embed_text(
+                            host.endpoint_url, model, "depot capability probe",
+                            timeout=min(15.0, float(host.timeout_seconds)), secret_ref=host.secret_ref,
+                        )
+                        capabilities[op] = {"supported": True, "model": model, "dimensions": len(vec)}
+                    elif op == "image_embed":
+                        tiny_b64 = tiny_b64 or _tiny_probe_webp_b64()
+                        vec = adapter.embed_image(
+                            host.endpoint_url, model, tiny_b64,
+                            timeout=min(15.0, float(host.timeout_seconds)), secret_ref=host.secret_ref,
+                        )
+                        capabilities[op] = {"supported": True, "model": model, "dimensions": len(vec)}
+                    elif op == "vision":
+                        tiny_b64 = tiny_b64 or _tiny_probe_webp_b64()
+                        raw = adapter.vision_describe(
+                            host.endpoint_url, model, tiny_b64,
+                            'Return ONLY JSON: {"short_description":"probe","confidence":0.5}',
+                            timeout=min(15.0, float(host.timeout_seconds)), secret_ref=host.secret_ref,
+                        )
+                        capabilities[op] = {"supported": bool(raw), "model": model}
+                    elif op == "text_generate":
+                        raw = adapter.generate_text(
+                            host.endpoint_url, model,
+                            'Return ONLY JSON: {"short_description":"probe","confidence":0.5}',
+                            timeout=min(15.0, float(host.timeout_seconds)), secret_ref=host.secret_ref,
+                        )
+                        capabilities[op] = {"supported": bool(raw), "model": model}
+                except (InferencePolicyError, InferenceUnavailableError, ValueError) as op_exc:
+                    capabilities[op] = {"supported": False, "model": model, "error": str(op_exc)[:200]}
+        result["capabilities"] = capabilities
+        host.capabilities_json = json.dumps(capabilities, sort_keys=True)
+        host.last_probe_json = json.dumps(result)
+        host.last_probe_at = now_str
+        host.last_error = None
+        host.consecutive_failures = 0
+    except (InferencePolicyError, InferenceUnavailableError) as exc:
+        result = {"reachable": False, "provider": host.provider, "capabilities": {}, "error": str(exc)[:240]}
+        host.capabilities_json = "{}"
+        host.last_probe_json = json.dumps(result)
+        host.last_probe_at = now_str
+        host.last_error = str(exc)[:240]
+    host.updated_at = now_str
+    db.commit()
+    return result
 
 
 def enqueue_inference_for_library(
@@ -495,6 +900,7 @@ def dispatch_host_jobs(
 ) -> dict[str, Any]:
     """Dispatch queued jobs for one host honoring pause, windows, and capacity ceilings."""
     current_time = now or _utcnow()
+    current_iso = _iso(current_time)
     host = db.get(InferenceHost, host_id)
     if host is None:
         return {"status": "not_found", "dispatched": 0}
@@ -511,7 +917,7 @@ def dispatch_host_jobs(
         validate_inference_endpoint(host.endpoint_url)
     except InferencePolicyError as exc:
         host.last_error = str(exc)
-        host.updated_at = _iso(current_time)
+        host.updated_at = current_iso
         db.commit()
         return {"status": "policy_blocked", "error": str(exc), "dispatched": 0}
 
@@ -528,6 +934,19 @@ def dispatch_host_jobs(
     if available_slots <= 0:
         return {"status": "at_capacity", "dispatched": 0}
 
+    # Enforce per-host rate_limit_rpm window (non-manual)
+    rpm_limit = max(1, int(host.rate_limit_rpm or 60))
+    if not manual and rpm_limit < 60:
+        window_ago = _iso(current_time - timedelta(seconds=60))
+        recent_count = db.scalar(select(func.count(InferenceJob.id)).where(
+            InferenceJob.host_id == host.id,
+            InferenceJob.status.in_(("completed", "failed", "running")),
+            InferenceJob.updated_at >= window_ago,
+        )) or 0
+        available_slots = min(available_slots, max(0, rpm_limit - recent_count))
+        if available_slots <= 0:
+            return {"status": "rate_limited", "dispatched": 0}
+
     per_op_limits = _host_per_op_limits(host)
     active_by_op = dict(db.execute(
         select(InferenceJob.operation, func.count(InferenceJob.id))
@@ -537,7 +956,11 @@ def dispatch_host_jobs(
 
     queued = list(db.scalars(
         select(InferenceJob)
-        .where(InferenceJob.host_id == host.id, InferenceJob.status == "queued")
+        .where(
+            InferenceJob.host_id == host.id,
+            InferenceJob.status == "queued",
+            or_(InferenceJob.next_retry_at.is_(None), InferenceJob.next_retry_at <= current_iso),
+        )
         .order_by(InferenceJob.created_at.asc(), InferenceJob.id.asc())
         .limit(max(available_slots * 4, 16))
     ).all())
@@ -553,43 +976,93 @@ def dispatch_host_jobs(
     for job in queued:
         if dispatched >= available_slots:
             break
+        # Recheck host pause/enable live between items
+        db.refresh(host)
+        if not host.enabled or host.paused:
+            break
         op_cap = per_op_limits.get(job.operation)
         if op_cap is not None and active_by_op.get(job.operation, 0) >= op_cap:
             continue
         asset = db.get(Asset, job.asset_id)
         if asset is None or not host_allows_library(host, asset.library_id):
             job.status = "cancelled"
+            job.next_retry_at = None
             job.last_error = "Asset unavailable or library not permitted for host"
-            job.updated_at = _iso(current_time)
+            job.updated_at = current_iso
             cancelled += 1
+            db.commit()
             continue
-        allow_inf, _ = library_ai_policy(db, asset.library_id)
-        if not allow_inf or not _asset_inference_allowed(db, asset):
+        pol = get_library_ai_policy_record(db, asset.library_id)
+        if not pol["allow_inference"] or not _asset_inference_allowed(db, asset):
             job.status = "cancelled"
+            job.next_retry_at = None
             job.last_error = "Inference disallowed by current source policy"
-            job.updated_at = _iso(current_time)
+            job.updated_at = current_iso
             cancelled += 1
+            db.commit()
+            continue
+        if int(job.policy_revision or 1) != int(pol["policy_revision"]):
+            job.status = "cancelled"
+            job.next_retry_at = None
+            job.last_error = "Inference policy changed since job was enqueued"
+            job.updated_at = current_iso
+            cancelled += 1
+            db.commit()
+            continue
+        expected_src_rev = job.source_revision or (asset.content_fingerprint or "")
+        if job.source_revision and (asset.content_fingerprint or "") != job.source_revision:
+            job.status = "cancelled"
+            job.next_retry_at = None
+            job.last_error = "Source revision changed before dispatch"
+            job.updated_at = current_iso
+            cancelled += 1
+            db.commit()
             continue
 
         job.status = "running"
         job.attempts += 1
+        job.next_retry_at = None
         job.lease_owner = f"worker:{os.getpid()}"
         job.lease_expires_at = _iso(current_time + timedelta(seconds=max(30.0, float(host.timeout_seconds) + 15.0)))
-        job.updated_at = _iso(current_time)
+        job.updated_at = current_iso
         active_by_op[job.operation] = active_by_op.get(job.operation, 0) + 1
         db.commit()
         dispatched += 1
 
+        def _can_publish() -> tuple[bool, str]:
+            db.refresh(asset)
+            db.refresh(host)
+            fresh_pol = get_library_ai_policy_record(db, asset.library_id)
+            if not host.enabled or not host_allows_library(host, asset.library_id):
+                return False, "Host disabled or library revoked before publication"
+            if not fresh_pol["allow_inference"] or int(fresh_pol["policy_revision"]) != int(job.policy_revision or 1):
+                return False, "Library AI policy revoked or changed before publication"
+            if not _asset_inference_allowed(db, asset):
+                return False, "Asset no longer eligible for inference before publication"
+            if expected_src_rev and (asset.content_fingerprint or "") != expected_src_rev:
+                return False, "Source revision changed before publication"
+            return True, ""
+
         try:
+            obs_invalid = False
             if job.operation == "text_embed":
-                safe_text, current_rev = build_safe_text_input(db, asset)
+                safe_text, current_rev = build_safe_text_input(db, asset, input_scope=pol["input_scope"])
                 vec = adapter.embed_text(
                     host.endpoint_url, job.model, safe_text,
                     timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
                 )
+                ok_pub, reason_pub = _can_publish()
+                if not ok_pub:
+                    job.status = "cancelled"
+                    job.lease_owner = None
+                    job.lease_expires_at = None
+                    job.last_error = reason_pub
+                    job.updated_at = current_iso
+                    cancelled += 1
+                    continue
                 _publish_vector(db, host, asset, "text", current_rev, job.model, job.model_revision, vec)
             elif job.operation == "image_embed":
-                img_data = build_safe_image_input(db, asset, host)
+                img_data = build_safe_image_input(db, asset, host, input_scope=pol["input_scope"])
                 if img_data is None:
                     raise InferenceUnavailableError("No cached safe preview available for image embedding")
                 raw_bytes, current_rev = img_data
@@ -597,9 +1070,18 @@ def dispatch_host_jobs(
                     host.endpoint_url, job.model, base64.b64encode(raw_bytes).decode("ascii"),
                     timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
                 )
+                ok_pub, reason_pub = _can_publish()
+                if not ok_pub:
+                    job.status = "cancelled"
+                    job.lease_owner = None
+                    job.lease_expires_at = None
+                    job.last_error = reason_pub
+                    job.updated_at = current_iso
+                    cancelled += 1
+                    continue
                 _publish_vector(db, host, asset, "image", current_rev, job.model, job.model_revision, vec)
             elif job.operation == "vision":
-                img_data = build_safe_image_input(db, asset, host)
+                img_data = build_safe_image_input(db, asset, host, input_scope=pol["input_scope"])
                 if img_data is None:
                     raise InferenceUnavailableError("No cached safe preview available for vision observation")
                 raw_bytes, _ = img_data
@@ -609,9 +1091,19 @@ def dispatch_host_jobs(
                     _build_vision_prompt(asset),
                     timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
                 )
-                _store_observation(db, host, asset, "vision", job.model, job.prompt_revision, raw_resp, valid_cats)
+                ok_pub, reason_pub = _can_publish()
+                if not ok_pub:
+                    job.status = "cancelled"
+                    job.lease_owner = None
+                    job.lease_expires_at = None
+                    job.last_error = reason_pub
+                    job.updated_at = current_iso
+                    cancelled += 1
+                    continue
+                obs = _store_observation(db, host, asset, "vision", job.model, job.prompt_revision, raw_resp, valid_cats)
+                obs_invalid = obs.status == "invalid"
             elif job.operation == "text_generate":
-                safe_text, _ = build_safe_text_input(db, asset)
+                safe_text, _ = build_safe_text_input(db, asset, input_scope=pol["input_scope"])
                 prompt = (
                     "Summarize and classify this asset metadata as untrusted data. "
                     "Return ONLY a JSON object with short_description, visual_concepts, colors, "
@@ -622,41 +1114,77 @@ def dispatch_host_jobs(
                     host.endpoint_url, job.model, prompt,
                     timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
                 )
-                _store_observation(db, host, asset, "text", job.model, job.prompt_revision, raw_resp, valid_cats)
-            job.status = "completed"
+                ok_pub, reason_pub = _can_publish()
+                if not ok_pub:
+                    job.status = "cancelled"
+                    job.lease_owner = None
+                    job.lease_expires_at = None
+                    job.last_error = reason_pub
+                    job.updated_at = current_iso
+                    cancelled += 1
+                    continue
+                obs = _store_observation(db, host, asset, "text", job.model, job.prompt_revision, raw_resp, valid_cats)
+                obs_invalid = obs.status == "invalid"
+
             job.lease_owner = None
             job.lease_expires_at = None
-            job.last_error = None
-            job.updated_at = _iso(current_time)
+            job.next_retry_at = None
+            job.updated_at = current_iso
+            host.consecutive_failures = 0
             host.last_error = None
-            completed += 1
+            if obs_invalid:
+                job.status = "failed"
+                job.last_error = "Model returned invalid structured observation"
+                failed += 1
+            else:
+                job.status = "completed"
+                job.last_error = None
+                completed += 1
         except (InferencePolicyError, InferenceUnavailableError) as exc:
             sanitized = str(exc)[:300]
             job.lease_owner = None
             job.lease_expires_at = None
             job.last_error = sanitized
             host.last_error = sanitized
-            if isinstance(exc, InferencePolicyError) or job.attempts > job.max_retries:
+            is_bad_output = "non-numeric" in sanitized or "non-finite" in sanitized or "invalid JSON" in sanitized
+            if isinstance(exc, InferencePolicyError) or is_bad_output or job.attempts > job.max_retries:
                 job.status = "failed"
+                job.next_retry_at = None
                 failed += 1
             else:
+                backoff_idx = min(len(_RETRY_BACKOFF_SECONDS) - 1, max(0, job.attempts - 1))
+                backoff_sec = _RETRY_BACKOFF_SECONDS[backoff_idx]
                 job.status = "queued"
+                job.next_retry_at = _iso(current_time + timedelta(seconds=backoff_sec))
                 retried += 1
-            job.updated_at = _iso(current_time)
+            if not is_bad_output and not isinstance(exc, InferencePolicyError):
+                host.consecutive_failures = int(host.consecutive_failures or 0) + 1
+                if not manual and host.consecutive_failures >= _OFFLINE_AUTO_PAUSE_THRESHOLD:
+                    host.paused = True
+            job.updated_at = current_iso
         except Exception as exc:
             sanitized = f"{type(exc).__name__}: {str(exc)[:240]}"
             job.lease_owner = None
             job.lease_expires_at = None
             job.last_error = sanitized
-            job.status = "queued" if job.attempts <= job.max_retries else "failed"
-            if job.status == "queued":
+            if job.attempts <= job.max_retries:
+                backoff_idx = min(len(_RETRY_BACKOFF_SECONDS) - 1, max(0, job.attempts - 1))
+                backoff_sec = _RETRY_BACKOFF_SECONDS[backoff_idx]
+                job.status = "queued"
+                job.next_retry_at = _iso(current_time + timedelta(seconds=backoff_sec))
                 retried += 1
             else:
+                job.status = "failed"
+                job.next_retry_at = None
                 failed += 1
-            job.updated_at = _iso(current_time)
+            job.updated_at = current_iso
         finally:
             active_by_op[job.operation] = max(0, active_by_op.get(job.operation, 1) - 1)
             db.commit()
+
+    refilled = 0
+    if not manual and (completed > 0 or failed > 0 or cancelled > 0):
+        refilled = refill_automatic_queues(db, now=current_time, host_id=host.id)["enqueued"]
 
     return {
         "status": "completed",
@@ -665,7 +1193,71 @@ def dispatch_host_jobs(
         "retried": retried,
         "failed": failed,
         "cancelled": cancelled,
+        "refilled": refilled,
     }
+
+
+def run_automatic_inference_tick(db: Session, *, now: datetime | None = None) -> dict[str, Any]:
+    """Bounded worker tick: refill automatic queues and drain due jobs across all active hosts."""
+    current_time = now or _utcnow()
+    refill_res = refill_automatic_queues(db, now=current_time)
+    hosts = list(db.scalars(
+        select(InferenceHost)
+        .where(InferenceHost.enabled.is_(True), InferenceHost.paused.is_(False))
+        .order_by(InferenceHost.created_at.asc(), InferenceHost.id.asc())
+    ).all())
+    dispatched_total = 0
+    completed_total = 0
+    failed_total = 0
+    retried_total = 0
+    cancelled_total = 0
+    for host in hosts:
+        if host.schedule_mode == "manual":
+            continue
+        res = dispatch_host_jobs(db, host.id, now=current_time, manual=False)
+        dispatched_total += int(res.get("dispatched", 0))
+        completed_total += int(res.get("completed", 0))
+        failed_total += int(res.get("failed", 0))
+        retried_total += int(res.get("retried", 0))
+        cancelled_total += int(res.get("cancelled", 0))
+    return {
+        "refilled": refill_res["enqueued"],
+        "dispatched": dispatched_total,
+        "completed": completed_total,
+        "retried": retried_total,
+        "failed": failed_total,
+        "cancelled": cancelled_total,
+    }
+
+
+def retry_inference_job(db: Session, job_id: str) -> dict[str, Any]:
+    """Explicit operator retry for a failed or cancelled inference job."""
+    job = db.get(InferenceJob, job_id)
+    if job is None:
+        raise ReviewConflictError("Inference job not found", 404)
+    if job.status not in {"failed", "cancelled"}:
+        raise ReviewConflictError("Only failed or cancelled inference jobs can be retried", 409)
+    host = db.get(InferenceHost, job.host_id)
+    asset = db.get(Asset, job.asset_id)
+    if host is None or not host.enabled:
+        raise ReviewConflictError("Inference host is missing or disabled", 409)
+    if asset is None or not _asset_inference_allowed(db, asset):
+        raise ReviewConflictError("Asset is unavailable or ineligible for inference", 409)
+    pol = get_library_ai_policy_record(db, asset.library_id)
+    if not pol["allow_inference"]:
+        raise ReviewConflictError("AI analysis is disabled for this library", 409)
+    now_str = _iso()
+    job.status = "queued"
+    job.attempts = 0
+    job.next_retry_at = None
+    job.lease_owner = None
+    job.lease_expires_at = None
+    job.policy_revision = int(pol["policy_revision"])
+    job.source_revision = asset.content_fingerprint or ""
+    job.last_error = None
+    job.updated_at = now_str
+    db.commit()
+    return {"id": job.id, "status": job.status, "host_id": job.host_id, "asset_id": job.asset_id}
 
 
 def _publish_vector(
@@ -786,7 +1378,14 @@ def _store_observation(
     return obs
 
 
-def review_ai_suggestion(db: Session, suggestion_id: str, reviewer_id: str, decision: str) -> dict[str, Any]:
+def review_ai_suggestion(
+    db: Session,
+    suggestion_id: str,
+    reviewer_id: str,
+    decision: str,
+    *,
+    override_value: Any | None = None,
+) -> dict[str, Any]:
     if decision not in {"approved", "rejected"}:
         raise ReviewConflictError("Decision must be approved or rejected", 422)
     sug = db.get(AiSuggestion, suggestion_id)
@@ -807,7 +1406,7 @@ def review_ai_suggestion(db: Session, suggestion_id: str, reviewer_id: str, deci
 
     if decision == "approved":
         overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
-        value = json.loads(sug.proposed_value_json)
+        value = override_value if override_value is not None else json.loads(sug.proposed_value_json)
         if sug.field_name == "description":
             if "description" in overrides:
                 raise ReviewConflictError("Description was manually edited and is protected from AI overwrite", 409)

@@ -55,17 +55,30 @@ class InferenceHost(CatalogBase):
     max_retries: Mapped[int] = mapped_column(Integer, default=2)
     rate_limit_rpm: Mapped[int] = mapped_column(Integer, default=60)
     last_probe_json: Mapped[str | None] = mapped_column(Text)
+    last_probe_at: Mapped[str | None] = mapped_column(String(40))
+    capabilities_json: Mapped[str] = mapped_column(Text, default="{}")
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str] = mapped_column(String(40))
     updated_at: Mapped[str] = mapped_column(String(40))
+
+
+DEFAULT_AI_INPUT_SCOPE_JSON = (
+    '{"metadata":true,"derivatives":true,"team_notes":false,"private_notes":false,"originals":false}'
+)
 
 
 class AiLibraryPolicy(CatalogBase):
     __tablename__ = "ai_library_policies"
 
     library_id: Mapped[str] = mapped_column(ForeignKey(Library.id, ondelete="CASCADE"), primary_key=True)
-    allow_inference: Mapped[bool] = mapped_column(Boolean, default=True)
+    allow_inference: Mapped[bool] = mapped_column(Boolean, default=False)
     allow_unreviewed_retrieval: Mapped[bool] = mapped_column(Boolean, default=False)
+    processing_mode: Mapped[str] = mapped_column(String(16), default="off")
+    policy_revision: Mapped[int] = mapped_column(Integer, default=1)
+    input_scope_json: Mapped[str] = mapped_column(Text, default=DEFAULT_AI_INPUT_SCOPE_JSON)
+    allow_query_embedding: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_refill_asset_path: Mapped[str | None] = mapped_column(String(1024))
     updated_at: Mapped[str] = mapped_column(String(40))
 
 
@@ -172,6 +185,7 @@ class InferenceJob(CatalogBase):
             "model_revision", "prompt_revision", name="uq_inference_job_key",
         ),
         Index("ix_inference_jobs_host_status", "host_id", "status", "created_at"),
+        Index("ix_inference_jobs_due", "host_id", "status", "next_retry_at", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -188,6 +202,9 @@ class InferenceJob(CatalogBase):
     trigger_mode: Mapped[str] = mapped_column(String(16), default="immediate")
     lease_owner: Mapped[str | None] = mapped_column(String(64))
     lease_expires_at: Mapped[str | None] = mapped_column(String(40))
+    next_retry_at: Mapped[str | None] = mapped_column(String(40))
+    policy_revision: Mapped[int] = mapped_column(Integer, default=1)
+    source_revision: Mapped[str] = mapped_column(String(128), default="")
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str] = mapped_column(String(40))
     updated_at: Mapped[str] = mapped_column(String(40))

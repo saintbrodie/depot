@@ -341,11 +341,34 @@ def test_m74_outbound_payload_privacy_photo_isolation_and_review_protection(app_
         enqueue_inference_for_library(db, lib_id, host_id=host["id"])
         dispatch_host_jobs(db, host["id"], max_batch=5)
 
-    joined = json.dumps(captured_payloads)
-    assert "SECRET_PRIVATE_NOTE" not in joined
-    assert "SECRET_ADMIN_NOTE" not in joined
-    assert str(root) not in joined
-    assert "PUBLIC_TEAM_TIP" in joined
+    # Phase 5 default input_scope excludes team_notes, private_notes, admin_notes, and root path
+    joined_default = json.dumps(captured_payloads)
+    assert "SECRET_PRIVATE_NOTE" not in joined_default
+    assert "SECRET_ADMIN_NOTE" not in joined_default
+    assert "PUBLIC_TEAM_TIP" not in joined_default
+    assert str(root) not in joined_default
+
+    # Payload preview shows exact fields without sending outbound requests
+    preview = client.get(f"/api/ai/libraries/{lib_id}/payload-preview").json()
+    assert preview["input_scope"]["team_notes"] is False
+    assert "team_notes" in preview["excluded_fields"]
+    assert "private_notes" in preview["excluded_fields"]
+    assert "originals" in preview["excluded_fields"]
+
+    # Opting into team_notes includes team notes while still excluding private/admin notes and root
+    assert client.patch(
+        f"/api/ai/libraries/{lib_id}/policy",
+        json={"input_scope": {"team_notes": True}},
+    ).status_code == 200
+    captured_payloads.clear()
+    with factory() as db:
+        enqueue_inference_for_library(db, lib_id, host_id=host["id"], operations=["text_embed"])
+        dispatch_host_jobs(db, host["id"], max_batch=5)
+    joined_optin = json.dumps(captured_payloads)
+    assert "SECRET_PRIVATE_NOTE" not in joined_optin
+    assert "SECRET_ADMIN_NOTE" not in joined_optin
+    assert str(root) not in joined_optin
+    assert "PUBLIC_TEAM_TIP" in joined_optin
 
     # Manual description edit protects against AI suggestion overwrite (409).
     assert client.patch(f"/api/assets/{asset_id}", json={"description": "Human authored"}).status_code == 200
@@ -468,3 +491,214 @@ def test_m77_natural_language_similarity_and_exact_duplicate_hashing(app_client,
         db.commit()
     _login(client, "artist")
     assert client.get("/api/ai/duplicates").json()["total_groups"] == 0
+
+
+def test_phase5_automatic_refill_retry_backoff_stale_rejection_bad_output_and_revocation(app_client, tmp_path):
+    """Phase 5 Gate: depth=3, slot=1, >3 items (6 items) proving refill, 30s/120s backoff,
+    stale-source rejection, bad output recovery, capability probe, zero sends after disable, and zero lost approvals."""
+    from app.services.inference import refill_automatic_queues, run_automatic_inference_tick
+
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "AutoPilotLib"
+    root.mkdir()
+    names = [f"Clip_{i:02d}.png" for i in range(1, 7)]
+    for name in names:
+        Image.new("RGB", (32, 32), (80, 100, 140)).save(root / name)
+
+    # Absent library policy defaults strictly to Off (allow_inference=False)
+    lib_id = _create_lib(client, root, allow_inference=False)
+    pol0 = client.get(f"/api/ai/libraries/{lib_id}/policy").json()
+    assert pol0["processing_mode"] == "off" and pol0["allow_inference"] is False
+
+    with factory() as db:
+        assert scan_library(db, lib_id, compute_dir_sizes=False)["status"] == "completed"
+        assets = list(db.scalars(
+            select(Asset).where(Asset.library_id == lib_id).order_by(Asset.relative_path.asc())
+        ).all())
+        assert len(assets) == 6
+        asset_ids = [a.id for a in assets]
+
+    # Host configured with depth=3, max_active_jobs=1, window 08:00-18:00 UTC
+    host = _create_host(
+        client,
+        name="Bounded Loopback Stub",
+        provider="ollama",
+        endpoint_url="http://127.0.0.1:11434",
+        enabled_operations=["text_embed", "vision"],
+        models={"text_embed": "emb-p5", "vision": "vis-p5"},
+        max_active_jobs=1,
+        max_queue_depth=3,
+        max_retries=2,
+        schedule_mode="scheduled",
+        window_start_hour=8,
+        window_end_hour=18,
+    )
+
+    state = {
+        "sent": [],
+        "fail_once_titles": {"Clip_02"},
+        "bad_output_titles": {"Clip_03"},
+        "mutate_midflight_id": asset_ids[3],  # Clip_04 changes mid-flight!
+        "mutated_once": False,
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "emb-p5"}, {"name": "vis-p5"}]})
+        body = json.loads(request.content)
+        state["sent"].append((request.url.path, body))
+        if request.url.path == "/api/embed":
+            txt = str(body.get("input", ""))
+            if txt == "depot capability probe":
+                return httpx.Response(200, json={"embeddings": [[0.1, 0.2, 0.3, 0.4]]})
+            if "Clip_02" in txt and "Clip_02" in state["fail_once_titles"]:
+                state["fail_once_titles"].remove("Clip_02")
+                return httpx.Response(503)
+            if "Clip_03" in txt and "Clip_03" in state["bad_output_titles"]:
+                return httpx.Response(200, json={"embeddings": [["not-a-number"]]})
+            if "Clip_04" in txt and not state["mutated_once"]:
+                state["mutated_once"] = True
+                # Mutate source revision mid-flight before publication!
+                with factory() as mdb:
+                    a4 = mdb.get(Asset, state["mutate_midflight_id"])
+                    a4.content_fingerprint = "changed-midflight-rev"
+                    mdb.commit()
+            return httpx.Response(200, json={"embeddings": [[0.5, 0.4, 0.3, 0.2]]})
+        if request.url.path == "/api/generate":
+            return httpx.Response(200, json={"response": json.dumps({
+                "short_description": "Verified atmospheric studio clip",
+                "candidate_tags": ["atmospheric"],
+                "confidence": 0.88,
+            })})
+        return httpx.Response(404)
+
+    set_inference_transport_for_tests(_make_mock_transport(_handler))
+
+    # Real capability probe verifies both mapped operations
+    probe = client.post(f"/api/ai/hosts/{host['id']}/probe").json()
+    assert probe["reachable"] is True
+    assert probe["capabilities"]["text_embed"]["supported"] is True
+    assert probe["capabilities"]["text_embed"]["dimensions"] == 4
+    assert probe["capabilities"]["vision"]["supported"] is True
+
+    # While policy is OFF -> automatic tick sends ZERO requests
+    state["sent"].clear()
+    t0 = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+    with factory() as db:
+        tick0 = run_automatic_inference_tick(db, now=t0)
+        assert tick0["dispatched"] == 0 and tick0["refilled"] == 0
+    assert len(state["sent"]) == 0
+
+    # Switch host to text_embed only for crisp depth=3, slot=1, 6-item refill accounting
+    assert client.patch(
+        f"/api/ai/hosts/{host['id']}",
+        json={"enabled_operations": ["text_embed"], "models": {"text_embed": "emb-p5"}},
+    ).status_code == 200
+
+    # Enable automatic processing mode on library
+    pol1 = client.patch(
+        f"/api/ai/libraries/{lib_id}/policy",
+        json={"processing_mode": "automatic"},
+    ).json()
+    assert pol1["processing_mode"] == "automatic" and pol1["allow_inference"] is True
+
+    # Outside host window (06:00 UTC): refill caps strictly at depth=3, ZERO dispatches!
+    early = datetime(2026, 12, 25, 6, 0, tzinfo=timezone.utc)
+    with factory() as db:
+        r_early = run_automatic_inference_tick(db, now=early)
+        assert r_early["refilled"] == 3 and r_early["dispatched"] == 0
+        queued_now = db.scalars(select(InferenceJob).where(InferenceJob.status == "queued")).all()
+        assert len(queued_now) == 3
+
+    # Inside window (10:00 UTC): slot=1 drains Clip_01 -> auto-refills Clip_04 (still depth<=3)
+    with factory() as db:
+        r1 = run_automatic_inference_tick(db, now=t0)
+        assert r1["dispatched"] == 1 and r1["completed"] == 1
+        assert db.scalar(select(CatalogVector.id).where(CatalogVector.asset_id == asset_ids[0], CatalogVector.is_active.is_(True))) is not None
+
+    # Next tick (10:00:05): Clip_02 hits transient 503 -> scheduled for 30s retry backoff!
+    with factory() as db:
+        r2 = run_automatic_inference_tick(db, now=t0 + timedelta(seconds=5))
+        assert r2["retried"] == 1
+        j2 = db.scalar(select(InferenceJob).where(InferenceJob.asset_id == asset_ids[1]))
+        assert j2.status == "queued" and j2.next_retry_at is not None
+
+    # 10s later (before 30s backoff expires): Clip_02 is skipped (not due yet), Clip_03 runs and returns bad output -> fails cleanly WITHOUT blocking!
+    with factory() as db:
+        r3 = run_automatic_inference_tick(db, now=t0 + timedelta(seconds=15))
+        assert r3["failed"] == 1
+        j3 = db.scalar(select(InferenceJob).where(InferenceJob.asset_id == asset_ids[2]))
+        assert j3.status == "failed"
+
+    # Next tick (10:00:20): Clip_04 mutates mid-flight -> stale-source rejected BEFORE publication (zero vector written, cancelled)!
+    with factory() as db:
+        r4 = run_automatic_inference_tick(db, now=t0 + timedelta(seconds=20))
+        assert r4["cancelled"] >= 1
+        assert db.scalar(select(CatalogVector.id).where(CatalogVector.asset_id == asset_ids[3])) is None
+
+    # 40s after Clip_02's 503 (past 30s backoff): Clip_02 retries and succeeds!
+    with factory() as db:
+        r5 = run_automatic_inference_tick(db, now=t0 + timedelta(seconds=45))
+        assert r5["completed"] == 1
+        assert db.scalar(select(CatalogVector.id).where(CatalogVector.asset_id == asset_ids[1], CatalogVector.is_active.is_(True))) is not None
+
+    # Drain remaining items (Clip_05, Clip_06, refreshed Clip_04) automatically via refill!
+    for step in range(1, 8):
+        with factory() as db:
+            run_automatic_inference_tick(db, now=t0 + timedelta(seconds=50 + step * 5))
+
+    with factory() as db:
+        completed_assets = set(db.scalars(
+            select(CatalogVector.asset_id).where(CatalogVector.is_active.is_(True))
+        ).all())
+        # Clip_01, Clip_02, Clip_04 (re-enqueued with new revision), Clip_05, Clip_06 all completed; Clip_03 failed on bad output
+        assert {asset_ids[0], asset_ids[1], asset_ids[4], asset_ids[5]}.issubset(completed_assets)
+        assert asset_ids[2] not in completed_assets
+
+    # Fix Clip_03 stub and verify operator explicit retry endpoint recovers terminal failure!
+    state["bad_output_titles"].clear()
+    jobs_failed = client.get("/api/ai/jobs", params={"status": "failed"}).json()["items"]
+    assert any(j["asset_id"] == asset_ids[2] for j in jobs_failed)
+    j3_id = next(j["id"] for j in jobs_failed if j["asset_id"] == asset_ids[2])
+    assert client.post(f"/api/ai/jobs/{j3_id}/retry").status_code == 200
+    with factory() as db:
+        run_automatic_inference_tick(db, now=t0 + timedelta(minutes=5))
+        assert db.scalar(select(CatalogVector.id).where(CatalogVector.asset_id == asset_ids[2], CatalogVector.is_active.is_(True))) is not None
+
+    # Coverage endpoint reflects full active text vector coverage
+    cov = client.get("/api/ai/coverage").json()["items"]
+    lib_cov = next(c for c in cov if c["library_id"] == lib_id)
+    assert lib_cov["total_assets"] == 6 and lib_cov["text_vector_assets"] == 6
+
+    # Approve a vision suggestion with human edit -> disable AI -> verify ZERO new sends, derived ranks off, AND approval preserved!
+    assert client.patch(
+        f"/api/ai/hosts/{host['id']}",
+        json={"enabled_operations": ["vision"], "models": {"vision": "vis-p5"}},
+    ).status_code == 200
+    with factory() as db:
+        enqueue_inference_for_library(db, lib_id, host_id=host["id"], operations=["vision"])
+        dispatch_host_jobs(db, host["id"], now=t0 + timedelta(minutes=6), max_batch=1)
+    sugs = client.get("/api/ai/suggestions").json()["items"]
+    desc_sug = next(s for s in sugs if s["field_name"] == "description")
+    reviewed = client.post(
+        f"/api/ai/suggestions/{desc_sug['id']}/review",
+        json={"decision": "approved", "override_value": "Human-reviewed storm clip"},
+    )
+    assert reviewed.status_code == 200
+
+    # Turn library AI OFF -> cancels remaining queued vision jobs, zero further sends, hybrid falls back to keyword, approval intact!
+    pol_off = client.patch(f"/api/ai/libraries/{lib_id}/policy", json={"processing_mode": "off"}).json()
+    assert pol_off["processing_mode"] == "off" and pol_off["allow_inference"] is False
+    state["sent"].clear()
+    with factory() as db:
+        run_automatic_inference_tick(db, now=t0 + timedelta(minutes=7))
+        assert db.scalar(select(InferenceJob.id).where(InferenceJob.status == "queued")) is None
+    assert len(state["sent"]) == 0
+
+    # Hybrid search falls back cleanly to keyword without calling host, and human-reviewed description still matches!
+    hyb_off = client.get("/api/assets", params={"q": "Human-reviewed storm", "mode": "hybrid", "library_id": lib_id}).json()
+    assert hyb_off["search_mode_actual"] == "keyword"
+    assert hyb_off["fallback_reason"] == "inference_disabled_for_scope"
+    assert hyb_off["total"] == 1
+    assert len(state["sent"]) == 0
