@@ -282,7 +282,8 @@ class JobWorker:
                                     "recent_items": list(reversed(recent_enriched)),
                                 })
                                 _progress(idx, total, f"Enriching {idx:,}/{total:,} — {title_short}")
-                                is_vig = asset.relative_path.replace("\\", "/").lower().startswith("vigilante/")
+                                rel_parts = [p for p in asset.relative_path.replace("\\", "/").casefold().split("/") if p]
+                                is_vig = "vigilante" in rel_parts[:2]
                                 if is_vig and not asset.links:
                                     if lib:
                                         enrich_from_zip_archive(db, asset, lib)

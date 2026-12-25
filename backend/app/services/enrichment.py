@@ -998,6 +998,12 @@ def enrich_vigilante_from_wikipedia(
     return {"matched": False}
 
 
+def _has_leading_segment(relative_path: str, segment: str) -> bool:
+    """Match a top-level or delegated-subtree category segment (e.g. 'Vigilante/...' or 'Unreal/Vigilante/...')."""
+    parts = [p for p in relative_path.replace("\\", "/").casefold().split("/") if p]
+    return segment.casefold() in parts[:2]
+
+
 def enrich_vigilante_and_local_heuristics(db: Session, asset: Asset) -> dict[str, Any]:
     """Attach structured publisher, description, and tags from known studio naming patterns."""
     overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
@@ -1010,7 +1016,7 @@ def enrich_vigilante_and_local_heuristics(db: Session, asset: Asset) -> dict[str
         tags.append(asset.subcategory)
 
     # Vigilante military vehicle pack pattern: CL_West_AA_Avenger_v2.0.1.zip
-    if low_rel.startswith("vigilante/"):
+    if _has_leading_segment(rel, "vigilante"):
         if "publisher" not in overrides and not asset.publisher:
             asset.publisher = "Vigilante"
         tags.extend(["Vigilante", "Military"])
@@ -1030,7 +1036,7 @@ def enrich_vigilante_and_local_heuristics(db: Session, asset: Asset) -> dict[str
             elif "East" in rel:
                 tags.append("East")
 
-    elif low_rel.startswith("polygon/"):
+    elif _has_leading_segment(rel, "polygon"):
         if "publisher" not in overrides and not asset.publisher:
             asset.publisher = "Synty Studios"
         tags.extend(["POLYGON", "Synty", "Low Poly"])
@@ -1064,8 +1070,9 @@ def enrich_vigilante_and_local_heuristics(db: Session, asset: Asset) -> dict[str
         ("realistic", "Realistic"),
         ("stylized", "Stylized"),
     ]
+    leading_folders = " ".join(low_rel.split("/")[:2])
     for kw, label in keyword_tags:
-        if re.search(rf"\b{re.escape(kw)}\b", low_title) or (kw in low_rel.split("/")[0].lower()):
+        if re.search(rf"\b{re.escape(kw)}\b", low_title) or (kw in leading_folders):
             tags.append(label)
 
     if asset.category and asset.category.name not in ("Miscellaneous",):
@@ -1194,12 +1201,14 @@ def enrich_asset_sync(
 
     item = db.get(CatalogItem, asset.id)
     lib = db.get(Library, asset.library_id)
+    is_unreal_item = item is not None and item.handler_id == "unreal"
     if (
         (item is not None and (
             item.handler_id in {"photography", "automatic"}
             or item.kind in {"photo", "photo_sidecar", "camera_original"}
         ))
-        or (lib is not None and lib.library_type in {"photography", "automatic"})
+        or (lib is not None and lib.library_type == "photography")
+        or (lib is not None and lib.library_type == "automatic" and not is_unreal_item)
     ):
         return {"status": "local_only", "skipped_remote": True}
     if lib:
@@ -1299,7 +1308,7 @@ def enrich_asset_sync(
 
         # 3. High-confidence Fab search fallback for unlinked non-Vigilante assets
         #    or blocked legacy UE Marketplace listings (never bypasses Cloudflare!)
-        is_vigilante = asset.relative_path.replace("\\", "/").lower().startswith("vigilante/")
+        is_vigilante = _has_leading_segment(asset.relative_path, "vigilante")
         if not enriched_any and allow_fab_search_fallback and not is_vigilante:
             matched_uid = _search_fab_for_asset(client, asset, min_interval=max(interval, 0.4))
             if matched_uid:

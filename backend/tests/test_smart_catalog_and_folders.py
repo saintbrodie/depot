@@ -502,3 +502,76 @@ def test_rescan_refreshes_categories_prunes_superseded_children_and_serves_safe_
         db.commit()
     assert client.get(f"/api/media/stream/{wav_id}", headers=headers).status_code == 404
 
+
+def test_unreal_assets_inside_automatic_library_enrich_while_non_unreal_stay_local_only(app_client, tmp_path: Path):
+    import zipfile
+    import httpx
+    from app.services.enrichment import enrich_asset_sync
+
+    _client, factory, _ = app_client
+    root = tmp_path / "auto_with_unreal"
+
+    # Delegated Unreal pack with Fab link
+    ue_pack = root / "Unreal" / "Animations" / "Dragon IK Plugin 5.4"
+    ue_pack.mkdir(parents=True)
+    with zipfile.ZipFile(ue_pack / "DragonIK_5.4.zip", "w") as zf:
+        zf.writestr("DragonIK/Content/Anim.uasset", b"\xc1\x83\x2a\x9e" + b"\x00" * 32)
+    (ue_pack / "Dragon IK _ Fab.url").write_text(
+        "[InternetShortcut]\nURL=https://www.fab.com/listings/950a94a9-b25d-4bad-a108-ba190ac91387\n",
+        encoding="utf-8",
+    )
+    # Delegated Unreal Vigilante pack
+    vig_dir = root / "Unreal" / "Vigilante"
+    vig_dir.mkdir(parents=True)
+    with zipfile.ZipFile(vig_dir / "CL_West_AA_Avenger_v2.0.1.zip", "w") as zf:
+        zf.writestr("Avenger/Content/Mesh.uasset", b"\xc1\x83\x2a\x9e" + b"\x00" * 32)
+    # Non-Unreal asset in same Automatic library -> must stay local_only
+    _write_png(root / "Icons" / "logo.png")
+
+    with factory() as db:
+        lib = Library(name="MixedAuto", library_type="automatic", root_path=str(root))
+        db.add(lib)
+        db.commit()
+        db.refresh(lib)
+        lib_id = lib.id
+
+    with factory() as db:
+        assert scan_library(db, lib_id, compute_dir_sizes=False)["status"] == "completed"
+        dragon = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Unreal/Animations/Dragon IK Plugin 5.4"))
+        avenger = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Unreal/Vigilante/CL_West_AA_Avenger_v2.0.1.zip"))
+        logo = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/logo.png"))
+        assert dragon is not None and avenger is not None and logo is not None
+
+        def _mock_fab(request: httpx.Request) -> httpx.Response:
+            if "fab.com/i/listings/950a94a9-b25d-4bad-a108-ba190ac91387" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "title": "Dragon IK - Universal IK",
+                        "description": "<p>Full body IK solver for Unreal Engine.</p>",
+                        "user": {"sellerName": "Eternal Temple"},
+                        "tags": [{"name": "IK"}, {"name": "Animation"}],
+                    },
+                )
+            return httpx.Response(404)
+
+        with httpx.Client(transport=httpx.MockTransport(_mock_fab)) as mock_http:
+            res_dragon = enrich_asset_sync(db, dragon.id, client=mock_http, rate_limit_sec=0.0)
+            res_avenger = enrich_asset_sync(db, avenger.id, client=mock_http, allow_fab_search_fallback=False, rate_limit_sec=0.0)
+            res_logo = enrich_asset_sync(db, logo.id, client=mock_http, rate_limit_sec=0.0)
+
+        assert res_dragon["status"] == "enriched"
+        db.refresh(dragon)
+        assert dragon.enrichment_status == "enriched"
+        assert dragon.publisher == "Eternal Temple"
+        assert "IK solver" in dragon.description
+
+        db.refresh(avenger)
+        assert avenger.publisher == "Vigilante"
+        assert "Avenger" in avenger.description
+        assert res_avenger["status"] in ("local_only", "local_enriched")
+
+        # Non-Unreal automatic asset MUST remain strictly local_only
+        assert res_logo == {"status": "local_only", "skipped_remote": True}
+
+
