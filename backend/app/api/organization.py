@@ -26,7 +26,6 @@ from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
-from app.models.photography import PhotoCollection, PhotoFavorite
 from app.models.taxonomy import (
     AssetNote,
     AssetTag,
@@ -38,6 +37,7 @@ from app.models.taxonomy import (
 )
 from app.models.universal import SmartCollection
 from app.models.user import User
+from app.services.catalog import resolve_item_id_for_asset
 from app.services.catalog_access import Operation, asset_access
 from app.services.descriptors import slugify
 from app.services.photo_groups import photo_membership
@@ -205,8 +205,10 @@ def list_collections(user: User = Depends(require_search), db: Session = Depends
         ) or 0
         membership = photo_membership(user.id).subquery()
         cnt += db.scalar(
-            select(func.count(PhotoCollection.group_id)).where(
-                PhotoCollection.collection_id == c.id, PhotoCollection.group_id.in_(select(membership.c.group_id)),
+            select(func.count(CollectionAsset.id)).where(
+                CollectionAsset.collection_id == c.id,
+                CollectionAsset.asset_id.is_(None),
+                CollectionAsset.item_id.in_(select(membership.c.group_id)),
             )
         ) or 0
         items.append(
@@ -279,9 +281,11 @@ def get_collection(
     items = serialize_visible_assets(db, assets, user, request, favorite_ids=favs)
     membership = photo_membership(user.id).subquery()
     group_ids = db.scalars(
-        select(PhotoCollection.group_id).where(
-            PhotoCollection.collection_id == col.id, PhotoCollection.group_id.in_(select(membership.c.group_id)),
-        ).order_by(PhotoCollection.group_id),
+        select(CollectionAsset.item_id).where(
+            CollectionAsset.collection_id == col.id,
+            CollectionAsset.asset_id.is_(None),
+            CollectionAsset.item_id.in_(select(membership.c.group_id)),
+        ).order_by(CollectionAsset.item_id),
     ).all()
     items.extend(_photo_cards(db, group_ids, user, request))
     return {
@@ -325,13 +329,14 @@ def add_asset_to_collection(
     if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
     require_asset(db, body.asset_id, user)
+    item_id = resolve_item_id_for_asset(db, body.asset_id) or body.asset_id
     existing = db.scalar(
         select(CollectionAsset).where(
-            CollectionAsset.collection_id == col.id, CollectionAsset.asset_id == body.asset_id
+            CollectionAsset.collection_id == col.id, CollectionAsset.item_id == item_id
         )
     )
     if existing is None:
-        db.add(CollectionAsset(collection_id=col.id, asset_id=body.asset_id, added_by=user.id))
+        db.add(CollectionAsset(collection_id=col.id, item_id=item_id, asset_id=body.asset_id, added_by=user.id))
         db.commit()
     return {"status": "added"}
 
@@ -349,9 +354,11 @@ def remove_asset_from_collection(
     if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
     require_asset(db, asset_id, user)
+    item_id = resolve_item_id_for_asset(db, asset_id) or asset_id
     existing = db.scalar(
         select(CollectionAsset).where(
-            CollectionAsset.collection_id == col.id, CollectionAsset.asset_id == asset_id
+            CollectionAsset.collection_id == col.id,
+            or_(CollectionAsset.item_id == item_id, CollectionAsset.asset_id == asset_id),
         )
     )
     if existing:
@@ -388,8 +395,10 @@ def list_favorites(
     items = serialize_visible_assets(db, assets, user, request, favorite_ids=favs)
     if group_photos:
         membership = photo_membership(user.id).subquery()
-        ids = list(db.scalars(select(PhotoFavorite.group_id).where(
-            PhotoFavorite.user_id == user.id, PhotoFavorite.group_id.in_(select(membership.c.group_id)),
+        ids = list(db.scalars(select(Favorite.item_id).where(
+            Favorite.user_id == user.id,
+            Favorite.asset_id.is_(None),
+            Favorite.item_id.in_(select(membership.c.group_id)),
         )))
         items.extend(_photo_cards(db, ids, user, request))
     return {"items": items}
@@ -402,14 +411,15 @@ def toggle_favorite(
     db: Session = Depends(get_db),
 ):
     require_asset(db, asset_id, user)
+    item_id = resolve_item_id_for_asset(db, asset_id) or asset_id
     existing = db.scalar(
-        select(Favorite).where(Favorite.user_id == user.id, Favorite.asset_id == asset_id)
+        select(Favorite).where(Favorite.user_id == user.id, Favorite.item_id == item_id)
     )
     if existing:
         db.delete(existing)
         db.commit()
         return {"is_favorite": False}
-    db.add(Favorite(user_id=user.id, asset_id=asset_id))
+    db.add(Favorite(user_id=user.id, item_id=item_id, asset_id=asset_id))
     db.commit()
     return {"is_favorite": True}
 
@@ -424,6 +434,7 @@ def add_tag_to_asset(
     db: Session = Depends(get_db),
 ):
     require_asset(db, asset_id, user)
+    item_id = resolve_item_id_for_asset(db, asset_id) or asset_id
     slug = slugify(body.name)
     tag = db.scalar(select(Tag).where(Tag.slug == slug))
     if tag is None:
@@ -431,10 +442,10 @@ def add_tag_to_asset(
         db.add(tag)
         db.flush()
     existing = db.scalar(
-        select(AssetTag).where(AssetTag.asset_id == asset_id, AssetTag.tag_id == tag.id)
+        select(AssetTag).where(AssetTag.item_id == item_id, AssetTag.tag_id == tag.id)
     )
     if existing is None:
-        db.add(AssetTag(asset_id=asset_id, tag_id=tag.id, added_by=user.id))
+        db.add(AssetTag(item_id=item_id, asset_id=asset_id, tag_id=tag.id, added_by=user.id))
         db.commit()
         sync_asset_fts(db, asset_id)
         db.commit()
@@ -449,8 +460,12 @@ def remove_tag_from_asset(
     db: Session = Depends(get_db),
 ):
     require_asset(db, asset_id, user)
+    item_id = resolve_item_id_for_asset(db, asset_id) or asset_id
     existing = db.scalar(
-        select(AssetTag).where(AssetTag.asset_id == asset_id, AssetTag.tag_id == tag_id)
+        select(AssetTag).where(
+            or_(AssetTag.item_id == item_id, AssetTag.asset_id == asset_id),
+            AssetTag.tag_id == tag_id,
+        )
     )
     if existing:
         db.delete(existing)
@@ -472,7 +487,9 @@ def create_note(
     require_asset(db, asset_id, user)
     if body.visibility == "admin" and user.role != "admin":
         raise HTTPException(status_code=403, detail="Only administrators can create admin-only notes")
+    item_id = resolve_item_id_for_asset(db, asset_id) or asset_id
     note = AssetNote(
+        item_id=item_id,
         asset_id=asset_id,
         user_id=user.id,
         content=body.content.strip(),
@@ -502,14 +519,26 @@ def delete_note(
     note = db.get(AssetNote, note_id)
     if note is None:
         raise HTTPException(status_code=404, detail="Note not found")
-    require_asset(db, note.asset_id, user)
+    if note.asset_id is not None:
+        require_asset(db, note.asset_id, user)
+    else:
+        from app.models.library import Library
+        from app.services.catalog import resolve_catalog_item
+        from app.services.catalog_access import library_access
+
+        item, _, _ = resolve_catalog_item(db, note.item_id)
+        if item is None or db.scalar(
+            select(Library.id).where(Library.id == item.library_id, library_access(Library.id, user.id))
+        ) is None:
+            raise HTTPException(status_code=404, detail="Note not found")
     if note.user_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
     aid = note.asset_id
     db.delete(note)
     db.commit()
-    sync_asset_fts(db, aid)
-    db.commit()
+    if aid is not None:
+        sync_asset_fts(db, aid)
+        db.commit()
     return {"status": "deleted"}
 
 

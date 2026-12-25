@@ -33,12 +33,18 @@ from app.database import get_db
 from app.models.asset import Asset
 from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence, CatalogRelationship, FolderDeliveryManifest
 from app.models.library import Library
-from app.models.photography import PhotoCollection, PhotoTag
-from app.models.taxonomy import AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
+from app.models.taxonomy import AssetNote, AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
 from app.models.universal import BulkChangeBatch
 from app.models.user import User
 from app.services.agent_context import DEFAULT_LIMIT, DEFAULT_MAX_BYTES, MAX_LIMIT, MAX_MAX_BYTES, MIN_MAX_BYTES, build_agent_context
 from app.services.archives import get_or_build_manifest
+from app.services.catalog import (
+    apply_group_decision,
+    build_product_detail,
+    resolve_catalog_item,
+    resolve_item_id_for_asset,
+    undo_catalog_decision,
+)
 from app.services.catalog_access import (
     Operation, asset_access, check_download_eligibility, intact_container_allowed,
     occurrence_access, relationship_access, token_operations, visible_asset,
@@ -52,6 +58,7 @@ from app.services.search import search_assets, search_components, sync_asset_fts
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 search_router = APIRouter(prefix="/api/search", tags=["search"])
+items_router = APIRouter(prefix="/api/items", tags=["items"])
 
 
 class AgentContextRequest(BaseModel):
@@ -820,11 +827,12 @@ def bulk_action(
             if tag is None:
                 continue
             for aid in asset_ids:
+                item_id = resolve_item_id_for_asset(db, aid) or aid
                 existing = db.scalar(
-                    select(AssetTag).where(AssetTag.asset_id == aid, AssetTag.tag_id == tag.id)
+                    select(AssetTag).where(AssetTag.item_id == item_id, AssetTag.tag_id == tag.id)
                 )
                 if body.action == "add_tags" and existing is None:
-                    db.add(AssetTag(asset_id=aid, tag_id=tag.id, added_by=user.id))
+                    db.add(AssetTag(item_id=item_id, asset_id=aid, tag_id=tag.id, added_by=user.id))
                     added_asset_tags.append([aid, tag.id])
                     affected += 1
                 elif body.action == "remove_tags" and existing is not None:
@@ -832,9 +840,9 @@ def bulk_action(
                     removed_asset_tags.append([aid, tag.id])
                     affected += 1
             for group_id in group_ids:
-                shared = db.get(PhotoTag, (group_id, tag.id))
+                shared = db.scalar(select(AssetTag).where(AssetTag.item_id == group_id, AssetTag.tag_id == tag.id))
                 if body.action == "add_tags" and shared is None:
-                    db.add(PhotoTag(group_id=group_id, tag_id=tag.id))
+                    db.add(AssetTag(item_id=group_id, asset_id=None, tag_id=tag.id, added_by=user.id, provenance="photo_group"))
                     added_photo_tags.append([group_id, tag.id])
                     affected += 1
                 elif body.action == "remove_tags" and shared is not None:
@@ -855,18 +863,26 @@ def bulk_action(
         added_col_assets: list[list[str]] = []
         added_col_photos: list[list[str]] = []
         for aid in asset_ids:
+            item_id = resolve_item_id_for_asset(db, aid) or aid
             exists = db.scalar(
                 select(CollectionAsset).where(
-                    CollectionAsset.collection_id == col.id, CollectionAsset.asset_id == aid
+                    CollectionAsset.collection_id == col.id, CollectionAsset.item_id == item_id
                 )
             )
             if exists is None:
-                db.add(CollectionAsset(collection_id=col.id, asset_id=aid, added_by=user.id))
+                db.add(CollectionAsset(collection_id=col.id, item_id=item_id, asset_id=aid, added_by=user.id))
                 added_col_assets.append([col.id, aid])
                 affected += 1
         for group_id in group_ids:
-            if db.get(PhotoCollection, (group_id, col.id)) is None:
-                db.add(PhotoCollection(group_id=group_id, collection_id=col.id))
+            exists = db.scalar(
+                select(CollectionAsset).where(
+                    CollectionAsset.collection_id == col.id, CollectionAsset.item_id == group_id
+                )
+            )
+            if exists is None:
+                db.add(CollectionAsset(
+                    collection_id=col.id, item_id=group_id, asset_id=None, added_by=user.id, provenance="photo_group",
+                ))
                 added_col_photos.append([group_id, col.id])
                 affected += 1
         undo_snapshot.update({
@@ -982,7 +998,8 @@ def undo_bulk_action(
         for aid, tag_id in snapshot.get("added_asset_tags", []):
             if not _can_edit(aid):
                 continue
-            row = db.scalar(select(AssetTag).where(AssetTag.asset_id == aid, AssetTag.tag_id == tag_id))
+            item_id = resolve_item_id_for_asset(db, aid) or aid
+            row = db.scalar(select(AssetTag).where(AssetTag.item_id == item_id, AssetTag.tag_id == tag_id))
             if row is not None:
                 db.delete(row)
                 touched_assets.add(aid)
@@ -990,33 +1007,39 @@ def undo_bulk_action(
         for aid, tag_id in snapshot.get("removed_asset_tags", []):
             if not _can_edit(aid) or db.get(Tag, tag_id) is None:
                 continue
-            row = db.scalar(select(AssetTag).where(AssetTag.asset_id == aid, AssetTag.tag_id == tag_id))
+            item_id = resolve_item_id_for_asset(db, aid) or aid
+            row = db.scalar(select(AssetTag).where(AssetTag.item_id == item_id, AssetTag.tag_id == tag_id))
             if row is None:
-                db.add(AssetTag(asset_id=aid, tag_id=tag_id, added_by=user.id))
+                db.add(AssetTag(item_id=item_id, asset_id=aid, tag_id=tag_id, added_by=user.id))
                 touched_assets.add(aid)
                 restored += 1
         for gid, tag_id in snapshot.get("added_photo_tags", []):
-            row = db.get(PhotoTag, (gid, tag_id))
+            row = db.scalar(select(AssetTag).where(AssetTag.item_id == gid, AssetTag.tag_id == tag_id))
             if row is not None:
                 db.delete(row)
                 restored += 1
         for gid, tag_id in snapshot.get("removed_photo_tags", []):
-            if db.get(Tag, tag_id) is not None and db.get(PhotoTag, (gid, tag_id)) is None:
-                db.add(PhotoTag(group_id=gid, tag_id=tag_id))
+            if db.get(Tag, tag_id) is not None and db.scalar(
+                select(AssetTag).where(AssetTag.item_id == gid, AssetTag.tag_id == tag_id)
+            ) is None:
+                db.add(AssetTag(item_id=gid, asset_id=None, tag_id=tag_id, added_by=user.id, provenance="photo_group"))
                 restored += 1
 
     elif action == "add_to_collection":
         for col_id, aid in snapshot.get("added_collection_assets", []):
             if not _can_edit(aid):
                 continue
+            item_id = resolve_item_id_for_asset(db, aid) or aid
             row = db.scalar(
-                select(CollectionAsset).where(CollectionAsset.collection_id == col_id, CollectionAsset.asset_id == aid)
+                select(CollectionAsset).where(CollectionAsset.collection_id == col_id, CollectionAsset.item_id == item_id)
             )
             if row is not None:
                 db.delete(row)
                 restored += 1
         for gid, col_id in snapshot.get("added_collection_photos", []):
-            row = db.get(PhotoCollection, (gid, col_id))
+            row = db.scalar(
+                select(CollectionAsset).where(CollectionAsset.collection_id == col_id, CollectionAsset.item_id == gid)
+            )
             if row is not None:
                 db.delete(row)
                 restored += 1
@@ -1063,3 +1086,220 @@ def undo_bulk_action(
         ip_address=get_client_ip(request),
     )
     return {"status": "reverted", "batch_id": batch.id, "restored": restored}
+
+
+# ---- Phase 2B: Unified Item-Level Endpoints (Physical, Virtual Products, Groups) ----
+
+
+class ItemTagRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    color: str = "#64748b"
+
+
+class ItemNoteRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+    visibility: Literal["private", "team", "admin"] = "team"
+
+
+class GroupDecisionRequest(BaseModel):
+    action: Literal["keep_together", "show_separately", "ignore"]
+    reason: str = Field(default="", max_length=500)
+
+
+def _require_visible_item(db: Session, item_id: str, user: User):
+    item, asset, occ = resolve_catalog_item(db, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    if asset is not None:
+        if visible_asset(db, asset.id, user.id, Operation.SEARCH) is None:
+            raise HTTPException(status_code=404, detail="Item not found")
+    else:
+        from app.services.catalog_access import library_access
+
+        if db.scalar(select(Library.id).where(Library.id == item.library_id, library_access(Library.id, user.id))) is None:
+            raise HTTPException(status_code=404, detail="Item not found")
+    return item, asset, occ
+
+
+@items_router.get("/{item_id}")
+def get_item_detail(
+    item_id: str,
+    request: Request,
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    _require_visible_item(db, item_id, user)
+    detail = build_product_detail(
+        db,
+        item_id,
+        user,
+        show_previews=token_allows(request, Operation.PREVIEW),
+        show_download=token_allows(request, Operation.DOWNLOAD),
+        show_path=token_allows(request, Operation.DOWNLOAD) and request_token(request) is None,
+    )
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return detail
+
+
+@items_router.post("/{item_id}/favorite")
+def toggle_item_favorite(
+    item_id: str,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    item, asset, _ = _require_visible_item(db, item_id, user)
+    existing = db.scalar(
+        select(Favorite).where(Favorite.user_id == user.id, Favorite.item_id == item.id)
+    )
+    if existing is not None:
+        db.delete(existing)
+        db.commit()
+        return {"item_id": item.id, "is_favorite": False}
+    db.add(Favorite(
+        user_id=user.id,
+        item_id=item.id,
+        asset_id=asset.id if asset else None,
+        provenance="item" if asset is None else "legacy",
+    ))
+    db.commit()
+    return {"item_id": item.id, "is_favorite": True}
+
+
+@items_router.post("/{item_id}/tags")
+def add_item_tag(
+    item_id: str,
+    body: ItemTagRequest,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    item, asset, _ = _require_visible_item(db, item_id, user)
+    slug = slugify(body.name)
+    if not slug:
+        raise HTTPException(status_code=422, detail="Tag name is empty")
+    tag = db.scalar(select(Tag).where(Tag.slug == slug))
+    if tag is None:
+        tag = Tag(name=body.name.strip(), slug=slug, color=body.color)
+        db.add(tag)
+        db.flush()
+    existing = db.scalar(select(AssetTag).where(AssetTag.item_id == item.id, AssetTag.tag_id == tag.id))
+    if existing is None:
+        db.add(AssetTag(
+            item_id=item.id,
+            asset_id=asset.id if asset else None,
+            tag_id=tag.id,
+            added_by=user.id,
+            provenance="item" if asset is None else "legacy",
+        ))
+        db.commit()
+        if asset is not None:
+            sync_asset_fts(db, asset.id)
+            db.commit()
+    return {"id": tag.id, "name": tag.name, "slug": tag.slug, "color": tag.color}
+
+
+@items_router.delete("/{item_id}/tags/{tag_id}")
+def remove_item_tag(
+    item_id: str,
+    tag_id: str,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    item, asset, _ = _require_visible_item(db, item_id, user)
+    existing = db.scalar(select(AssetTag).where(AssetTag.item_id == item.id, AssetTag.tag_id == tag_id))
+    if existing is not None:
+        db.delete(existing)
+        db.commit()
+        if asset is not None:
+            sync_asset_fts(db, asset.id)
+            db.commit()
+    return {"status": "removed"}
+
+
+@items_router.post("/{item_id}/notes", status_code=201)
+def create_item_note(
+    item_id: str,
+    body: ItemNoteRequest,
+    user: User = Depends(require_non_guest),
+    db: Session = Depends(get_db),
+):
+    item, asset, _ = _require_visible_item(db, item_id, user)
+    if body.visibility == "admin" and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators can create admin-only notes")
+    note = AssetNote(
+        item_id=item.id,
+        asset_id=asset.id if asset else None,
+        user_id=user.id,
+        content=body.content.strip(),
+        visibility=body.visibility,
+    )
+    db.add(note)
+    db.commit()
+    db.refresh(note)
+    if asset is not None:
+        sync_asset_fts(db, asset.id)
+        db.commit()
+    return {
+        "id": note.id,
+        "item_id": item.id,
+        "content": note.content,
+        "visibility": note.visibility,
+        "author": user.display_name,
+        "user_id": user.id,
+        "created_at": note.created_at.isoformat() if note.created_at else None,
+    }
+
+
+@items_router.post("/{item_id}/decisions")
+def record_item_group_decision(
+    item_id: str,
+    body: GroupDecisionRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    item, _, _ = _require_visible_item(db, item_id, admin)
+    decision = apply_group_decision(
+        db,
+        item.id,
+        action=body.action,
+        actor_id=admin.id,
+        reason=body.reason,
+    )
+    db.commit()
+    log_audit(
+        db,
+        "catalog_group_decision",
+        "catalog_item",
+        item.id,
+        user=admin,
+        details={"decision_id": decision.id, "action": decision.action},
+        ip_address=get_client_ip(request),
+    )
+    return {"decision_id": decision.id, "item_id": item.id, "action": decision.action}
+
+
+@items_router.post("/{item_id}/decisions/{decision_id}/undo")
+def undo_item_group_decision(
+    item_id: str,
+    decision_id: str,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    item, _, _ = _require_visible_item(db, item_id, admin)
+    try:
+        undone = undo_catalog_decision(db, decision_id, actor_id=admin.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    db.commit()
+    log_audit(
+        db,
+        "catalog_group_decision_undo",
+        "catalog_item",
+        item.id,
+        user=admin,
+        details={"decision_id": undone.id, "reverted_decision_id": decision_id},
+        ip_address=get_client_ip(request),
+    )
+    return {"decision_id": undone.id, "item_id": item.id, "action": undone.action}

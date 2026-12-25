@@ -23,7 +23,12 @@ from app.models.catalog import CatalogItem, CatalogScanCoverage
 from app.models.library import Library, LibraryRelocationLog
 from app.models.taxonomy import Category
 from app.services.catalog import (
-    deduplicated_storage_bytes, sync_catalog_relationships, sync_physical_item, sync_zip_member_items,
+    deduplicated_storage_bytes,
+    resolve_item_id_for_asset,
+    sync_catalog_relationships,
+    sync_physical_item,
+    sync_product_sources_from_links,
+    sync_zip_member_items,
 )
 from app.services.discovery import DiscoveredAsset
 from app.services.handler_contracts import CoverageGap, DiscoveryRequest, ResourceLimits, ScanCoverage, ScanStatus
@@ -450,21 +455,26 @@ def _upsert_discovered_asset(
     # Sync links (never overwrite status of already-checked links; skip lazy SELECT on brand-new assets)
     if disc.links:
         existing_urls = set() if is_new else {lnk.normalized_url for lnk in asset.links}
+        added_links: list[AssetLink] = []
         for dl in disc.links:
             if dl.normalized_url not in existing_urls:
-                db.add(
-                    AssetLink(
-                        asset_id=asset.id,
-                        url=dl.url,
-                        normalized_url=dl.normalized_url,
-                        marketplace=dl.marketplace,
-                        source_file=dl.source_file,
-                        title_hint=dl.title_hint,
-                        status="broken" if dl.suspected_dead else "unchecked",
-                        last_error="Shortcut title suggests listing is no longer found" if dl.suspected_dead else None,
-                    )
+                new_lnk = AssetLink(
+                    asset_id=asset.id,
+                    url=dl.url,
+                    normalized_url=dl.normalized_url,
+                    marketplace=dl.marketplace,
+                    source_file=dl.source_file,
+                    title_hint=dl.title_hint,
+                    status="broken" if dl.suspected_dead else "unchecked",
+                    last_error="Shortcut title suggests listing is no longer found" if dl.suspected_dead else None,
                 )
+                db.add(new_lnk)
+                added_links.append(new_lnk)
                 existing_urls.add(dl.normalized_url)
+        if added_links:
+            db.flush()
+            item_id = resolve_item_id_for_asset(db, asset.id) or asset.id
+            sync_product_sources_from_links(db, item_id, added_links)
 
     version_paths = [dv.relative_path for dv in disc.versions]
 

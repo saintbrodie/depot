@@ -362,32 +362,41 @@ def search_assets(
             subq = (
                 select(AssetTag.asset_id)
                 .join(Tag, Tag.id == AssetTag.tag_id)
-                .where(Tag.slug == tslug)
+                .where(Tag.slug == tslug, AssetTag.asset_id.is_not(None))
             )
             direct = Asset.id.in_(subq)
             if membership is not None:
                 shared = (
                     select(membership.c.asset_id)
-                    .join(PhotoTag, PhotoTag.group_id == membership.c.group_id)
-                    .join(Tag, Tag.id == PhotoTag.tag_id).where(Tag.slug == tslug)
+                    .join(AssetTag, AssetTag.item_id == membership.c.group_id)
+                    .join(Tag, Tag.id == AssetTag.tag_id)
+                    .where(Tag.slug == tslug)
                 )
                 direct = or_(direct, Asset.id.in_(shared))
             conditions.append(direct)
     if collection_id:
-        subq = select(CollectionAsset.asset_id).where(CollectionAsset.collection_id == collection_id)
+        subq = select(CollectionAsset.asset_id).where(
+            CollectionAsset.collection_id == collection_id, CollectionAsset.asset_id.is_not(None),
+        )
         direct = Asset.id.in_(subq)
         if membership is not None:
-            shared = select(membership.c.asset_id).join(PhotoCollection, PhotoCollection.group_id == membership.c.group_id)
-            direct = or_(direct, Asset.id.in_(shared.where(PhotoCollection.collection_id == collection_id)))
+            shared = select(membership.c.asset_id).join(
+                CollectionAsset, CollectionAsset.item_id == membership.c.group_id,
+            )
+            direct = or_(direct, Asset.id.in_(shared.where(CollectionAsset.collection_id == collection_id)))
         conditions.append(direct)
     if favorites_user_id:
         from app.models.taxonomy import Favorite
 
-        subq = select(Favorite.asset_id).where(Favorite.user_id == favorites_user_id)
+        subq = select(Favorite.asset_id).where(
+            Favorite.user_id == favorites_user_id, Favorite.asset_id.is_not(None),
+        )
         direct = Asset.id.in_(subq)
         if membership is not None:
-            shared = select(membership.c.asset_id).join(PhotoFavorite, PhotoFavorite.group_id == membership.c.group_id)
-            direct = or_(direct, Asset.id.in_(shared.where(PhotoFavorite.user_id == favorites_user_id)))
+            shared = select(membership.c.asset_id).join(
+                Favorite, Favorite.item_id == membership.c.group_id,
+            )
+            direct = or_(direct, Asset.id.in_(shared.where(Favorite.user_id == favorites_user_id)))
         conditions.append(direct)
     if has_preview is not None:
         has_visible_preview = and_(
@@ -937,9 +946,9 @@ def _compute_facets(
             .where(scoped_visible)
         )
         shared_tags = db.execute(
-            select(Tag.slug, Tag.name, Tag.color, func.count(func.distinct(PhotoTag.group_id)))
-            .join(PhotoTag, PhotoTag.tag_id == Tag.id)
-            .where(PhotoTag.group_id.in_(visible_groups))
+            select(Tag.slug, Tag.name, Tag.color, func.count(func.distinct(AssetTag.item_id)))
+            .join(AssetTag, AssetTag.tag_id == Tag.id)
+            .where(AssetTag.asset_id.is_(None), AssetTag.item_id.in_(visible_groups))
             .group_by(Tag.id)
         ).all()
         merged = {slug: (name, color, count) for slug, name, color, count in tags}

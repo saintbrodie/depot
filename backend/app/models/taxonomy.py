@@ -49,20 +49,27 @@ class Tag(Base):
 
 class AssetTag(Base):
     __tablename__ = "asset_tags"
-    __table_args__ = (UniqueConstraint("asset_id", "tag_id", name="uq_asset_tag"),)
+    __table_args__ = (UniqueConstraint("item_id", "tag_id", name="uq_asset_tag_item"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    asset_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, index=True
+    item_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    asset_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=True, index=True
     )
     tag_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("tags.id", ondelete="CASCADE"), nullable=False, index=True
     )
     added_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    provenance: Mapped[str] = mapped_column(String(32), nullable=False, default="legacy")
 
     asset = relationship("Asset", back_populates="asset_tags")
     tag = relationship("Tag", back_populates="asset_tags")
+
+    def __init__(self, **kwargs):
+        if kwargs.get("item_id") is None and kwargs.get("asset_id") is not None:
+            kwargs["item_id"] = kwargs["asset_id"]
+        super().__init__(**kwargs)
 
 
 class Collection(Base):
@@ -89,45 +96,60 @@ class Collection(Base):
 
 class CollectionAsset(Base):
     __tablename__ = "collection_assets"
-    __table_args__ = (UniqueConstraint("collection_id", "asset_id", name="uq_collection_asset"),)
+    __table_args__ = (UniqueConstraint("collection_id", "item_id", name="uq_collection_item"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     collection_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("collections.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    asset_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, index=True
+    item_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    asset_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=True, index=True
     )
     added_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    provenance: Mapped[str] = mapped_column(String(32), nullable=False, default="legacy")
 
     collection = relationship("Collection", back_populates="asset_links")
     asset = relationship("Asset", back_populates="collection_links")
 
+    def __init__(self, **kwargs):
+        if kwargs.get("item_id") is None and kwargs.get("asset_id") is not None:
+            kwargs["item_id"] = kwargs["asset_id"]
+        super().__init__(**kwargs)
+
 
 class Favorite(Base):
     __tablename__ = "favorites"
-    __table_args__ = (UniqueConstraint("user_id", "asset_id", name="uq_favorite_user_asset"),)
+    __table_args__ = (UniqueConstraint("user_id", "item_id", name="uq_favorite_user_item"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    asset_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, index=True
+    item_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    asset_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    provenance: Mapped[str] = mapped_column(String(32), nullable=False, default="legacy")
 
     user = relationship("User")
     asset = relationship("Asset", back_populates="favorites")
+
+    def __init__(self, **kwargs):
+        if kwargs.get("item_id") is None and kwargs.get("asset_id") is not None:
+            kwargs["item_id"] = kwargs["asset_id"]
+        super().__init__(**kwargs)
 
 
 class AssetNote(Base):
     __tablename__ = "asset_notes"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    asset_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, index=True
+    item_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    asset_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=True, index=True
     )
     user_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -141,3 +163,8 @@ class AssetNote(Base):
 
     asset = relationship("Asset", back_populates="notes")
     user = relationship("User")
+
+    def __init__(self, **kwargs):
+        if kwargs.get("item_id") is None and kwargs.get("asset_id") is not None:
+            kwargs["item_id"] = kwargs["asset_id"]
+        super().__init__(**kwargs)

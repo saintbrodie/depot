@@ -25,6 +25,8 @@ ZIP_EXPORT = "0005_zip_exports"
 LOCAL_AI = "0006_local_ai"
 UNIVERSAL_UI = "0007_universal_ui"
 CATALOG_PERFORMANCE = "0008_catalog_performance"
+ITEM_IDENTITY = "0009_item_identity"
+ITEM_CURATION = "0010_item_curation"
 MIGRATIONS = PROJECT_ROOT / "backend" / "alembic"
 _SCHEMA_FILES = {
     BASELINE: "baseline_0001.sql",
@@ -35,6 +37,8 @@ _SCHEMA_FILES = {
     LOCAL_AI: "local_ai_0006.sql",
     UNIVERSAL_UI: "universal_ui_0007.sql",
     CATALOG_PERFORMANCE: "catalog_perf_0008.sql",
+    ITEM_IDENTITY: "item_identity_0009.sql",
+    ITEM_CURATION: "item_curation_0010.sql",
 }
 
 

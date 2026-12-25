@@ -413,6 +413,22 @@ def _bulk_delete_library_sqlite_safe(db: Session, library_id: str) -> None:
         "DELETE FROM photo_collections WHERE group_id IN (SELECT id FROM photo_groups WHERE library_id = :lid)",
         "DELETE FROM photo_favorites WHERE group_id IN (SELECT id FROM photo_groups WHERE library_id = :lid)",
         "DELETE FROM photo_groups WHERE library_id = :lid",
+        # Product & item-identity graph leaves (0009/0010)
+        "DELETE FROM catalog_product_fields WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM catalog_product_sources WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM catalog_product_children WHERE parent_item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid) "
+        "OR child_item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM catalog_products WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM catalog_memberships WHERE parent_item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid) "
+        "OR occurrence_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN (SELECT id FROM assets WHERE library_id = :lid))",
+        "DELETE FROM catalog_decisions WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM catalog_groups WHERE library_id = :lid",
+        "DELETE FROM catalog_legacy_mappings WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        # Item-level curation (including virtual items belonging to this library)
+        "DELETE FROM asset_notes WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM favorites WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM collection_assets WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
+        "DELETE FROM asset_tags WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",
         # Catalog graph leaves (delete occurrences BEFORE asset_versions!)
         "DELETE FROM catalog_relationships WHERE parent_id IN (SELECT id FROM catalog_items WHERE library_id = :lid) "
         "OR occurrence_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN (SELECT id FROM assets WHERE library_id = :lid))",

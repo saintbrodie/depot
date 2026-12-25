@@ -13,9 +13,10 @@ from sqlalchemy.orm import Session, aliased
 
 from app.core.path_guard import resolve_library_case_sensitivity
 from app.models.asset import Asset
-from app.models.catalog import CatalogItem, CatalogOccurrence, CatalogRelationship
+from app.models.catalog import CatalogGroup, CatalogItem, CatalogMembership, CatalogOccurrence, CatalogRelationship
 from app.models.library import Library
 from app.models.photography import PhotoGroup, PhotoLink
+from app.services.catalog import sync_legacy_mapping
 from app.services.catalog_access import Operation, asset_access, relationship_allows
 from app.services.handler_contracts import RelationshipObservation, ScanCoverage
 
@@ -38,6 +39,12 @@ def _ensure_group(db: Session, library: Library, path: str, *, case_sensitive: b
     group_id = _group_id(library.id, path, case_sensitive=case_sensitive)
     group = db.get(PhotoGroup, group_id)
     if group is not None:
+        if db.get(CatalogGroup, group_id) is None:
+            db.add(CatalogGroup(
+                item_id=group_id, library_id=library.id, group_kind="photo_group", boundary_key=group.capture_key,
+            ))
+            sync_legacy_mapping(db, "photo_group", group_id, group_id)
+            db.flush()
         return group
     db.add(CatalogItem(id=group_id, library_id=library.id, kind="photo_group", format="",
                        handler_id="photography", handler_revision="1"))
@@ -45,6 +52,10 @@ def _ensure_group(db: Session, library: Library, path: str, *, case_sensitive: b
     folder = str(PurePosixPath(path).parent)
     group = PhotoGroup(id=group_id, library_id=library.id, folder="" if folder == "." else folder, capture_key=key)
     db.add(group)
+    db.add(CatalogGroup(
+        item_id=group_id, library_id=library.id, group_kind="photo_group", boundary_key=key,
+    ))
+    sync_legacy_mapping(db, "photo_group", group_id, group_id)
     db.flush()
     return group
 
@@ -74,17 +85,45 @@ def _set_link(
         db.flush()
     source_revision = asset.content_fingerprint
     parent = anchor or asset
+    occ = db.scalar(
+        select(CatalogOccurrence).where(CatalogOccurrence.container_asset_id == asset.id, CatalogOccurrence.member_key == "").limit(1)
+    )
+    anchor_occ = db.scalar(
+        select(CatalogOccurrence).where(CatalogOccurrence.container_asset_id == parent.id, CatalogOccurrence.member_key == "").limit(1)
+    )
+    occ_id = occ.id if occ is not None else asset.id
+    anchor_occ_id = anchor_occ.id if anchor_occ is not None else parent.id
     if current is None:
         db.add(PhotoLink(
-            group_id=group.id, occurrence_id=asset.id, role=role,
-            relationship_id=relation.id, source_revision=source_revision, anchor_id=parent.id,
+            group_id=group.id, occurrence_id=occ_id, role=role,
+            relationship_id=relation.id, source_revision=source_revision, anchor_id=anchor_occ_id,
             anchor_revision=parent.content_fingerprint,
         ))
     else:
         current.relationship_id = relation.id
         current.source_revision = source_revision
-        current.anchor_id = parent.id
+        current.anchor_id = anchor_occ_id
         current.anchor_revision = parent.content_fingerprint
+    # Mirror into generalized catalog_memberships (Phase 2A/2B)
+    mem_state = "active" if relation.decision == "accepted" else ("ignored" if relation.decision == "rejected" else "suggested")
+    mem = db.get(CatalogMembership, (group.id, occ_id, role))
+    if mem is None:
+        db.add(CatalogMembership(
+            parent_item_id=group.id,
+            occurrence_id=occ_id,
+            role=role,
+            relationship_id=relation.id,
+            state=mem_state,
+            source_revision=source_revision,
+            anchor_occurrence_id=anchor_occ_id,
+            anchor_revision=parent.content_fingerprint,
+        ))
+    else:
+        mem.relationship_id = relation.id
+        mem.state = mem_state
+        mem.source_revision = source_revision
+        mem.anchor_occurrence_id = anchor_occ_id
+        mem.anchor_revision = parent.content_fingerprint
     return key
 
 

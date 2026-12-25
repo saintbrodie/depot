@@ -23,26 +23,37 @@ class ParsedLink:
     suspected_dead: bool = False
 
 
+def _host_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
 def detect_marketplace(url: str) -> str:
-    host = (urlparse(url).netloc or "").lower()
-    path = (urlparse(url).path or "").lower()
-    if "fab.com" in host:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    if _host_matches(host, "fab.com"):
         return "fab"
-    if "unrealengine.com" in host and "marketplace" in path:
+    if _host_matches(host, "sketchfab.com"):
+        return "sketchfab"
+    if _host_matches(host, "polyhaven.com"):
+        return "polyhaven"
+    if _host_matches(host, "assetstore.unity.com"):
+        return "unity_asset_store"
+    if _host_matches(host, "unrealengine.com") and "marketplace" in path:
         return "ue_marketplace"
-    if "syntystore.com" in host or "synty" in host:
+    if _host_matches(host, "syntystore.com") or _host_matches(host, "syntystudios.com"):
         return "synty"
-    if "worldbld.com" in host:
+    if _host_matches(host, "worldbld.com"):
         return "worldbld"
-    if "gumroad.com" in host:
+    if _host_matches(host, "gumroad.com"):
         return "gumroad"
-    if "artstation.com" in host:
+    if _host_matches(host, "artstation.com"):
         return "artstation"
-    if "itch.io" in host:
+    if _host_matches(host, "itch.io"):
         return "itch"
-    if "github.com" in host:
+    if _host_matches(host, "github.com"):
         return "github"
-    if "youtube.com" in host or "youtu.be" in host:
+    if _host_matches(host, "youtube.com") or _host_matches(host, "youtu.be"):
         return "youtube"
     return "other"
 

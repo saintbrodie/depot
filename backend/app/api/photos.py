@@ -15,9 +15,9 @@ from app.api.deps import (
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
-from app.models.catalog import CatalogOccurrence, CatalogRelationship
-from app.models.photography import PhotoCollection, PhotoFavorite, PhotoGroup, PhotoLink, PhotoTag
-from app.models.taxonomy import Collection, Favorite, Tag
+from app.models.catalog import CatalogMembership, CatalogOccurrence, CatalogRelationship
+from app.models.photography import PhotoGroup, PhotoLink
+from app.models.taxonomy import AssetTag, Collection, CollectionAsset, Favorite, Tag
 from app.models.user import User
 from app.services.catalog_access import Operation, asset_access, library_access, relationship_access
 from app.services.descriptors import slugify
@@ -50,7 +50,7 @@ def _group_tags(db: Session, group_id: str):
     return [
         {"id": tag.id, "name": tag.name, "slug": tag.slug, "color": tag.color}
         for tag in db.scalars(
-            select(Tag).join(PhotoTag, PhotoTag.tag_id == Tag.id).where(PhotoTag.group_id == group_id).order_by(Tag.name),
+            select(Tag).join(AssetTag, AssetTag.tag_id == Tag.id).where(AssetTag.item_id == group_id).order_by(Tag.name),
         )
     ]
 
@@ -82,16 +82,20 @@ def photo_group_detail(db: Session, group_id: str, user: User, request: Request)
         if asset.id not in files or role != "original":
             files[asset.id] = summary
     collections = db.scalars(
-        select(Collection).join(PhotoCollection, PhotoCollection.collection_id == Collection.id)
-        .where(PhotoCollection.group_id == group_id)
+        select(Collection).join(CollectionAsset, CollectionAsset.collection_id == Collection.id)
+        .where(CollectionAsset.item_id == group_id)
         .where(
             or_(Collection.scope != "personal", Collection.owner_id == user.id, user.role == "admin"),
         )
         .order_by(Collection.name)
     )
+    is_fav = (
+        db.scalar(select(Favorite.id).where(Favorite.item_id == group_id, Favorite.user_id == user.id))
+        is not None
+    )
     return {
         "id": group_id,
-        "is_favorite": db.get(PhotoFavorite, (group_id, user.id)) is not None,
+        "is_favorite": is_fav,
         "tags": _group_tags(db, group_id),
         "files": list(files.values()),
         "collections": [{"id": collection.id, "name": collection.name} for collection in collections],
@@ -150,6 +154,9 @@ def review_photo_relationship(
         raise HTTPException(status_code=409, detail="Review item has already been resolved")
     relation.decision = body.decision
     relation.reviewed_by = admin.id
+    mem = db.get(CatalogMembership, (link.group_id, link.occurrence_id, link.role))
+    if mem is not None:
+        mem.state = "active" if body.decision == "accepted" else "ignored"
     log_audit(db, "photo_relationship_review", "catalog_relationship", relation.id, user=admin,
               details={"decision": body.decision, "evidence_revision": relation.evidence_revision},
               ip_address=get_client_ip(request))
@@ -168,9 +175,9 @@ def toggle_photo_favorite(
     group_id: str, user: User = Depends(require_non_guest), db: Session = Depends(get_db),
 ):
     _visible_group(db, group_id, user)
-    favorite = db.get(PhotoFavorite, (group_id, user.id))
+    favorite = db.scalar(select(Favorite).where(Favorite.item_id == group_id, Favorite.user_id == user.id))
     if favorite is None:
-        db.add(PhotoFavorite(group_id=group_id, user_id=user.id))
+        db.add(Favorite(item_id=group_id, asset_id=None, user_id=user.id, provenance="photo_group"))
     else:
         db.delete(favorite)
     db.commit()
@@ -190,8 +197,9 @@ def add_photo_tag(
         tag = Tag(name=body.name.strip(), slug=slug)
         db.add(tag)
         db.flush()
-    if db.get(PhotoTag, (group_id, tag.id)) is None:
-        db.add(PhotoTag(group_id=group_id, tag_id=tag.id))
+    existing = db.scalar(select(AssetTag).where(AssetTag.item_id == group_id, AssetTag.tag_id == tag.id))
+    if existing is None:
+        db.add(AssetTag(item_id=group_id, asset_id=None, tag_id=tag.id, added_by=user.id, provenance="photo_group"))
     db.commit()
     return {"items": _group_tags(db, group_id)}
 
@@ -201,21 +209,23 @@ def remove_photo_tag(
     group_id: str, tag_id: str, user: User = Depends(require_non_guest), db: Session = Depends(get_db),
 ):
     _visible_group(db, group_id, user)
-    link = db.get(PhotoTag, (group_id, tag_id))
+    link = db.scalar(select(AssetTag).where(AssetTag.item_id == group_id, AssetTag.tag_id == tag_id))
     if link is not None:
         db.delete(link)
         db.commit()
     return {"items": _group_tags(db, group_id)}
 
 
-def _photo_collection(db: Session, user: User, group_id: str, collection_id: str) -> PhotoCollection | None:
+def _photo_collection(db: Session, user: User, group_id: str, collection_id: str) -> CollectionAsset | None:
     _visible_group(db, group_id, user)
     collection = db.get(Collection, collection_id)
     if collection is None or (
         collection.scope == "personal" and collection.owner_id != user.id and user.role != "admin"
     ):
         raise HTTPException(status_code=404, detail="Collection not found")
-    return db.get(PhotoCollection, (group_id, collection_id))
+    return db.scalar(
+        select(CollectionAsset).where(CollectionAsset.item_id == group_id, CollectionAsset.collection_id == collection_id)
+    )
 
 
 @router.put("/{group_id}/collections/{collection_id}")
@@ -223,7 +233,9 @@ def add_photo_to_collection(
     group_id: str, collection_id: str, user: User = Depends(require_non_guest), db: Session = Depends(get_db),
 ):
     if _photo_collection(db, user, group_id, collection_id) is None:
-        db.add(PhotoCollection(group_id=group_id, collection_id=collection_id))
+        db.add(CollectionAsset(
+            collection_id=collection_id, item_id=group_id, asset_id=None, added_by=user.id, provenance="photo_group",
+        ))
         db.commit()
     return {"status": "added"}
 

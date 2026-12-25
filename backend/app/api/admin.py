@@ -676,24 +676,25 @@ def merge_tags(
         target_tag.name = target_name
 
     affected_assets: set[str] = set()
-    existing_target_assets = set(
-        db.scalars(select(AssetTag.asset_id).where(AssetTag.tag_id == target_tag.id)).all()
+    existing_target_items = set(
+        db.scalars(select(AssetTag.item_id).where(AssetTag.tag_id == target_tag.id)).all()
     )
     removed_tags = 0
 
     for st in source_tags:
         if st.id == target_tag.id:
             links = db.scalars(select(AssetTag).where(AssetTag.tag_id == st.id)).all()
-            affected_assets.update(l.asset_id for l in links)
+            affected_assets.update(l.asset_id for l in links if l.asset_id)
             continue
         links = db.scalars(select(AssetTag).where(AssetTag.tag_id == st.id)).all()
         for lnk in links:
-            affected_assets.add(lnk.asset_id)
-            if lnk.asset_id in existing_target_assets:
+            if lnk.asset_id:
+                affected_assets.add(lnk.asset_id)
+            if lnk.item_id in existing_target_items:
                 db.delete(lnk)
             else:
                 lnk.tag_id = target_tag.id
-                existing_target_assets.add(lnk.asset_id)
+                existing_target_items.add(lnk.item_id)
         db.flush()
         db.delete(st)
         removed_tags += 1

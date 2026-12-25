@@ -2,21 +2,858 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections import defaultdict
 from collections.abc import Iterable
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
-from uuid import NAMESPACE_URL, uuid5
+from typing import Any
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.path_guard import PathSecurityError, normalize_relative_path
-from app.models.asset import Asset
-from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence, CatalogRelationship
+from app.models.asset import Asset, AssetLink, AssetPreview
+from app.models.catalog import (
+    CatalogApplication,
+    CatalogDecision,
+    CatalogGroup,
+    CatalogItem,
+    CatalogLegacyMapping,
+    CatalogMembership,
+    CatalogOccurrence,
+    CatalogProduct,
+    CatalogProductChild,
+    CatalogProductField,
+    CatalogProductSource,
+    CatalogRelationship,
+)
 from app.models.library import Library
+from app.models.taxonomy import AssetNote, AssetTag, Collection, CollectionAsset, Favorite, Tag
 from app.services.handler_contracts import RelationshipObservation, ScanCoverage
+
+PRODUCT_DETAIL_SCHEMA_VERSION = "1"
+_PROVENANCE_RANK = {
+    "manual": 0,
+    "approved_suggestion": 1,
+    "local_fact": 2,
+    "listing": 3,
+    "inferred": 4,
+    "legacy_unknown": 5,
+}
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def resolve_catalog_item(
+    db: Session,
+    target_id: str,
+    *,
+    legacy_kind: str | None = None,
+) -> tuple[CatalogItem | None, Asset | None, CatalogOccurrence | None]:
+    """Single item resolver: resolves CatalogItem, physical Asset (if any), and root Occurrence.
+
+    Never assumes CatalogItem.id == Asset.id and never falls back to an unrelated ID on lookup failure.
+    """
+    if not target_id:
+        return None, None, None
+
+    item = db.get(CatalogItem, target_id)
+    occ: CatalogOccurrence | None = None
+    asset: Asset | None = None
+
+    if item is None:
+        if legacy_kind is not None:
+            mapping = db.get(CatalogLegacyMapping, (legacy_kind, target_id))
+        else:
+            mapping = db.scalar(
+                select(CatalogLegacyMapping)
+                .where(CatalogLegacyMapping.legacy_id == target_id)
+                .order_by(CatalogLegacyMapping.legacy_kind)
+                .limit(1)
+            )
+        if mapping is not None:
+            item = db.get(CatalogItem, mapping.item_id)
+            if mapping.occurrence_id:
+                occ = db.get(CatalogOccurrence, mapping.occurrence_id)
+
+    if item is None:
+        item = db.scalar(select(CatalogItem).where(CatalogItem.asset_id == target_id).limit(1))
+
+    if item is None:
+        return None, None, None
+
+    if item.asset_id is not None:
+        asset = db.get(Asset, item.asset_id)
+        if occ is None and asset is not None:
+            occ = db.scalar(
+                select(CatalogOccurrence)
+                .where(CatalogOccurrence.container_asset_id == asset.id, CatalogOccurrence.member_key == "")
+                .limit(1)
+            )
+    elif occ is None:
+        occ = db.scalar(
+            select(CatalogOccurrence).where(CatalogOccurrence.item_id == item.id).limit(1)
+        )
+
+    return item, asset, occ
+
+
+def resolve_item_id_for_asset(db: Session, asset_id: str) -> str | None:
+    """Resolve the authoritative CatalogItem.id for a physical Asset.id via mapping/bridge."""
+    item = db.scalar(select(CatalogItem).where(CatalogItem.asset_id == asset_id).limit(1))
+    if item is not None:
+        return item.id
+    mapping = db.get(CatalogLegacyMapping, ("asset", asset_id))
+    if mapping is not None:
+        return mapping.item_id
+    return None
+
+
+def sync_legacy_mapping(
+    db: Session,
+    legacy_kind: str,
+    legacy_id: str,
+    item_id: str,
+    occurrence_id: str | None = None,
+) -> CatalogLegacyMapping:
+    mapping = db.get(CatalogLegacyMapping, (legacy_kind, legacy_id))
+    if mapping is None:
+        mapping = CatalogLegacyMapping(
+            legacy_kind=legacy_kind,
+            legacy_id=legacy_id,
+            item_id=item_id,
+            occurrence_id=occurrence_id,
+            created_at=_iso_now(),
+        )
+        db.add(mapping)
+    else:
+        mapping.item_id = item_id
+        if occurrence_id is not None:
+            mapping.occurrence_id = occurrence_id
+    return mapping
+
+
+def infer_product_kind(package_format: str, kind: str) -> str:
+    fmt = (package_format or "").casefold()
+    k = (kind or "").casefold()
+    if fmt in {"uproject", "uplugin", "aep", "aet", "aepx", "prproj", "drp", "blend", "unity_project", "godot_project"}:
+        return "project"
+    if fmt in {
+        "extracted_folder", "vaultcache", "pbr_material", "webfont_kit", "3d_pack",
+        "zip", "7z", "rar", "multipart_7z", "multipart_zip", "multipart_rar",
+    } or k in {"package", "motion_project", "video_project", "material_project"}:
+        return "pack"
+    if k in {"published_collection", "collection_product"}:
+        return "published_collection"
+    return "standalone"
+
+
+def would_create_item_cycle(db: Session, parent_item_id: str, child_item_id: str) -> bool:
+    """Reject cycles across BOTH catalog_memberships and catalog_product_children."""
+    if parent_item_id == child_item_id:
+        return True
+    visited: set[str] = set()
+    stack: list[str] = [child_item_id]
+    while stack:
+        node = stack.pop()
+        if node == parent_item_id:
+            return True
+        if node in visited:
+            continue
+        visited.add(node)
+        # Follow catalog_product_children edges (virtual/nested products)
+        for next_child in db.scalars(
+            select(CatalogProductChild.child_item_id).where(
+                CatalogProductChild.parent_item_id == node,
+                CatalogProductChild.state.in_(("active", "suggested")),
+            )
+        ).all():
+            if next_child not in visited:
+                stack.append(next_child)
+        # Follow catalog_memberships edges via CatalogOccurrence.item_id
+        for next_item in db.scalars(
+            select(CatalogOccurrence.item_id)
+            .join(CatalogMembership, CatalogMembership.occurrence_id == CatalogOccurrence.id)
+            .where(
+                CatalogMembership.parent_item_id == node,
+                CatalogMembership.state.in_(("active", "suggested")),
+            )
+        ).all():
+            if next_item not in visited:
+                stack.append(next_item)
+    return False
+
+
+def ensure_product_profile(
+    db: Session,
+    item: CatalogItem,
+    *,
+    product_kind: str | None = None,
+    local_boundary_key: str = "",
+    original_publisher: str | None = None,
+    inventory_state: str = "unknown",
+    title_override: str | None = None,
+    description_override: str | None = None,
+) -> CatalogProduct:
+    prod = db.get(CatalogProduct, item.id)
+    now = _iso_now()
+    if prod is None:
+        prod = CatalogProduct(
+            item_id=item.id,
+            product_kind=product_kind or infer_product_kind(item.format, item.kind),
+            local_boundary_key=local_boundary_key,
+            profile_revision="1",
+            inventory_state=inventory_state,
+            original_publisher=original_publisher,
+            title_override=title_override,
+            description_override=description_override,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(prod)
+    else:
+        if product_kind:
+            prod.product_kind = product_kind
+        if local_boundary_key:
+            prod.local_boundary_key = local_boundary_key
+        if original_publisher and not prod.original_publisher:
+            prod.original_publisher = original_publisher
+        if inventory_state != "unknown":
+            prod.inventory_state = inventory_state
+        prod.updated_at = now
+    return prod
+
+
+def add_product_member(
+    db: Session,
+    parent_item_id: str,
+    occurrence_id: str,
+    *,
+    role: str = "component",
+    sort_order: int = 0,
+    state: str = "active",
+    source_revision: str = "",
+    relationship_id: str | None = None,
+    decision_id: str | None = None,
+) -> CatalogMembership:
+    occ = db.get(CatalogOccurrence, occurrence_id)
+    if occ is None:
+        raise ValueError(f"Occurrence not found: {occurrence_id}")
+    if would_create_item_cycle(db, parent_item_id, occ.item_id):
+        raise ValueError("Cannot add product member: would create a cycle")
+    existing = db.get(CatalogMembership, (parent_item_id, occurrence_id, role))
+    if existing is None:
+        existing = CatalogMembership(
+            parent_item_id=parent_item_id,
+            occurrence_id=occurrence_id,
+            role=role,
+            sort_order=sort_order,
+            relationship_id=relationship_id,
+            decision_id=decision_id,
+            state=state,
+            source_revision=source_revision or occ.source_revision,
+        )
+        db.add(existing)
+    else:
+        existing.sort_order = sort_order
+        existing.state = state
+        if relationship_id is not None:
+            existing.relationship_id = relationship_id
+        if decision_id is not None:
+            existing.decision_id = decision_id
+        if source_revision:
+            existing.source_revision = source_revision
+    return existing
+
+
+def add_product_child(
+    db: Session,
+    parent_item_id: str,
+    child_item_id: str,
+    *,
+    role: str = "component",
+    sort_order: int = 0,
+    state: str = "active",
+    evidence_revision: str = "",
+    decision_id: str | None = None,
+) -> CatalogProductChild:
+    if would_create_item_cycle(db, parent_item_id, child_item_id):
+        raise ValueError("Cannot add nested product child: would create a cycle")
+    existing = db.get(CatalogProductChild, (parent_item_id, child_item_id))
+    if existing is None:
+        existing = CatalogProductChild(
+            parent_item_id=parent_item_id,
+            child_item_id=child_item_id,
+            role=role,
+            sort_order=sort_order,
+            evidence_revision=evidence_revision,
+            decision_id=decision_id,
+            state=state,
+        )
+        db.add(existing)
+    else:
+        existing.role = role
+        existing.sort_order = sort_order
+        existing.state = state
+        if evidence_revision:
+            existing.evidence_revision = evidence_revision
+        if decision_id is not None:
+            existing.decision_id = decision_id
+    return existing
+
+
+def record_catalog_decision(
+    db: Session,
+    *,
+    scope: str,
+    target_key: str,
+    item_id: str | None,
+    actor_id: str | None,
+    action: str,
+    rule_name: str = "",
+    evidence_revision: str = "",
+    reason: str = "",
+    payload: dict[str, Any] | None = None,
+) -> CatalogDecision:
+    """Append an immutable decision and atomically swap the unique current pointer for (scope, target_key)."""
+    previous = db.scalar(
+        select(CatalogDecision).where(
+            CatalogDecision.scope == scope,
+            CatalogDecision.target_key == target_key,
+            CatalogDecision.is_current == 1,
+        )
+    )
+    prev_id = previous.id if previous is not None else None
+    if previous is not None:
+        previous.is_current = 0
+        db.flush()
+    decision = CatalogDecision(
+        id=str(uuid4()),
+        scope=scope,
+        target_key=target_key,
+        item_id=item_id,
+        actor_id=actor_id,
+        action=action,
+        rule_name=rule_name,
+        evidence_revision=evidence_revision,
+        reason=reason,
+        payload_json=json.dumps(payload or {}, sort_keys=True),
+        previous_decision_id=prev_id,
+        is_current=1,
+        created_at=_iso_now(),
+    )
+    db.add(decision)
+    db.flush()
+    return decision
+
+
+def get_current_decision(db: Session, scope: str, target_key: str) -> CatalogDecision | None:
+    return db.scalar(
+        select(CatalogDecision).where(
+            CatalogDecision.scope == scope,
+            CatalogDecision.target_key == target_key,
+            CatalogDecision.is_current == 1,
+        )
+    )
+
+
+def apply_group_decision(
+    db: Session,
+    group_item_id: str,
+    *,
+    action: str,
+    actor_id: str | None,
+    reason: str = "",
+    evidence_revision: str = "",
+) -> CatalogDecision:
+    """Record and apply a durable group decision ('keep_together' | 'show_separately' | 'ignore')."""
+    if action not in {"keep_together", "show_separately", "ignore"}:
+        raise ValueError(f"Unsupported group decision action: {action}")
+    decision = record_catalog_decision(
+        db,
+        scope="grouping",
+        target_key=f"group:{group_item_id}",
+        item_id=group_item_id,
+        actor_id=actor_id,
+        action=action,
+        rule_name="manual_review",
+        evidence_revision=evidence_revision,
+        reason=reason,
+    )
+    new_state = {
+        "keep_together": "active",
+        "show_separately": "split",
+        "ignore": "ignored",
+    }[action]
+    for mem in db.scalars(
+        select(CatalogMembership).where(CatalogMembership.parent_item_id == group_item_id)
+    ).all():
+        mem.state = new_state
+        mem.decision_id = decision.id
+    for child in db.scalars(
+        select(CatalogProductChild).where(CatalogProductChild.parent_item_id == group_item_id)
+    ).all():
+        child.state = new_state
+        child.decision_id = decision.id
+    group = db.get(CatalogGroup, group_item_id)
+    if group is not None:
+        group.group_revision = hashlib.sha256(f"{group_item_id}:{decision.id}:{new_state}".encode()).hexdigest()[:24]
+    db.flush()
+    return decision
+
+
+def undo_catalog_decision(
+    db: Session,
+    decision_id: str,
+    *,
+    actor_id: str | None,
+    reason: str = "Undo",
+) -> CatalogDecision:
+    """Append an undo decision restoring the previous state without deleting history."""
+    target = db.get(CatalogDecision, decision_id)
+    if target is None:
+        raise ValueError("Decision not found")
+    prev = db.get(CatalogDecision, target.previous_decision_id) if target.previous_decision_id else None
+    restored_action = prev.action if prev is not None else "keep_together"
+    if target.scope == "grouping" and target.item_id is not None:
+        undo_dec = record_catalog_decision(
+            db,
+            scope="grouping",
+            target_key=target.target_key,
+            item_id=target.item_id,
+            actor_id=actor_id,
+            action="undo",
+            rule_name="manual_undo",
+            evidence_revision=target.evidence_revision,
+            reason=reason,
+            payload={"reverted_decision_id": target.id, "restored_action": restored_action},
+        )
+        restored_state = {
+            "keep_together": "active",
+            "show_separately": "split",
+            "ignore": "ignored",
+        }.get(restored_action, "active")
+        for mem in db.scalars(
+            select(CatalogMembership).where(CatalogMembership.parent_item_id == target.item_id)
+        ).all():
+            mem.state = restored_state
+            mem.decision_id = undo_dec.id
+        for child in db.scalars(
+            select(CatalogProductChild).where(CatalogProductChild.parent_item_id == target.item_id)
+        ).all():
+            child.state = restored_state
+            child.decision_id = undo_dec.id
+        db.flush()
+        return undo_dec
+    return record_catalog_decision(
+        db,
+        scope=target.scope,
+        target_key=target.target_key,
+        item_id=target.item_id,
+        actor_id=actor_id,
+        action="undo",
+        rule_name="manual_undo",
+        evidence_revision=target.evidence_revision,
+        reason=reason,
+        payload={"reverted_decision_id": target.id, "restored_action": restored_action},
+    )
+
+
+def sync_product_sources_from_links(db: Session, item_id: str, links: list[AssetLink]) -> None:
+    """Synchronize AssetLink rows into catalog_product_sources without altering AssetLink IDs."""
+    from app.services.enrichment import identify
+
+    now = _iso_now()
+    for lnk in links:
+        source_id = str(uuid5(NAMESPACE_URL, f"depot:product-source:link:{lnk.id}"))
+        identified = identify(lnk.normalized_url or lnk.url)
+        src_file = lnk.source_file or ""
+        if src_file == "fab_search_match":
+            assoc_state = "suggested"
+            ev_type = "fab_search_match"
+        elif src_file.lower().endswith((".uplugin", ".uproject", "manifest")):
+            assoc_state = "verified_local"
+            ev_type = "local_descriptor"
+        elif src_file.lower().endswith((".url", ".webloc")):
+            assoc_state = "suggested"
+            ev_type = "local_shortcut"
+        else:
+            assoc_state = "suggested"
+            ev_type = "local_reference"
+
+        existing = db.get(CatalogProductSource, source_id)
+        canonical = identified.canonical_url or lnk.normalized_url or lnk.url
+        if existing is None:
+            db.add(
+                CatalogProductSource(
+                    source_id=source_id,
+                    item_id=item_id,
+                    asset_link_id=lnk.id,
+                    provider_key=identified.provider_key if identified.provider_key != "unknown" else (lnk.marketplace or "other"),
+                    external_id=identified.product_id,
+                    canonical_url=canonical,
+                    evidence_type=ev_type,
+                    evidence_revision=hashlib.sha256(f"{canonical}:{src_file}".encode()).hexdigest()[:16],
+                    association_state=assoc_state,
+                    fetch_status="disabled",
+                    last_observed_at=now,
+                )
+            )
+        else:
+            # A repaired URL invalidates previous verification.
+            if existing.canonical_url != canonical:
+                existing.canonical_url = canonical
+                existing.external_id = identified.product_id
+                if existing.association_state in ("verified_local", "confirmed"):
+                    existing.association_state = "suggested"
+            existing.last_observed_at = now
+
+
+def record_product_field(
+    db: Session,
+    item_id: str,
+    *,
+    source_id: str,
+    field_name: str,
+    value: Any,
+    provenance: str,
+    evidence: str = "",
+    ordinal: int = 0,
+    revision: str = "1",
+    status: str = "active",
+    expires_at: str | None = None,
+) -> CatalogProductField:
+    row = db.get(CatalogProductField, (item_id, source_id, field_name, ordinal, revision))
+    encoded = json.dumps(value, ensure_ascii=False)
+    now = _iso_now()
+    if row is None:
+        row = CatalogProductField(
+            item_id=item_id,
+            source_id=source_id,
+            field_name=field_name,
+            ordinal=ordinal,
+            revision=revision,
+            value_json=encoded,
+            provenance=provenance,
+            evidence=evidence,
+            status=status,
+            observed_at=now,
+            expires_at=expires_at,
+        )
+        db.add(row)
+    else:
+        row.value_json = encoded
+        row.provenance = provenance
+        row.evidence = evidence
+        row.status = status
+        row.observed_at = now
+        row.expires_at = expires_at
+    return row
+
+
+def resolve_product_field(
+    db: Session,
+    item_id: str,
+    field_name: str,
+    *,
+    fallback: Any = None,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Project a product field by strict precedence: manual > approved_suggestion > local_fact > unexpired listing > inferred."""
+    now_iso = _iso_now()
+    rows = db.scalars(
+        select(CatalogProductField).where(
+            CatalogProductField.item_id == item_id,
+            CatalogProductField.field_name == field_name,
+            CatalogProductField.status == "active",
+        )
+    ).all()
+    eligible: list[CatalogProductField] = []
+    for row in rows:
+        if row.expires_at and row.expires_at <= now_iso:
+            continue
+        eligible.append(row)
+    if not eligible:
+        return fallback, None
+    eligible.sort(key=lambda r: (_PROVENANCE_RANK.get(r.provenance, 99), r.ordinal, r.source_id))
+    best = eligible[0]
+    try:
+        val = json.loads(best.value_json)
+    except (TypeError, ValueError):
+        val = fallback
+    meta = {
+        "source_id": best.source_id,
+        "provenance": best.provenance,
+        "evidence": best.evidence,
+        "observed_at": best.observed_at,
+        "expires_at": best.expires_at,
+        "competing_count": max(0, len(eligible) - 1),
+    }
+    return val, meta
+
+
+def build_product_detail(
+    db: Session,
+    item_id: str,
+    user: Any,
+    *,
+    show_previews: bool = True,
+    show_download: bool = True,
+    show_path: bool = False,
+) -> dict[str, Any] | None:
+    """Authorized ProductDetail v1 projection usable for both physical and virtual items offline."""
+    from app.services.catalog_access import Operation, check_download_eligibility, visible_asset
+
+    item, asset, root_occ = resolve_catalog_item(db, item_id)
+    if item is None:
+        return None
+    if asset is not None:
+        if visible_asset(db, asset.id, user.id, Operation.SEARCH) is None:
+            return None
+    else:
+        from app.services.catalog_access import library_access
+
+        if db.scalar(select(Library.id).where(Library.id == item.library_id, library_access(Library.id, user.id))) is None:
+            return None
+
+    lib = db.get(Library, item.library_id)
+    product = db.get(CatalogProduct, item.id)
+    group = db.get(CatalogGroup, item.id)
+
+    # Resolve title / description / publisher with provenance
+    default_title = (
+        (product.title_override if product and product.title_override else None)
+        or (asset.title if asset else None)
+        or (group.boundary_key.rsplit("/", 1)[-1] if group else None)
+        or item.id
+    )
+    title, title_prov = resolve_product_field(db, item.id, "title", fallback=default_title)
+    desc, desc_prov = resolve_product_field(
+        db,
+        item.id,
+        "description",
+        fallback=(product.description_override if product and product.description_override else (asset.description if asset else "")),
+    )
+    publisher, pub_prov = resolve_product_field(
+        db,
+        item.id,
+        "publisher",
+        fallback=(product.original_publisher if product and product.original_publisher else (asset.publisher if asset else None)),
+    )
+
+    creator_credits = []
+    if product and product.creator_credits_json:
+        try:
+            creator_credits = json.loads(product.creator_credits_json)
+        except (TypeError, ValueError):
+            creator_credits = []
+
+    # Item-level curation (authoritative on item_id after 0010_item_curation)
+    is_favorite = (
+        db.scalar(select(Favorite.id).where(Favorite.user_id == user.id, Favorite.item_id == item.id))
+        is not None
+    )
+    tags = [
+        {"id": t.id, "name": t.name, "slug": t.slug, "color": t.color}
+        for t in db.scalars(
+            select(Tag).join(AssetTag, AssetTag.tag_id == Tag.id).where(AssetTag.item_id == item.id).order_by(Tag.name)
+        ).all()
+    ]
+    collections = []
+    for col in db.scalars(
+        select(Collection)
+        .join(CollectionAsset, CollectionAsset.collection_id == Collection.id)
+        .where(CollectionAsset.item_id == item.id)
+        .order_by(Collection.name)
+    ).all():
+        if col.scope == "personal" and col.owner_id != user.id and getattr(user, "role", None) != "admin":
+            continue
+        collections.append({"id": col.id, "name": col.name, "scope": col.scope, "color": col.color})
+
+    # Authorized physical members via catalog_memberships (never leaks restricted members)
+    members_out: list[dict[str, Any]] = []
+    total_authorized_members = 0
+    for mem, occ in db.execute(
+        select(CatalogMembership, CatalogOccurrence)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .where(CatalogMembership.parent_item_id == item.id, CatalogMembership.state == "active")
+        .order_by(CatalogMembership.sort_order.asc(), CatalogMembership.role.asc(), CatalogOccurrence.id.asc())
+    ).all():
+        member_asset = visible_asset(db, occ.container_asset_id, user.id, Operation.SEARCH)
+        if member_asset is None:
+            continue
+        total_authorized_members += 1
+        member_item = db.get(CatalogItem, occ.item_id)
+        can_dl_member = show_download and visible_asset(db, member_asset.id, user.id, Operation.DOWNLOAD) is not None
+        members_out.append({
+            "item_id": occ.item_id,
+            "asset_id": member_asset.id if occ.member_key == "" else None,
+            "occurrence_id": occ.id,
+            "member_key": occ.member_key,
+            "role": mem.role,
+            "title": member_asset.title if occ.member_key == "" else PurePosixPath(occ.member_key).name,
+            "kind": member_item.kind if member_item else "unknown",
+            "format": member_item.format if member_item else member_asset.package_format,
+            "size_bytes": occ.observed_size_bytes if occ.observed_size_bytes is not None else member_asset.total_size_bytes,
+            "availability_status": member_asset.availability_status,
+            "download_url": f"/api/downloads/assets/{member_asset.id}" if (can_dl_member and occ.member_key == "") else None,
+        })
+
+    # Authorized nested virtual children via catalog_product_children
+    nested_children: list[dict[str, Any]] = []
+    for child_link, child_item in db.execute(
+        select(CatalogProductChild, CatalogItem)
+        .join(CatalogItem, CatalogItem.id == CatalogProductChild.child_item_id)
+        .where(CatalogProductChild.parent_item_id == item.id, CatalogProductChild.state == "active")
+        .order_by(CatalogProductChild.sort_order.asc(), CatalogProductChild.child_item_id.asc())
+    ).all():
+        if child_item.asset_id is not None and visible_asset(db, child_item.asset_id, user.id, Operation.SEARCH) is None:
+            continue
+        child_prod = db.get(CatalogProduct, child_item.id)
+        child_asset = db.get(Asset, child_item.asset_id) if child_item.asset_id else None
+        nested_children.append({
+            "item_id": child_item.id,
+            "asset_id": child_item.asset_id,
+            "role": child_link.role,
+            "product_kind": child_prod.product_kind if child_prod else "standalone",
+            "title": (
+                (child_prod.title_override if child_prod and child_prod.title_override else None)
+                or (child_asset.title if child_asset else child_item.id)
+            ),
+            "kind": child_item.kind,
+            "format": child_item.format,
+        })
+
+    # Sources (read association_state separately from fetch_status)
+    sources_out = [
+        {
+            "source_id": s.source_id,
+            "asset_link_id": s.asset_link_id,
+            "provider_key": s.provider_key,
+            "external_id": s.external_id,
+            "canonical_url": s.canonical_url,
+            "evidence_type": s.evidence_type,
+            "association_state": s.association_state,
+            "fetch_status": s.fetch_status,
+            "last_observed_at": s.last_observed_at,
+        }
+        for s in db.scalars(
+            select(CatalogProductSource)
+            .where(CatalogProductSource.item_id == item.id)
+            .order_by(CatalogProductSource.provider_key, CatalogProductSource.source_id)
+        ).all()
+    ]
+
+    # Compatibility observations (local facts vs advertised claims kept separate)
+    local_compat = [
+        {"application": a.application, "version": a.version, "evidence": a.evidence, "origin": "local_fact"}
+        for a in db.scalars(
+            select(CatalogApplication).where(CatalogApplication.item_id == item.id).order_by(CatalogApplication.application)
+        ).all()
+    ]
+    advertised_compat, _ = resolve_product_field(db, item.id, "listed_compatibility", fallback=[])
+
+    # Local releases vs advertised releases
+    local_releases: list[dict[str, Any]] = []
+    if asset is not None:
+        for v in sorted(asset.versions, key=lambda x: (not x.is_primary, -(x.size_bytes or 0))):
+            elig, reason, _ = check_download_eligibility(db, asset, v)
+            local_releases.append({
+                "id": v.id,
+                "label": v.label,
+                "ue_version": v.ue_version,
+                "package_format": v.package_format,
+                "size_bytes": v.size_bytes,
+                "is_primary": v.is_primary,
+                "availability_status": v.availability_status,
+                "download_url": f"/api/downloads/assets/{asset.id}?version_id={v.id}" if (show_download and elig) else None,
+                "download_blocked_reason": reason if (show_download and not elig) else None,
+            })
+    advertised_releases, _ = resolve_product_field(db, item.id, "advertised_releases", fallback=[])
+
+    # Ordered authorized gallery (never falls back to unauthorized member thumbnails)
+    gallery: list[dict[str, Any]] = []
+    if show_previews and asset is not None and visible_asset(db, asset.id, user.id, Operation.PREVIEW) is not None:
+        for p in sorted(asset.previews, key=lambda x: (not x.is_primary, x.media_type != "image", x.sort_order)):
+            if not p.cached_filename and not p.source_relative_path:
+                continue
+            gallery.append({
+                "id": p.id,
+                "media_type": p.media_type,
+                "origin": p.origin,
+                "mime_type": p.mime_type,
+                "url": f"/api/media/thumbnails/{p.id}",
+                "width": p.width,
+                "height": p.height,
+                "is_primary": p.is_primary,
+            })
+
+    # Delivery blockers / options
+    delivery_blockers: list[str] = []
+    if asset is not None:
+        elig, reason, _ = check_download_eligibility(db, asset)
+        if not elig and reason:
+            delivery_blockers.append(reason)
+    elif product is not None and total_authorized_members == 0 and not nested_children:
+        delivery_blockers.append("Virtual product has no authorized local files available for delivery.")
+
+    current_group_dec = get_current_decision(db, "grouping", f"group:{item.id}") if group else None
+
+    return {
+        "schema_version": PRODUCT_DETAIL_SCHEMA_VERSION,
+        "item_id": item.id,
+        "asset_id": item.asset_id,
+        "occurrence_id": root_occ.id if root_occ else None,
+        "library_id": item.library_id,
+        "library_name": lib.name if lib else None,
+        "product_kind": product.product_kind if product else infer_product_kind(item.format, item.kind),
+        "kind": item.kind,
+        "format": item.format,
+        "title": title,
+        "description": desc or "",
+        "creator_credits": creator_credits,
+        "original_publisher": publisher,
+        "provenance": {
+            "title": title_prov,
+            "description": desc_prov,
+            "publisher": pub_prov,
+        },
+        "sources": sources_out,
+        "tags": tags,
+        "collections": collections,
+        "is_favorite": is_favorite,
+        "gallery": gallery,
+        "compatibility": {
+            "detected_local": local_compat,
+            "advertised": advertised_compat if isinstance(advertised_compat, list) else [],
+        },
+        "local_releases": local_releases,
+        "advertised_releases": advertised_releases if isinstance(advertised_releases, list) else [],
+        "inventory_state": product.inventory_state if product else ("complete" if asset and asset.availability_status == "available" else "unknown"),
+        "contents": {
+            "total_authorized_members": total_authorized_members,
+            "members": members_out,
+            "nested_children": nested_children,
+        },
+        "grouping": (
+            {
+                "group_kind": group.group_kind,
+                "boundary_key": group.boundary_key if show_path else group.boundary_key.rsplit("/", 1)[-1],
+                "group_revision": group.group_revision,
+                "decision": current_group_dec.action if current_group_dec else "automatic",
+                "decision_id": current_group_dec.id if current_group_dec else None,
+            }
+            if group
+            else None
+        ),
+        "delivery_blockers": delivery_blockers,
+        "availability_status": asset.availability_status if asset else ("available" if total_authorized_members > 0 or nested_children else "virtual"),
+    }
 
 
 def deduplicated_storage_bytes(
@@ -103,24 +940,38 @@ def sync_physical_item(
         db.add(item)
         # Preserve FK order with mapped tables using the independent catalog registry.
         db.flush()
-        db.add(
-            CatalogOccurrence(
-                id=asset.id,
-                item_id=asset.id,
-                container_asset_id=asset.id,
-                source_revision=asset.content_fingerprint or "",
-            )
+        occ = CatalogOccurrence(
+            id=asset.id,
+            item_id=item.id,
+            container_asset_id=asset.id,
+            source_revision=asset.content_fingerprint or "",
+            state=asset.availability_status or "available",
+            observed_size_bytes=asset.total_size_bytes,
+            observed_mtime_ns=int(asset.source_mtime * 1_000_000_000) if asset.source_mtime is not None else None,
+        )
+        db.add(occ)
+        db.flush()
+        sync_legacy_mapping(db, "asset", asset.id, item.id, occ.id)
+        ensure_product_profile(
+            db,
+            item,
+            product_kind=infer_product_kind(asset.package_format, kind),
+            local_boundary_key=asset.relative_path,
+            original_publisher=asset.publisher,
         )
         if handler == "unreal":
-            db.add(CatalogApplication(item_id=asset.id, application="unreal", version="", evidence="Unreal discovery"))
+            db.add(CatalogApplication(item_id=item.id, application="unreal", version="", evidence="Unreal discovery"))
         if applications:
             evidence = "Automatic format classification"
             for name in dict.fromkeys(applications):
                 if not (name == "unreal" and handler == "unreal"):
-                    db.add(CatalogApplication(item_id=asset.id, application=name, version="", evidence=evidence))
+                    db.add(CatalogApplication(item_id=item.id, application=name, version="", evidence=evidence))
         return
 
-    item = db.get(CatalogItem, asset.id)
+    # Phase 2A: Resolve CatalogItem via asset_id bridge first (no equal-ID assumption).
+    item = db.scalar(select(CatalogItem).where(CatalogItem.asset_id == asset.id).limit(1))
+    if item is None:
+        item = db.get(CatalogItem, asset.id)
     if item is None:
         item = CatalogItem(id=asset.id, asset_id=asset.id, library_id=library.id)
         db.add(item)
@@ -130,18 +981,36 @@ def sync_physical_item(
     item.handler_revision = handler_revision
     item.capability_json = cap_json
 
-    occurrence = db.get(CatalogOccurrence, asset.id)
+    occurrence = db.scalar(
+        select(CatalogOccurrence)
+        .where(CatalogOccurrence.container_asset_id == asset.id, CatalogOccurrence.member_key == "")
+        .limit(1)
+    )
     if occurrence is None:
         # A separate flush preserves FK order with mapped tables using the independent catalog registry.
         db.flush()
-        occurrence = CatalogOccurrence(id=asset.id, item_id=asset.id, container_asset_id=asset.id)
+        occurrence = CatalogOccurrence(id=item.id, item_id=item.id, container_asset_id=asset.id)
         db.add(occurrence)
+    occurrence.item_id = item.id
     occurrence.source_revision = asset.content_fingerprint or ""
-    if handler == "unreal" and db.get(CatalogApplication, (asset.id, "unreal", "")) is None:
-        db.add(CatalogApplication(item_id=asset.id, application="unreal", version="", evidence="Unreal discovery"))
+    occurrence.state = asset.availability_status or "available"
+    occurrence.observed_size_bytes = asset.total_size_bytes
+    if asset.source_mtime is not None:
+        occurrence.observed_mtime_ns = int(asset.source_mtime * 1_000_000_000)
+    db.flush()
+    sync_legacy_mapping(db, "asset", asset.id, item.id, occurrence.id)
+    ensure_product_profile(
+        db,
+        item,
+        product_kind=infer_product_kind(asset.package_format, kind),
+        local_boundary_key=asset.relative_path,
+        original_publisher=asset.publisher,
+    )
+    if handler == "unreal" and db.get(CatalogApplication, (item.id, "unreal", "")) is None:
+        db.add(CatalogApplication(item_id=item.id, application="unreal", version="", evidence="Unreal discovery"))
     if applications is not None:
         observed = db.scalars(select(CatalogApplication).where(
-            CatalogApplication.item_id == asset.id, CatalogApplication.version == "",
+            CatalogApplication.item_id == item.id, CatalogApplication.version == "",
         )).all()
         by_application = {application.application: application for application in observed}
         evidence = "Automatic format classification"
@@ -150,7 +1019,7 @@ def sync_physical_item(
                 db.delete(link)
         for name in applications:
             if name not in by_application and not (name == "unreal" and handler == "unreal"):
-                db.add(CatalogApplication(item_id=asset.id, application=name, version="", evidence=evidence))
+                db.add(CatalogApplication(item_id=item.id, application=name, version="", evidence=evidence))
 
 
 def sync_catalog_relationships(
@@ -316,9 +1185,8 @@ def sync_zip_member_items(
         })
     db.flush()
 
-    # Pass 2: upsert all CatalogOccurrences and CatalogApplications in one batch.
-    evidence = "ZIP member extension classification"
-    for member, classification in filtered_members:
+    # Pass 2: upsert all CatalogOccurrences and flush before FK-dependent legacy mappings.
+    for member, _classification in filtered_members:
         occurrence = existing_occs.get(member.id) or db.get(CatalogOccurrence, member.id)
         source_revision = f"{asset.content_fingerprint}:{member.crc}:{member.size}"
         if occurrence is None:
@@ -331,6 +1199,12 @@ def sync_zip_member_items(
             occurrence.item_id = member.id
             occurrence.member_key = member.name
             occurrence.source_revision = source_revision
+    db.flush()
+
+    # Pass 3: upsert legacy mappings and CatalogApplications in one batch.
+    evidence = "ZIP member extension classification"
+    for member, classification in filtered_members:
+        sync_legacy_mapping(db, "zip_member", member.id, member.id, member.id)
 
         by_app = existing_apps_by_item.get(member.id, {})
         for name, link in by_app.items():

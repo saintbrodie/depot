@@ -12,6 +12,15 @@ from sqlalchemy import create_engine
 from app.config import get_settings
 from app.services import schema
 
+CURRENT_HEAD = schema.ITEM_CURATION
+
+_PROTECTED_PROJECTIONS = {
+    "asset_tags": "id, asset_id, tag_id, added_by, created_at",
+    "collection_assets": "id, collection_id, asset_id, added_by, created_at",
+    "favorites": "id, user_id, asset_id, created_at",
+    "asset_notes": "id, asset_id, user_id, content, visibility, created_at, updated_at",
+}
+
 
 @pytest.fixture
 def catalog(tmp_path, monkeypatch):
@@ -79,14 +88,16 @@ def _legacy(path: Path, versioned: bool) -> None:
 
 def _protected_rows(path: Path):
     with closing(sqlite3.connect(path)) as db:
-        return {
-            table: db.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
-            for table in (
-                "libraries", "users", "assets", "asset_versions", "asset_links", "asset_previews", "tags",
-                "asset_tags", "collections", "collection_assets", "favorites", "asset_notes",
-                "download_history", "background_jobs", "asset_embeddings",
-            )
-        }
+        out = {}
+        for table in (
+            "libraries", "users", "assets", "asset_versions", "asset_links", "asset_previews", "tags",
+            "asset_tags", "collections", "collection_assets", "favorites", "asset_notes",
+            "download_history", "background_jobs", "asset_embeddings",
+        ):
+            cols = _PROTECTED_PROJECTIONS.get(table, "*")
+            where = " WHERE asset_id IS NOT NULL" if table in _PROTECTED_PROJECTIONS else ""
+            out[table] = db.execute(f"SELECT {cols} FROM {table}{where} ORDER BY id").fetchall()
+        return out
 
 
 def _migrate():
@@ -115,7 +126,7 @@ def test_legacy_upgrade_is_repeatable_and_recovers_offline_catalog(catalog, vers
         saved.backup(copy)
     assert _protected_rows(restored) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(schema.CATALOG_PERFORMANCE,)]
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(CURRENT_HEAD,)]
         assert db.execute("SELECT id, asset_id, handler_id FROM catalog_items").fetchall() == [
             ("asset-1", "asset-1", "unreal"),
         ]
@@ -156,7 +167,7 @@ def test_photography_upgrade_keeps_foundation_policy_records(catalog):
     _migrate()
     assert _protected_rows(catalog) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.CATALOG_PERFORMANCE,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (CURRENT_HEAD,)
         assert db.execute("SELECT owner, allowed_operations_json FROM catalog_occurrences").fetchone() == (
             "Fixture owner", '["search","preview"]',
         )
@@ -199,7 +210,7 @@ def test_local_ai_upgrade_preserves_zip_exports_and_legacy_embeddings(catalog):
     _migrate()
     assert _protected_rows(catalog) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.CATALOG_PERFORMANCE,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (CURRENT_HEAD,)
         assert db.execute("SELECT id, vector_json FROM asset_embeddings").fetchall() == [("embedding-1", "[0.2,0.3]")]
         assert db.execute("SELECT job_id, request_key FROM zip_export_requests").fetchall() == [("job-1", "req-key-1")]
         assert db.execute("SELECT * FROM inference_hosts").fetchall() == []
@@ -226,7 +237,7 @@ def test_universal_ui_upgrade_preserves_local_ai_state(catalog):
     _migrate()
     assert _protected_rows(catalog) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.CATALOG_PERFORMANCE,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (CURRENT_HEAD,)
         assert db.execute("SELECT id, name FROM inference_hosts").fetchall() == [("host-1", "LAN Host")]
         assert db.execute("SELECT * FROM smart_collections").fetchall() == []
         assert db.execute("SELECT * FROM bulk_change_batches").fetchall() == []
@@ -256,7 +267,7 @@ def test_catalog_performance_upgrade_preserves_universal_ui_state(catalog):
     _migrate()
     assert _protected_rows(catalog) == before
     with closing(sqlite3.connect(catalog)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.CATALOG_PERFORMANCE,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (CURRENT_HEAD,)
         assert db.execute("SELECT id, name FROM smart_collections").fetchall() == [("sc-1", "Videos")]
         assert db.execute("SELECT id, action FROM bulk_change_batches").fetchall() == [("bb-1", "add_tags")]
         idx_names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
@@ -270,6 +281,71 @@ def test_catalog_performance_upgrade_preserves_universal_ui_state(catalog):
         } <= idx_names
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_item_curation_upgrade_from_0008_preserves_mismatched_ids_and_photo_curation(catalog):
+    """Upgrading from 0008->0010 maps mismatched CatalogItem.id!=Asset.id and imports photo_* curation."""
+    _legacy(catalog, True)
+    with closing(sqlite3.connect(catalog)) as db, db:
+        for filename in (
+            "catalog_0002.sql", "photography_0003.sql", "delivery_0004.sql",
+            "zip_exports_0005.sql", "local_ai_0006.sql", "universal_ui_0007.sql",
+            "catalog_perf_0008.sql",
+        ):
+            db.executescript((schema.MIGRATIONS / filename).read_text(encoding="utf-8"))
+        # Mismatched CatalogItem.id vs Asset.id
+        _insert(
+            db, "catalog_items", id="item-mismatched-1", library_id="library-1", asset_id="asset-1",
+            kind="package", format="zip", handler_id="unreal", handler_revision="1",
+        )
+        _insert(
+            db, "catalog_occurrences", id="occ-mismatched-1", item_id="item-mismatched-1",
+            container_asset_id="asset-1", member_key="", source_revision="original-revision",
+            license_status="known", allowed_operations_json='["search","preview","download"]',
+        )
+        # Photo group with photo-only curation tables populated
+        _insert(
+            db, "catalog_items", id="pg-1", library_id="library-1",
+            kind="photograph", format="photo_group", handler_id="photography", handler_revision="1",
+        )
+        _insert(db, "photo_groups", id="pg-1", library_id="library-1", capture_key="cap-1", folder="Photos")
+        _insert(db, "photo_favorites", group_id="pg-1", user_id="artist")
+        _insert(db, "photo_tags", group_id="pg-1", tag_id="tag-1")
+        _insert(db, "photo_collections", collection_id="collection-1", group_id="pg-1")
+        db.execute("UPDATE alembic_version SET version_num = ?", (schema.CATALOG_PERFORMANCE,))
+
+    before = _protected_rows(catalog)
+    _migrate()
+    _migrate()
+    assert _protected_rows(catalog) == before
+
+    with closing(sqlite3.connect(catalog)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (CURRENT_HEAD,)
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        # Mismatched item_id resolved through catalog_legacy_mappings onto every physical curation row
+        assert db.execute(
+            "SELECT item_id FROM catalog_legacy_mappings WHERE legacy_kind='asset' AND legacy_id='asset-1'"
+        ).fetchone() == ("item-mismatched-1",)
+        assert db.execute("SELECT item_id FROM asset_tags WHERE id='asset-tag-1'").fetchone() == ("item-mismatched-1",)
+        assert db.execute("SELECT item_id FROM favorites WHERE id='favorite-artist'").fetchone() == ("item-mismatched-1",)
+        assert db.execute("SELECT item_id FROM collection_assets WHERE id='collection-item-1'").fetchone() == ("item-mismatched-1",)
+        assert db.execute("SELECT item_id FROM asset_notes WHERE id='note-artist'").fetchone() == ("item-mismatched-1",)
+        # Photo group curation imported deterministically with asset_id NULL
+        assert db.execute(
+            "SELECT item_id, asset_id, provenance FROM favorites WHERE item_id='pg-1' AND user_id='artist'"
+        ).fetchone() == ("pg-1", None, "migrated_photo_group")
+        assert db.execute(
+            "SELECT item_id, asset_id, provenance FROM asset_tags WHERE item_id='pg-1' AND tag_id='tag-1'"
+        ).fetchone() == ("pg-1", None, "migrated_photo_group")
+        assert db.execute(
+            "SELECT item_id, asset_id, provenance FROM collection_assets WHERE item_id='pg-1' AND collection_id='collection-1'"
+        ).fetchone() == ("pg-1", None, "migrated_photo_group")
+        # Legacy photo_group mapped in catalog_groups + catalog_legacy_mappings
+        assert db.execute("SELECT group_kind FROM catalog_groups WHERE item_id='pg-1'").fetchone() == ("photo_group",)
+        assert db.execute(
+            "SELECT item_id FROM catalog_legacy_mappings WHERE legacy_kind='photo_group' AND legacy_id='pg-1'"
+        ).fetchone() == ("pg-1",)
 
 
 @pytest.mark.parametrize("problem", ["drift", "newer", "partial"])
@@ -296,7 +372,7 @@ def test_interrupted_upgrade_rolls_back_before_successful_retry(catalog, monkeyp
 
     def fail_after_migration(connection, revision):
         real_verify(connection, revision)
-        if phase == "backfill" and revision == schema.CATALOG_PERFORMANCE:
+        if phase == "backfill" and revision == CURRENT_HEAD:
             raise InterruptedError("before committing the backfill")
 
     from sqlalchemy import event

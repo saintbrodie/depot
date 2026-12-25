@@ -70,6 +70,7 @@ def create_app() -> FastAPI:
     app.include_router(libraries.router)
     app.include_router(assets.router)
     app.include_router(assets.search_router)
+    app.include_router(assets.items_router)
     app.include_router(downloads.router)
     app.include_router(media.router)
     app.include_router(organization.router)

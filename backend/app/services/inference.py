@@ -824,6 +824,9 @@ def review_ai_suggestion(db: Session, suggestion_id: str, reviewer_id: str, deci
             overrides.add("category_id")
             asset.manual_override_fields_json = json.dumps(sorted(overrides))
         elif sug.field_name == "tags":
+            from app.services.catalog import resolve_item_id_for_asset
+
+            item_id = resolve_item_id_for_asset(db, asset.id) or asset.id
             tag_list = value if isinstance(value, list) else [str(value)]
             for raw_tag in tag_list:
                 clean = str(raw_tag).strip()
@@ -835,8 +838,8 @@ def review_ai_suggestion(db: Session, suggestion_id: str, reviewer_id: str, deci
                     tag = Tag(name=clean, slug=tslug)
                     db.add(tag)
                     db.flush()
-                if db.scalar(select(AssetTag.id).where(AssetTag.asset_id == asset.id, AssetTag.tag_id == tag.id)) is None:
-                    db.add(AssetTag(asset_id=asset.id, tag_id=tag.id, added_by=reviewer_id))
+                if db.scalar(select(AssetTag.id).where(AssetTag.item_id == item_id, AssetTag.tag_id == tag.id)) is None:
+                    db.add(AssetTag(item_id=item_id, asset_id=asset.id, tag_id=tag.id, added_by=reviewer_id))
         sync_asset_fts(db, asset.id)
 
     sug.decision = decision

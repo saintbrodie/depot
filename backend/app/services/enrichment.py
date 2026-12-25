@@ -16,6 +16,7 @@ import os
 import re
 import time
 import zipfile
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,9 +36,124 @@ from app.models.library import Library
 from app.models.taxonomy import AssetTag, Tag
 from app.services.descriptors import extract_ue_versions, slugify
 from app.services.search import sync_asset_fts
-from app.services.shortcuts import extract_fab_listing_id
+from app.services.shortcuts import detect_marketplace, extract_fab_listing_id, normalize_url
 
 logger = logging.getLogger(__name__)
+
+# ---- Provider-neutral ProductRecord v1 contract (Phase 2A / Milestone M) ----
+
+PRODUCT_RECORD_SCHEMA_VERSION = "1"
+
+
+@dataclass(frozen=True, slots=True)
+class FieldObservation:
+    source: str
+    observed_at: str
+    evidence: str
+    status: str = "active"  # active | stale | revoked | superseded
+
+
+@dataclass(frozen=True, slots=True)
+class ArtworkDescriptor:
+    media_type: str  # image | video
+    sort_order: int
+    public_reference: str
+    attribution: str | None = None
+    permitted_operations: tuple[str, ...] = ()
+    expires_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompatibilityClaim:
+    application: str
+    version_range: str | None = None
+    evidence: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseDescriptor:
+    release_id: str | None = None
+    label: str = ""
+    released_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CreatorCredit:
+    name: str
+    role: str = "creator"
+
+
+@dataclass(frozen=True, slots=True)
+class ProductRecord:
+    schema_version: str = PRODUCT_RECORD_SCHEMA_VERSION
+    provider: str = ""
+    provider_product_id: str | None = None
+    canonical_url: str = ""
+    title: str | None = None
+    description: str | None = None
+    creator_credits: tuple[CreatorCredit, ...] = ()
+    original_publisher: str | None = None
+    marketplace: str | None = None
+    categories: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    listed_compatibility: tuple[CompatibilityClaim, ...] = ()
+    releases: tuple[ReleaseDescriptor, ...] = ()
+    listing_license_text: str | None = None
+    listing_license_reference: str | None = None
+    permitted_artwork: tuple[ArtworkDescriptor, ...] = ()
+    source_url: str = ""
+    access_method: str = "local_only"
+    fetched_at: str | None = None
+    expires_at: str | None = None
+    policy_revision: str = "disabled"
+    partial_coverage: bool = True
+    field_observations: dict[str, FieldObservation] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderIdentification:
+    provider_key: str
+    canonical_url: str
+    product_id: str | None
+    recognition_evidence: str
+
+
+_PROVIDER_APPROVED_OPERATIONS: dict[str, frozenset[str]] = {
+    "fab": frozenset(),
+    "polyhaven": frozenset(),
+    "sketchfab": frozenset(),
+    "generic": frozenset(),
+}
+
+
+def identify(reference: str) -> ProviderIdentification:
+    """Pure local normalization of a URL or identifier reference. Makes zero network calls."""
+    cleaned = (reference or "").strip()
+    if not cleaned:
+        return ProviderIdentification("unknown", "", None, "empty_reference")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ProviderIdentification("unknown", cleaned, None, "non_http_reference")
+    canonical = normalize_url(cleaned)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host in ("fab.com", "www.fab.com"):
+        pid = extract_fab_listing_id(canonical)
+        if pid:
+            return ProviderIdentification("fab", f"https://www.fab.com/listings/{pid}", pid, "fab_listing_uuid")
+        return ProviderIdentification("fab", canonical, None, "fab_host_reference")
+    if host in ("polyhaven.com", "www.polyhaven.com") and path.startswith("/a/"):
+        slug = path.split("/a/", 1)[1].strip("/").split("/", 1)[0]
+        if slug:
+            return ProviderIdentification("polyhaven", f"https://polyhaven.com/a/{slug}", slug, "polyhaven_asset_slug")
+    if host in ("sketchfab.com", "www.sketchfab.com") and ("/3d-models/" in path or "/models/" in path):
+        seg = "/3d-models/" if "/3d-models/" in path else "/models/"
+        tail = path.split(seg, 1)[1].strip("/").split("/", 1)[0]
+        m = re.search(r"([0-9a-f]{32})$", tail.lower())
+        pid = m.group(1) if m else None
+        return ProviderIdentification("sketchfab", canonical, pid, "sketchfab_model_url")
+    provider = detect_marketplace(canonical)
+    return ProviderIdentification(provider if provider != "other" else "unknown", canonical, None, "host_reference")
 
 USER_AGENT = "DepotAssetLibrary/0.1 (Internal read-only asset catalog metadata fetcher)"
 _OG_RE = re.compile(
@@ -369,10 +485,13 @@ def _is_challenge_page(status_code: int, body: str) -> bool:
 
 def _attach_tags(db: Session, asset: Asset, tag_names: list[str], cap: int = 18) -> int:
     """Create missing Tag rows and attach them to `asset` as real searchable AssetTag rows."""
+    from app.services.catalog import resolve_item_id_for_asset
+
     # Flush any pending tag/link inserts first so autoflush=False never creates duplicate AssetTag rows.
     db.flush()
+    item_id = resolve_item_id_for_asset(db, asset.id) or asset.id
     existing_tag_ids: set[str] = set(
-        db.scalars(select(AssetTag.tag_id).where(AssetTag.asset_id == asset.id)).all()
+        db.scalars(select(AssetTag.tag_id).where(AssetTag.item_id == item_id)).all()
     )
     existing_slugs: set[str] = {
         at.tag.slug for at in asset.asset_tags if at.tag is not None
@@ -395,7 +514,7 @@ def _attach_tags(db: Session, asset: Asset, tag_names: list[str], cap: int = 18)
             db.add(tag)
             db.flush()
         if tag.id not in existing_tag_ids:
-            db.add(AssetTag(asset_id=asset.id, tag_id=tag.id))
+            db.add(AssetTag(item_id=item_id, asset_id=asset.id, tag_id=tag.id))
             existing_tag_ids.add(tag.id)
             existing_slugs.add(tag.slug)
             added += 1
