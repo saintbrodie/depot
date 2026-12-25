@@ -299,3 +299,54 @@ class CatalogProductField(CatalogBase):
     status: Mapped[str] = mapped_column(String(24), default="active")
     observed_at: Mapped[str] = mapped_column(String(40), default="")
     expires_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+
+class DeliveryManifest(CatalogBase):
+    __tablename__ = "delivery_manifests"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('planned', 'staged', 'completed', 'failed', 'expired', 'revoked', 'cancelled')",
+            name="ck_delivery_manifest_status",
+        ),
+        Index("ix_delivery_manifests_item", "item_id", "status"),
+        Index("ix_delivery_manifests_rev", "item_id", "selection_revision"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey(CatalogItem.id, ondelete="CASCADE"))
+    requester_user_id: Mapped[str | None] = mapped_column(ForeignKey(User.id, ondelete="SET NULL"), nullable=True)
+    token_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    scope: Mapped[str] = mapped_column(String(32))
+    version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    selection_revision: Mapped[str] = mapped_column(String(128))
+    policy_revision: Mapped[str] = mapped_column(String(128), default="")
+    output_type: Mapped[str] = mapped_column(String(32))
+    output_filename: Mapped[str] = mapped_column(String(512))
+    member_count: Mapped[int] = mapped_column(Integer, default=0)
+    source_bytes_total: Mapped[int] = mapped_column(BigInteger, default=0)
+    output_bytes_total: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    manifest_digest: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(String(24), default="planned")
+    blocker_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    staged_filename: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    attribution_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[str] = mapped_column(String(40), default="")
+    completed_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    expires_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+
+class DeliveryMember(CatalogBase):
+    __tablename__ = "delivery_members"
+    __table_args__ = (
+        Index("ix_delivery_members_occ", "occurrence_id"),
+    )
+
+    manifest_id: Mapped[str] = mapped_column(ForeignKey(DeliveryManifest.id, ondelete="CASCADE"), primary_key=True)
+    ordinal: Mapped[int] = mapped_column(Integer, primary_key=True)
+    occurrence_id: Mapped[str | None] = mapped_column(ForeignKey(CatalogOccurrence.id, ondelete="SET NULL"), nullable=True)
+    source_relative_path: Mapped[str] = mapped_column(String(1024))
+    output_name: Mapped[str] = mapped_column(String(1024))
+    role: Mapped[str] = mapped_column(String(32), default="payload")
+    source_revision: Mapped[str] = mapped_column(String(128), default="")
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)

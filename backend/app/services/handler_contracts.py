@@ -95,10 +95,35 @@ class DiscoveryRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class GroupMemberObservation:
+    relative_path: str
+    role: str = "component"
+    sort_order: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class GroupObservation:
+    """Proposed product/pack or virtual sequence group observed from closed directory inventory."""
+
+    group_kind: str  # product_pack | sequence
+    boundary_key: str
+    title: str
+    kind: str
+    format: str
+    rule_name: str
+    members: tuple[GroupMemberObservation, ...]
+    parent_relative_path: str | None = None
+    product_kind: str = "pack"
+    evidence_revision: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class DiscoveryResult:
     assets: tuple[DiscoveredAsset, ...]
     coverage: ScanCoverage
     warnings: tuple[str, ...] = ()
+    groups: tuple[GroupObservation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

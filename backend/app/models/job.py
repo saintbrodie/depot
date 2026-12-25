@@ -50,9 +50,11 @@ class DownloadHistory(Base):
     __tablename__ = "download_history"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    asset_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, index=True
+    asset_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    item_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    manifest_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     version_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("asset_versions.id", ondelete="SET NULL"), nullable=True
     )
@@ -62,6 +64,7 @@ class DownloadHistory(Base):
     filename: Mapped[str] = mapped_column(String(512), nullable=False)
     bytes_sent: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     delivery_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="direct")  # direct|zip_cache|zip_stream
+    completion_status: Mapped[str] = mapped_column(String(24), nullable=False, default="completed")
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, index=True)
 

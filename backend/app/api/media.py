@@ -32,10 +32,28 @@ def serve_preview(
     db: Session = Depends(get_db),
 ):
     preview = db.get(AssetPreview, preview_id)
-    if preview is None:
+    if preview is None or preview.state in ("revoked", "stale"):
         raise HTTPException(status_code=404, detail="Preview not found")
-    asset = visible_asset(db, preview.asset_id, user.id, Operation.PREVIEW)
-    if asset is None:
+    asset = None
+    if preview.asset_id is not None:
+        asset = visible_asset(db, preview.asset_id, user.id, Operation.PREVIEW)
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Preview not found")
+    elif preview.item_id is not None:
+        from sqlalchemy import select
+        from app.models.catalog import CatalogOccurrence
+        from app.services.catalog_access import library_access
+
+        item = db.get(CatalogItem, preview.item_id)
+        if item is None or db.scalar(
+            select(Library.id).where(Library.id == item.library_id, library_access(Library.id, user.id, Operation.PREVIEW))
+        ) is None:
+            raise HTTPException(status_code=404, detail="Preview not found")
+        if preview.input_occurrence_id is not None:
+            occ = db.get(CatalogOccurrence, preview.input_occurrence_id)
+            if occ is None or visible_asset(db, occ.container_asset_id, user.id, Operation.PREVIEW) is None:
+                raise HTTPException(status_code=404, detail="Preview not found")
+    else:
         raise HTTPException(status_code=404, detail="Preview not found")
 
     settings = get_settings()
@@ -68,6 +86,8 @@ def serve_preview(
             raise HTTPException(status_code=403, detail="Invalid preview path")
 
     # Only the legacy browser workflow retains companion-file fallback.
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Preview file unavailable")
     item = db.get(CatalogItem, asset.id)
     if (
         preview.origin == "photography"

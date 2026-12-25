@@ -91,6 +91,7 @@ _MOTION_PROJECT_EXTS: dict[str, tuple[str, str, tuple[str, ...]]] = {
 _MOTION_FOOTAGE_DIRS = frozenset({
     "(footage)",
     "footage",
+    "media",
     "(sourceimages)",
     "sourceimages",
     "pre-rendered elements",
@@ -122,6 +123,111 @@ _PBR_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", 
 _UNITY_VERSION_RE = re.compile(r"m_EditorVersion:\s*([0-9]+\.[0-9]+[^\s]*)", re.IGNORECASE)
 _GODOT_NAME_RE = re.compile(r'^\s*config/name\s*=\s*"([^"]{1,160})"', re.MULTILINE)
 _GODOT_FEATURES_RE = re.compile(r'config/features\s*=\s*PackedStringArray\(([^)]+)\)')
+_LOCAL_DOC_MAX_BYTES = 64 * 1024
+_PBR_SUFFIX_RE = re.compile(
+    r"(?:[ _.-]+(?:1k|2k|4k|8k|16k|lod\d+))?"
+    r"[ _.-]+(?:base[_ -]?color|basecolor|albedo|diffuse|diff|col|color|normal(?:[_ -]?(?:gl|dx))?|nrm|nor|"
+    r"roughness|rough|rgh|metallic|metalness|metal|met|ambient[_ -]?occlusion|ao|occ|occlusion|"
+    r"height|disp|displacement|bump|emissive|emission|opacity|alpha|mask|specular|spec|gloss|glossiness|"
+    r"orm|arm|rma|mra|preview|thumb(?:nail)?)$",
+    re.IGNORECASE,
+)
+
+
+def _read_bounded_text(path: Path, max_bytes: int = 16384) -> str | None:
+    """Safely read up to `max_bytes` from a regular file after checking bounds."""
+    try:
+        info = path.lstat()
+        if info.st_size <= 0 or info.st_size > 16 * 1024 * 1024:
+            return None
+        with path.open("rb") as handle:
+            raw = handle.read(max_bytes)
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _pbr_base_stem(filename: str) -> str:
+    stem = os.path.splitext(filename)[0]
+    cleaned = _PBR_SUFFIX_RE.sub("", stem)
+    # Strip trailing resolution token if another remained (e.g. OakFloor_4K -> OakFloor)
+    cleaned = re.sub(r"[ _.-]+(?:1k|2k|4k|8k|16k)$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip(" _.-").casefold()
+
+
+def _collect_local_product_evidence(
+    directory: Path,
+    root: Path,
+    files: list[os.DirEntry],
+) -> tuple[list[Any], dict[str, Any], str | None, str | None]:
+    """Read local shortcuts (.url/.webloc) and bounded docs/manifests without any network requests."""
+    import json
+    from app.services.shortcuts import parse_shortcut_file
+
+    links: list[Any] = []
+    evidence: dict[str, Any] = {}
+    description_hint: str | None = None
+    publisher_hint: str | None = None
+
+    for entry in files:
+        ext = os.path.splitext(entry.name)[1].casefold()
+        name_low = entry.name.casefold()
+        path = Path(entry.path)
+        if ext in SHORTCUT_EXTENSIONS:
+            try:
+                rel_file = path.relative_to(root).as_posix()
+                parsed = parse_shortcut_file(path)
+                if parsed is not None:
+                    parsed.source_file = rel_file
+                    links.append(parsed)
+            except (OSError, ValueError):
+                continue
+        elif name_low in ("package.json", "manifest.json", "product.json"):
+            text = _read_bounded_text(path, max_bytes=_LOCAL_DOC_MAX_BYTES)
+            if not text:
+                continue
+            try:
+                data = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                if isinstance(data.get("product_id") or data.get("id"), str):
+                    evidence["local_product_id"] = str(data.get("product_id") or data.get("id"))[:120]
+                if isinstance(data.get("publisher") or data.get("author"), str):
+                    val = str(data.get("publisher") or data.get("author")).strip()[:160]
+                    if val:
+                        publisher_hint = val
+                        evidence["publisher"] = val
+                elif isinstance(data.get("author"), dict) and isinstance(data["author"].get("name"), str):
+                    val = data["author"]["name"].strip()[:160]
+                    if val:
+                        publisher_hint = val
+                        evidence["publisher"] = val
+                if isinstance(data.get("description"), str) and data["description"].strip():
+                    description_hint = data["description"].strip()[:1000]
+                    evidence["description"] = description_hint
+                if isinstance(data.get("license"), str) and data["license"].strip():
+                    evidence["license"] = data["license"].strip()[:200]
+                if isinstance(data.get("version"), str) and data["version"].strip():
+                    evidence["version"] = data["version"].strip()[:64]
+                evidence["manifest_file"] = entry.name
+        elif name_low in ("readme.md", "readme.txt"):
+            text = _read_bounded_text(path, max_bytes=8192)
+            if text:
+                lines = [ln.strip().lstrip("#").strip() for ln in text.splitlines() if ln.strip()]
+                snippet = " ".join(lines[:4])[:600]
+                if snippet:
+                    evidence["readme_excerpt"] = snippet
+                    if not description_hint:
+                        description_hint = snippet
+        elif name_low in ("license.txt", "license.md", "license"):
+            text = _read_bounded_text(path, max_bytes=4096)
+            if text:
+                first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+                if first_line:
+                    evidence["license_excerpt"] = first_line[:240]
+
+    return links, evidence, description_hint, publisher_hint
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +412,7 @@ def _build_platform_bundle(
     extra_meta: dict[str, Any] | None = None,
     previews_override: list[DiscoveredPreview] | None = None,
     version_label: str | None = None,
+    files: list[os.DirEntry] | None = None,
 ) -> DiscoveredAsset:
     """Create a normalized single-card bundle asset for any supported creative platform."""
     rel_parts = relative.split("/")
@@ -326,6 +433,9 @@ def _build_platform_bundle(
         if previews_override is not None
         else _collect_local_previews(directory, root, max_depth=2, cfg=config)
     )
+    local_links, local_evidence, desc_hint, pub_hint = (
+        _collect_local_product_evidence(directory, root, files) if files else ([], {}, None, None)
+    )
     fingerprint = _compute_fingerprint(relative, st.st_mtime, total_size, f"{reason}:2:{pkg_format}:{file_count}")
     tech_meta: dict[str, Any] = {
         "discovery_reason": reason,
@@ -343,11 +453,15 @@ def _build_platform_bundle(
         tech_meta["platform"] = platform_meta
     if extra_meta:
         tech_meta.update(extra_meta)
+    if local_evidence:
+        tech_meta["local_product_evidence"] = local_evidence
     return DiscoveredAsset(
         relative_path=relative,
         title=title,
         original_name=directory.name,
         slug=slugify(title),
+        description=desc_hint or "",
+        publisher=pub_hint,
         category_slug=category_slug,
         subcategory=subcat,
         package_format=pkg_format,
@@ -369,6 +483,7 @@ def _build_platform_bundle(
             )
         ],
         previews=previews,
+        links=local_links,
         kind=kind,
         handler_id="automatic",
         applications=applications,
@@ -411,13 +526,11 @@ def match_platform_bundle(
         pv_file = Path(ps_dir.path) / "ProjectVersion.txt"
         unity_version: str | None = None
         if pv_file.is_file():
-            try:
-                head = pv_file.read_bytes()[:4096].decode("utf-8", errors="replace")
+            head = _read_bounded_text(pv_file, max_bytes=4096)
+            if head:
                 m = _UNITY_VERSION_RE.search(head)
                 if m:
                     unity_version = m.group(1)
-            except OSError:
-                pass
         if unity_version is not None or (Path(ps_dir.path) / "ProjectSettings.asset").is_file():
             return _build_platform_bundle(
                 root, directory, relative,
@@ -425,6 +538,7 @@ def match_platform_bundle(
                 applications=("unity",), reason="unity_project", config=config,
                 platform_meta={"ecosystem": "unity", "engine_version": unity_version},
                 version_label=f"Unity {unity_version}" if unity_version else "Unity Project",
+                files=files,
             )
 
     # 3. Godot Engine Project (project.godot)
@@ -432,8 +546,8 @@ def match_platform_bundle(
         pg_entry = next(f for f in files if f.name.casefold() == "project.godot")
         godot_name: str | None = None
         godot_ver: str | None = None
-        try:
-            text = Path(pg_entry.path).read_bytes()[:16384].decode("utf-8", errors="replace")
+        text = _read_bounded_text(Path(pg_entry.path), max_bytes=16384)
+        if text:
             nm = _GODOT_NAME_RE.search(text)
             if nm:
                 godot_name = nm.group(1).strip()
@@ -442,8 +556,6 @@ def match_platform_bundle(
                 ver_m = re.search(r'"(\d+\.\d+)"', fm.group(1))
                 if ver_m:
                     godot_ver = ver_m.group(1)
-        except OSError:
-            pass
         return _build_platform_bundle(
             root, directory, relative,
             pkg_format="godot", kind="godot_project", category_slug="complete-projects",
@@ -451,9 +563,10 @@ def match_platform_bundle(
             title_override=godot_name or None,
             platform_meta={"ecosystem": "godot", "engine_version": godot_ver},
             version_label=f"Godot {godot_ver}" if godot_ver else "Godot Project",
+            files=files,
         )
 
-    # 4. Adobe Motion / Video Template Pack (.aep/.aet/.aepx/.prproj/.drp + (Footage)/ or Footage/)
+    # 4. Adobe Motion / Video Template Pack (.aep/.aet/.aepx/.prproj/.drp + (Footage)/ or Footage/ or Media/)
     motion_lead = next(
         (
             _MOTION_PROJECT_EXTS[os.path.splitext(f.name)[1].casefold()]
@@ -469,6 +582,7 @@ def match_platform_bundle(
             pkg_format=pkg_fmt, kind=pkg_kind, category_slug="motion-video",
             applications=pkg_apps, reason="motion_project_bundle", config=config,
             platform_meta={"ecosystem": "motion", "project_format": pkg_fmt},
+            files=files,
         )
 
     # 5. Webfont Kit Bundle (folder named *webfont* with font files, or .woff/.woff2/.eot + .css/.html/.svg kit)
@@ -498,6 +612,7 @@ def match_platform_bundle(
             },
             previews_override=[],
             version_label="Webfont Kit",
+            files=files,
         )
 
     # 6. Blender / 3D Asset Pack (scene file + companion textures/maps subfolder, compact pack depth)
@@ -510,7 +625,6 @@ def match_platform_bundle(
             ),
             None,
         )
-        # Ensure sibling folders aren't unrelated category trees or nested archives
         non_tex_dirs = [d for d in dirs if d.name.casefold() not in (_DCC_TEXTURE_SUBDIRS | {"renders", "render", "preview", "previews", "source", "fbx", "obj"})]
         if scene_lead is not None and not non_tex_dirs:
             pkg_fmt, pkg_apps = scene_lead
@@ -519,18 +633,25 @@ def match_platform_bundle(
                 pkg_format=pkg_fmt, kind="model", category_slug="3d-models",
                 applications=pkg_apps, reason="dcc_3d_pack", config=config,
                 platform_meta={"ecosystem": pkg_apps[0] if pkg_apps else "3d", "scene_format": pkg_fmt},
+                files=files,
             )
 
-    # 7. PBR Material Pack (leaf folder of 2..16 texture maps with >= 2 distinct PBR roles e.g. albedo + normal/roughness)
+    # 7. PBR Material Pack (leaf folder of texture maps sharing a common base stem + >= 2 coherent PBR roles)
     if not dirs and 2 <= len(files) <= 16:
         pbr_files = [f for f in files if os.path.splitext(f.name)[1].casefold() in _PBR_IMAGE_EXTS]
-        if len(pbr_files) >= 2 and len(pbr_files) >= len(files) - 2:
+        if len(pbr_files) >= 2 and len(pbr_files) >= len(files) - 3:
             roles: dict[str, os.DirEntry] = {}
+            bases: set[str] = set()
             for entry in pbr_files:
                 role = detect_texture_map_role(entry.name)
-                if role and role not in roles:
-                    roles[role] = entry
-            if len(roles) >= 2 and ({"albedo", "normal"} & set(roles)):
+                if role:
+                    base = _pbr_base_stem(entry.name)
+                    if base:
+                        bases.add(base)
+                    if role not in roles:
+                        roles[role] = entry
+            # Require a common base stem (or at most 1 distinct base) so unrelated texture sets stay separate.
+            if len(roles) >= 2 and len(bases) <= 1 and ({"albedo", "normal"} & set(roles)):
                 cover_entry = (
                     roles.get("albedo")
                     or next((f for f in pbr_files if "preview" in f.name.casefold() or "thumb" in f.name.casefold()), None)
@@ -544,10 +665,35 @@ def match_platform_bundle(
                     pkg_format="pbr_material", kind="material_project", category_slug="materials",
                     applications=("blender", "unreal", "unity"),
                     reason="pbr_material_pack", config=config,
-                    platform_meta={"ecosystem": "pbr", "map_roles": sorted(roles.keys())},
+                    platform_meta={"ecosystem": "pbr", "map_roles": sorted(roles.keys()), "base_stem": next(iter(bases), "")},
                     extra_meta={"pbr_maps": {role: entry.name for role, entry in sorted(roles.items())}},
                     previews_override=previews,
                     version_label=f"PBR Material ({len(pbr_files)} maps)",
+                    files=files,
                 )
+
+    # 8. Trusted local product manifest pack (product.json / manifest.json / package.json + coherent creative leaves)
+    if file_names_lower & {"product.json", "manifest.json", "package.json"}:
+        video_exts = {".mov", ".mp4", ".mxf", ".mkv", ".avi", ".webm"}
+        audio_exts = {".wav", ".flac", ".mp3", ".ogg", ".aiff", ".m4a"}
+        model_exts = {".fbx", ".glb", ".gltf", ".obj", ".blend", ".usd", ".usdz", ".abc"}
+        media_files = [f for f in files if os.path.splitext(f.name)[1].casefold() in (video_exts | audio_exts | model_exts | _PBR_IMAGE_EXTS)]
+        if media_files or dirs:
+            exts_present = {os.path.splitext(f.name)[1].casefold() for f in media_files}
+            if exts_present & video_exts:
+                fmt, kind, cat, apps = "mov", "video_collection", "motion-video", ()
+            elif exts_present & audio_exts:
+                fmt, kind, cat, apps = "wav", "audio_pack", "audio", ()
+            elif exts_present & model_exts:
+                fmt, kind, cat, apps = "fbx", "model_pack", "3d-models", ("blender",)
+            else:
+                fmt, kind, cat, apps = "pack", "product", "miscellaneous", ()
+            return _build_platform_bundle(
+                root, directory, relative,
+                pkg_format=fmt, kind=kind, category_slug=cat,
+                applications=apps, reason="local_manifest_pack", config=config,
+                platform_meta={"ecosystem": "local_manifest", "manifest_present": True},
+                files=files,
+            )
 
     return None

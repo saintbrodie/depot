@@ -27,8 +27,8 @@ from app.services.discovery import (
 )
 from app.services.folder_delivery import BundleError
 from app.services.handler_contracts import (
-    AssetHandler, DiscoveryRequest, DiscoveryResult, GroupResult, ReadOnlyLibrary, RelationshipObservation,
-    ScanStatus,
+    AssetHandler, DiscoveryRequest, DiscoveryResult, GroupMemberObservation, GroupObservation,
+    GroupResult, ReadOnlyLibrary, RelationshipObservation, ScanStatus,
 )
 from app.services.photography import PHOTO_FORMATS, PhotographyHandler, _photo_item
 from app.services.platform_adapters import (
@@ -43,7 +43,162 @@ _HEADER_LIMIT = 64 * 1024
 _UNREAL_MAGIC = (b"\xc1\x83\x2a\x9e", b"\x9e\x2a\x83\xc1")
 _UNREAL_PAYLOAD_EXTS = frozenset({".uasset", ".umap"})
 _SEQUENCE_EXTS = frozenset({"png", "jpg", "jpeg", "tga", "tif", "tiff", "exr", "bmp", "webp"})
-_SEQUENCE_FRAME_RE = re.compile(r"^(?P<prefix>.+?)[ _.-]?(?P<num>\d{3,6})$")
+_SEQUENCE_FRAME_RE = re.compile(r"^(?P<prefix>.+?)(?P<sep>[ _.-]?)(?P<num>\d{3,6})$")
+_OPAQUE_BUNDLE_REASONS = frozenset({"macos_package_bundle"})
+_PRODUCT_PACK_REASONS = frozenset({
+    "unity_project",
+    "godot_project",
+    "motion_project_bundle",
+    "webfont_kit",
+    "dcc_3d_pack",
+    "pbr_material_pack",
+    "local_manifest_pack",
+})
+_LEAD_EXTS = frozenset({
+    "aep", "aet", "aepx", "prproj", "drp", "blend", "c4d", "ma", "mb", "max", "hip", "hipnc", "unity", "godot",
+})
+_DOC_NAMES = frozenset({"readme.md", "readme.txt", "license.txt", "license.md", "license"})
+_SIDECAR_EXTS = frozenset({"url", "webloc", "xmp", "meta"})
+
+
+def _classify_pack_member_role(pack: DiscoveredAsset, member: DiscoveredAsset) -> str:
+    name_low = PurePosixPath(member.relative_path).name.casefold()
+    ext = file_extension(name_low)
+    preview_paths = {p.relative_path for p in pack.previews}
+    if member.relative_path in preview_paths:
+        return "cover"
+    if name_low in _DOC_NAMES or ext in {"pdf", "txt", "md"}:
+        return "documentation"
+    if ext in _SIDECAR_EXTS or name_low in {"package.json", "manifest.json", "product.json"}:
+        return "sidecar"
+    if ext in _LEAD_EXTS or name_low == "project.godot":
+        return "lead"
+    return "component"
+
+
+def _propose_virtual_sequences(assets: list[DiscoveredAsset]) -> list[GroupObservation]:
+    """Propose virtual sequence groups (>=8 strictly contiguous frames) without mutating physical frames."""
+    buckets: dict[tuple[str, str, str, int, str], list[tuple[int, str, DiscoveredAsset]]] = defaultdict(list)
+    for asset in assets:
+        if asset.file_count != 1 or asset.package_format not in _SEQUENCE_EXTS:
+            continue
+        # Reject genuine camera captures (EXIF make/model or camera roll prefixes)
+        photo_meta = (asset.technical_metadata or {}).get("photography") or {}
+        if photo_meta.get("make") or photo_meta.get("model"):
+            continue
+        p = PurePosixPath(asset.relative_path)
+        stem = p.stem
+        match = _SEQUENCE_FRAME_RE.match(stem)
+        if not match:
+            continue
+        raw_prefix = match.group("prefix")
+        sep = match.group("sep") or ""
+        num_str = match.group("num")
+        clean_prefix = raw_prefix.strip(" _.-")
+        if not clean_prefix or clean_prefix.casefold() in _CAMERA_ROLL_PREFIXES:
+            continue
+        parent_dir = "" if p.parent.as_posix() == "." else p.parent.as_posix()
+        pad_width = len(num_str) if num_str.startswith("0") else 0
+        key = (parent_dir, clean_prefix.casefold(), sep, pad_width, asset.package_format)
+        buckets[key].append((int(num_str), clean_prefix, asset))
+
+    observations: list[GroupObservation] = []
+    for (parent_dir, _prefix_key, sep, pad_width, ext), items in sorted(buckets.items()):
+        if len(items) < _MIN_SEQUENCE_FRAMES:
+            continue
+        items.sort(key=lambda t: (t[0], t[2].relative_path))
+        frame_nums = [t[0] for t in items]
+        # Require strictly contiguous sequence with no duplicates and no gaps
+        if len(set(frame_nums)) != len(frame_nums):
+            continue
+        if frame_nums != list(range(frame_nums[0], frame_nums[0] + len(frame_nums))):
+            continue
+
+        display_prefix = clean_asset_title(items[0][1]) or items[0][1]
+        pattern = f"{items[0][1]}{sep}{'#' * (pad_width or 1)}.{ext}"
+        boundary_key = f"{parent_dir}/{pattern}" if parent_dir else pattern
+        members = tuple(
+            GroupMemberObservation(relative_path=asset.relative_path, role="frame", sort_order=frame_num)
+            for frame_num, _, asset in items
+        )
+        ev_digest = hashlib.sha256(
+            "\0".join(f"{m.sort_order}:{m.relative_path}" for m in members).encode("utf-8")
+        ).hexdigest()[:24]
+        observations.append(
+            GroupObservation(
+                group_kind="sequence",
+                boundary_key=boundary_key,
+                title=f"{display_prefix} Sequence",
+                kind="image_sequence",
+                format=ext,
+                rule_name="contiguous_render_sequence",
+                members=members,
+                parent_relative_path=None,
+                product_kind="standalone",
+                evidence_revision=ev_digest,
+                metadata={
+                    "frame_count": len(items),
+                    "first_frame": frame_nums[0],
+                    "last_frame": frame_nums[-1],
+                    "pattern": pattern,
+                },
+            )
+        )
+    return observations
+
+
+def _build_product_group_observations(assets: list[DiscoveredAsset]) -> list[GroupObservation]:
+    """Attach inventoried descendant leaves to their corroborated parent product/pack directory."""
+    packs = [
+        a for a in assets
+        if (a.technical_metadata or {}).get("discovery_reason") in _PRODUCT_PACK_REASONS
+    ]
+    if not packs:
+        return []
+    # Match deepest enclosing pack if nested
+    packs_by_depth = sorted(packs, key=lambda a: -len(a.relative_path))
+    members_by_pack: dict[str, list[GroupMemberObservation]] = defaultdict(list)
+    for leaf in assets:
+        reason = (leaf.technical_metadata or {}).get("discovery_reason")
+        if reason in _PRODUCT_PACK_REASONS:
+            continue
+        for pack in packs_by_depth:
+            prefix = pack.relative_path + "/"
+            if leaf.relative_path.startswith(prefix):
+                role = _classify_pack_member_role(pack, leaf)
+                members_by_pack[pack.relative_path].append(
+                    GroupMemberObservation(relative_path=leaf.relative_path, role=role)
+                )
+                break
+
+    observations: list[GroupObservation] = []
+    for pack in packs:
+        mems = sorted(members_by_pack.get(pack.relative_path, []), key=lambda m: (m.role != "lead", m.relative_path))
+        ordered = tuple(
+            GroupMemberObservation(relative_path=m.relative_path, role=m.role, sort_order=idx)
+            for idx, m in enumerate(mems)
+        )
+        ev_digest = hashlib.sha256(
+            "\0".join(f"{m.role}:{m.relative_path}" for m in ordered).encode("utf-8")
+        ).hexdigest()[:24]
+        reason = str((pack.technical_metadata or {}).get("discovery_reason") or "product_pack")
+        product_kind = "project" if reason in {"unity_project", "godot_project", "motion_project_bundle"} else "pack"
+        observations.append(
+            GroupObservation(
+                group_kind="product_pack",
+                boundary_key=pack.relative_path,
+                title=pack.title,
+                kind=pack.kind,
+                format=pack.package_format,
+                rule_name=reason,
+                members=ordered,
+                parent_relative_path=pack.relative_path,
+                product_kind=product_kind,
+                evidence_revision=ev_digest,
+                metadata={"local_product_evidence": (pack.technical_metadata or {}).get("local_product_evidence") or {}},
+            )
+        )
+    return observations
 _CAMERA_ROLL_PREFIXES = frozenset({
     "img", "dsc", "dscn", "dscf", "pxl", "mvimg", "crw", "_mg", "mg", "dcim", "photo", "pic",
 })
@@ -778,14 +933,20 @@ class AutomaticDiscoveryHandler(AssetHandler):
                             raise TraversalStopped(ScanStatus.CANCELLED)
                     return
 
-                # Pluggable non-Unreal platform bundle adapters (Apple iWork/macOS, Unity, Godot, Motion/AE, Webfont, 3D Pack, PBR Material).
+                # Pluggable non-Unreal platform bundle adapters (Apple iWork/macOS, Unity, Godot, Motion/AE, Webfont, 3D Pack, PBR Material, Manifest Pack).
                 bundle_asset = match_platform_bundle(root, directory, relative, dirs, files, config)
                 if bundle_asset is not None:
-                    if target is not None and target != relative:
-                        traversal.exclude(directory, "inside_other_package")
+                    reason = (bundle_asset.technical_metadata or {}).get("discovery_reason")
+                    if reason in _OPAQUE_BUNDLE_REASONS:
+                        if target is not None and target != relative:
+                            traversal.exclude(directory, "inside_other_package")
+                            return
+                        append(bundle_asset)
                         return
-                    append(bundle_asset)
-                    return
+                    # Phase 3A: Inventory before grouping — emit the pack anchor AND continue
+                    # traversing so useful companions stay individually indexed as members.
+                    if target is None or target == relative:
+                        append(bundle_asset)
 
                 # Corroborated Epic VaultCache package: data/ + valid JSON manifest.
                 if "data" in dir_names_lower and "manifest" in file_names_lower:
@@ -928,4 +1089,8 @@ class AutomaticDiscoveryHandler(AssetHandler):
         traversal.maybe_report(force=True)
         coverage = traversal.coverage()
         warnings.extend(f"{gap.reason}: {gap.relative_path or '.'}" for gap in coverage.gaps[:50])
-        return DiscoveryResult(tuple(assets), coverage, tuple(warnings[:50]))
+        group_observations: list[GroupObservation] = []
+        if target is None:
+            group_observations.extend(_build_product_group_observations(assets))
+            group_observations.extend(_propose_virtual_sequences(assets))
+        return DiscoveryResult(tuple(assets), coverage, tuple(warnings[:50]), tuple(group_observations))

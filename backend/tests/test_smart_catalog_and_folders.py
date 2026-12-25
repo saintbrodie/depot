@@ -109,16 +109,19 @@ def test_creative_bundle_and_sequence_collapsing(tmp_path: Path):
     res = AutomaticDiscoveryHandler({}, None).discover(reader, DiscoveryRequest())
     by_rel = {a.relative_path: a for a in res.assets}
 
-    # AE bundle collapsed to 1 pack, zero loose (Footage) frames
+    # AE bundle detected as pack AND useful inner files inventoried as members (Phase 3A: inventory before grouping)
     assert "Video/Logo Reveals/Phone Ad" in by_rel
     ae_pack = by_rel["Video/Logo Reveals/Phone Ad"]
     assert ae_pack.package_format == "aep"
     assert ae_pack.category_slug == "motion-video"
     assert ae_pack.kind == "motion_project"
-    assert not any("(Footage)" in p for p in by_rel)
-    assert ae_pack.previews  # picked up preview.jpg, not (Footage)
+    assert "Video/Logo Reveals/Phone Ad/Phone_Promo.aep" in by_rel
+    assert ae_pack.previews  # picked up preview.jpg
+    ae_group = next((g for g in res.groups if g.boundary_key == "Video/Logo Reveals/Phone Ad"), None)
+    assert ae_group is not None and ae_group.group_kind == "product_pack"
+    assert any(m.relative_path.endswith("Phone_Promo.aep") and m.role == "lead" for m in ae_group.members)
 
-    # Keynote bundle collapsed to 1 document, zero loose Data/ JPGs
+    # Keynote bundle remains an opaque macOS package document, zero loose Data/ JPGs
     assert "Keynote/Levi/Levi.key" in by_rel
     key_pack = by_rel["Keynote/Levi/Levi.key"]
     assert key_pack.package_format == "key"
@@ -126,12 +129,18 @@ def test_creative_bundle_and_sequence_collapsing(tmp_path: Path):
     assert key_pack.kind == "document"
     assert not any("Levi.key/Data" in p for p in by_rel)
 
-    # Phase 1A: Numbered render sequence collapse is suppressed until virtual sequence IDs exist;
-    # all 12 frames remain independently addressable physical assets (no middle-frame substitution).
+    # Phase 3A: All 12 frames remain independently addressable physical assets AND form 1 virtual sequence group!
     seq_frames = [a for a in res.assets if a.relative_path.startswith("VFX/Glow/RADIOWAVES GLOW")]
     assert len(seq_frames) == 12
     assert all(a.kind != "image_sequence" for a in seq_frames)
     assert "VFX/Glow/RADIOWAVES GLOW0001.png" in by_rel
+    glow_groups = [
+        g for g in res.groups
+        if g.group_kind == "sequence" and g.boundary_key.startswith("VFX/Glow/")
+    ]
+    assert len(glow_groups) == 1
+    assert len(glow_groups[0].members) == 12
+    assert [m.sort_order for m in glow_groups[0].members] == list(range(1, 13))
 
     # Camera roll NOT collapsed (all 10 remain individual photography assets)
     cam_assets = [a for a in res.assets if a.relative_path.startswith("Photos/Vacation/IMG_")]
@@ -375,11 +384,15 @@ def test_multi_platform_adapters_and_unreal_subtree_delegation(tmp_path: Path):
     assert "Models/SciFi_Crate" in by_rel
     assert by_rel["Models/SciFi_Crate"].category_slug == "3d-models"
     assert "blender" in by_rel["Models/SciFi_Crate"].applications
-    assert not any("crate_albedo.png" in p for p in by_rel)
+    # Phase 3A: useful companions remain individually indexed and linked to their parent pack
+    assert "Models/SciFi_Crate/Crate.blend" in by_rel
+    assert "Models/SciFi_Crate/textures/crate_albedo.png" in by_rel
+    crate_grp = next((g for g in res.groups if g.boundary_key == "Models/SciFi_Crate"), None)
+    assert crate_grp is not None and any(m.relative_path.endswith("crate_albedo.png") for m in crate_grp.members)
 
     assert "Fonts/AnotherBrushPen/anotherBrushPen_Webfont" in by_rel
     assert by_rel["Fonts/AnotherBrushPen/anotherBrushPen_Webfont"].category_slug == "fonts"
-    assert not any("anotherBrushPen-webfont.svg" in p for p in by_rel)
+    assert "Fonts/AnotherBrushPen/anotherBrushPen_Webfont/anotherBrushPen-webfont.woff" in by_rel
 
     assert "Materials/RedBrick" in by_rel
     pbr = by_rel["Materials/RedBrick"]
@@ -419,11 +432,11 @@ def test_rescan_refreshes_categories_prunes_superseded_children_and_serves_safe_
         wf.setframerate(8000)
         frames = b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(800))
         wf.writeframes(frames)
-    # AE bundle so we can verify stale child row pruning
-    ae_dir = root / "Video" / "IntroPack"
-    ae_dir.mkdir(parents=True)
-    (ae_dir / "Intro.aep").write_bytes(b"RIFX" + b"\x00" * 32)
-    _write_png(ae_dir / "(Footage)" / "clip_frame.png")
+    # Opaque Keynote bundle so we can verify preserved boundary-conflict child row
+    key_dir = root / "Decks" / "Pitch.key"
+    (key_dir / "Data").mkdir(parents=True)
+    (key_dir / "index.apxl").write_text("<presentation/>", encoding="utf-8")
+    _write_png(key_dir / "Data" / "slide_1.png")
 
     with factory() as db:
         lib = Library(name="RescanTest", library_type="automatic", root_path=str(root))
@@ -437,7 +450,7 @@ def test_rescan_refreshes_categories_prunes_superseded_children_and_serves_safe_
         assert first["status"] == "completed"
 
         # Simulate legacy stale state: badge.png mislabeled as photography, star.svg as miscellaneous,
-        # plus a stale collapsed child row inside Video/IntroPack/(Footage)/clip_frame.png
+        # plus a pre-existing child row inside opaque Decks/Pitch.key/Data/slide_1.png
         photo_cat = db.scalar(select(Category).where(Category.slug == "photography"))
         misc_cat = db.scalar(select(Category).where(Category.slug == "miscellaneous"))
         badge = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/badge.png"))
@@ -446,10 +459,10 @@ def test_rescan_refreshes_categories_prunes_superseded_children_and_serves_safe_
         star.category_id = misc_cat.id
         stale_child = Asset(
             library_id=lib_id,
-            relative_path="Video/IntroPack/(Footage)/clip_frame.png",
-            title="clip_frame",
-            original_name="clip_frame.png",
-            slug="clip-frame",
+            relative_path="Decks/Pitch.key/Data/slide_1.png",
+            title="slide_1",
+            original_name="slide_1.png",
+            slug="slide-1",
             category_id=photo_cat.id,
             package_format="png",
         )
@@ -469,7 +482,7 @@ def test_rescan_refreshes_categories_prunes_superseded_children_and_serves_safe_
         assert db.get(Category, badge.category_id).slug == "graphics"
         assert db.get(Category, star.category_id).slug == "graphics"
         assert db.get(Category, wav.category_id).slug == "audio"
-        assert db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Video/IntroPack/(Footage)/clip_frame.png")) is not None
+        assert db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Decks/Pitch.key/Data/slide_1.png")) is not None
         star_id = star.id
         wav_id = wav.id
         artist = db.scalar(select(User).where(User.username == "artist"))

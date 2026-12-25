@@ -12,13 +12,15 @@ from sqlalchemy import create_engine
 from app.config import get_settings
 from app.services import schema
 
-CURRENT_HEAD = schema.ITEM_CURATION
+CURRENT_HEAD = schema.DELIVERY_SNAPSHOTS
 
 _PROTECTED_PROJECTIONS = {
     "asset_tags": "id, asset_id, tag_id, added_by, created_at",
     "collection_assets": "id, collection_id, asset_id, added_by, created_at",
     "favorites": "id, user_id, asset_id, created_at",
     "asset_notes": "id, asset_id, user_id, content, visibility, created_at, updated_at",
+    "asset_previews": "id, asset_id, media_type, origin, source_relative_path, remote_url, cached_filename, mime_type, width, height, is_primary, sort_order, created_at",
+    "download_history": "id, asset_id, version_id, user_id, filename, bytes_sent, delivery_mode, ip_address, created_at",
 }
 
 

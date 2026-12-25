@@ -178,7 +178,20 @@ def generate_asset_derivatives(
         out_dir = settings.thumbnails_dir / asset.id
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        existing_derivatives = [p for p in asset.previews if p.origin.startswith("derivative_")]
+        existing_derivatives = list(
+            db.scalars(
+                select(AssetPreview).where(
+                    AssetPreview.asset_id == asset.id,
+                    AssetPreview.origin.like("derivative_%"),
+                )
+            ).all()
+        )
+        from app.services.catalog import resolve_catalog_item
+        from app.models.catalog import CatalogProduct
+
+        resolved_item, _, resolved_occ = resolve_catalog_item(db, asset.id)
+        item_id_val = resolved_item.id if resolved_item is not None else None
+        occ_id_val = resolved_occ.id if resolved_occ is not None else None
         published_paths: list[Path] = []
         new_preview_rows: list[AssetPreview] = []
 
@@ -209,6 +222,8 @@ def generate_asset_derivatives(
                 published_paths.append(dest)
                 new_preview_rows.append(AssetPreview(
                     asset_id=asset.id,
+                    item_id=item_id_val,
+                    input_occurrence_id=occ_id_val,
                     media_type=out.media_type,
                     origin=out.origin,
                     cached_filename=rel_name,
@@ -217,6 +232,10 @@ def generate_asset_derivatives(
                     height=out.height,
                     is_primary=out.is_primary,
                     sort_order=out.sort_order,
+                    source_revision=rev_hash,
+                    profile=out.origin,
+                    generator_revision=result.tool_version[:64],
+                    state="ready",
                 ))
 
             published_resolved = {p.resolve() for p in published_paths}
@@ -230,8 +249,18 @@ def generate_asset_derivatives(
                         pass
                 db.delete(old)
 
+        db.flush()
         for row in new_preview_rows:
             db.add(row)
+        db.flush()
+        if item_id_val and new_preview_rows:
+            prod = db.get(CatalogProduct, item_id_val)
+            if prod is not None and not prod.cover_preview_id:
+                primary_img = next((r for r in new_preview_rows if r.media_type == "image" and r.is_primary), None) or next(
+                    (r for r in new_preview_rows if r.media_type == "image"), None
+                )
+                if primary_img is not None:
+                    prod.cover_preview_id = primary_img.id
 
         tech = json.loads(asset.technical_metadata_json or "{}")
         media_entry = dict(result.metadata)

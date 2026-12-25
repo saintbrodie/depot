@@ -27,6 +27,7 @@ UNIVERSAL_UI = "0007_universal_ui"
 CATALOG_PERFORMANCE = "0008_catalog_performance"
 ITEM_IDENTITY = "0009_item_identity"
 ITEM_CURATION = "0010_item_curation"
+DELIVERY_SNAPSHOTS = "0011_delivery_snapshots"
 MIGRATIONS = PROJECT_ROOT / "backend" / "alembic"
 _SCHEMA_FILES = {
     BASELINE: "baseline_0001.sql",
@@ -39,6 +40,7 @@ _SCHEMA_FILES = {
     CATALOG_PERFORMANCE: "catalog_perf_0008.sql",
     ITEM_IDENTITY: "item_identity_0009.sql",
     ITEM_CURATION: "item_curation_0010.sql",
+    DELIVERY_SNAPSHOTS: "delivery_snapshots_0011.sql",
 }
 
 

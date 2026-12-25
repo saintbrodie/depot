@@ -49,6 +49,9 @@ export function formatMarketplaceLabel(m: string): string {
   const map: Record<string, string> = {
     fab: 'Fab',
     ue_marketplace: 'UE Marketplace',
+    polyhaven: 'Poly Haven',
+    sketchfab: 'Sketchfab',
+    unity_asset_store: 'Unity Asset Store',
     synty: 'Synty Store',
     worldbld: 'WorldBLD',
     gumroad: 'Gumroad',
@@ -136,4 +139,55 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
   return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+export async function planItemDelivery(
+  itemId: string,
+  params: {
+    scope?: string;
+    version_id?: string | null;
+    selected_member_ids?: string[];
+  } = {},
+) {
+  return api<import('./types').DeliveryPlan>(`/api/items/${encodeURIComponent(itemId)}/delivery-plan`, {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function executeItemDeliveryDownload(
+  itemId: string,
+  params: {
+    scope?: string;
+    version_id?: string | null;
+    selected_member_ids?: string[];
+    selection_revision?: string;
+  },
+  fallbackFilename: string,
+): Promise<void> {
+  const resp = await fetch(`/api/items/${encodeURIComponent(itemId)}/deliver`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!resp.ok) {
+    let msg = `Delivery failed (${resp.status})`;
+    try {
+      const data = await resp.json();
+      if (typeof data.detail === 'string') msg = data.detail;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(resp.status, msg);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fallbackFilename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }

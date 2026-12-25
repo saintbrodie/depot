@@ -141,9 +141,11 @@ class AssetPreview(Base):
     __tablename__ = "asset_previews"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    asset_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, index=True
+    asset_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("assets.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    item_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    input_occurrence_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     media_type: Mapped[str] = mapped_column(String(16), nullable=False, default="image")  # image | video
     origin: Mapped[str] = mapped_column(String(32), nullable=False, default="local")  # local | marketplace | manual
     source_relative_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
@@ -154,6 +156,10 @@ class AssetPreview(Base):
     height: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    source_revision: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    profile: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    generator_revision: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="ready")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     asset = relationship("Asset", back_populates="previews")

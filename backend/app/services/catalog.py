@@ -1224,3 +1224,213 @@ def sync_zip_member_items(
                 if item is not None and item.asset_id is None:
                     db.delete(item)
     db.flush()
+
+
+def sync_discovered_groups(
+    db: Session,
+    library: Library,
+    groups: tuple[Any, ...],
+    coverage: ScanCoverage,
+) -> dict[str, int]:
+    """Reconcile discovered product packs and virtual image sequences into catalog_groups & catalog_memberships.
+
+    Preserves durable human decisions (show_separately, ignore, keep_together) and never overwrites
+    physical frame identities. Negative membership pruning runs only under complete scan coverage.
+    """
+    if not groups:
+        return {"groups_synced": 0, "members_synced": 0}
+
+    needed_paths: set[str] = set()
+    for obs in groups:
+        if obs.parent_relative_path:
+            needed_paths.add(obs.parent_relative_path)
+        for mem in obs.members:
+            needed_paths.add(mem.relative_path)
+
+    assets_by_rel = (
+        {
+            a.relative_path: a
+            for a in db.scalars(
+                select(Asset).where(Asset.library_id == library.id, Asset.relative_path.in_(needed_paths))
+            ).all()
+        }
+        if needed_paths
+        else {}
+    )
+    asset_ids = [a.id for a in assets_by_rel.values()]
+    occ_by_asset = (
+        {
+            occ.container_asset_id: occ
+            for occ in db.scalars(
+                select(CatalogOccurrence).where(
+                    CatalogOccurrence.container_asset_id.in_(asset_ids),
+                    CatalogOccurrence.member_key == "",
+                )
+            ).all()
+        }
+        if asset_ids
+        else {}
+    )
+    item_by_asset = (
+        {
+            it.asset_id: it
+            for it in db.scalars(select(CatalogItem).where(CatalogItem.asset_id.in_(asset_ids))).all()
+            if it.asset_id
+        }
+        if asset_ids
+        else {}
+    )
+
+    groups_synced = 0
+    members_synced = 0
+
+    for obs in groups:
+        if obs.parent_relative_path is not None:
+            parent_asset = assets_by_rel.get(obs.parent_relative_path)
+            if parent_asset is None:
+                continue
+            parent_item = item_by_asset.get(parent_asset.id)
+            if parent_item is None:
+                continue
+        else:
+            # Deterministic virtual CatalogItem UUID keyed by library + group_kind + boundary_key (excludes bounds/count/cover)
+            existing_grp = db.scalar(
+                select(CatalogGroup).where(
+                    CatalogGroup.library_id == library.id,
+                    CatalogGroup.group_kind == obs.group_kind,
+                    CatalogGroup.boundary_key == obs.boundary_key,
+                    CatalogGroup.split_subkey == "",
+                )
+            )
+            if existing_grp is not None:
+                parent_item = db.get(CatalogItem, existing_grp.item_id)
+            else:
+                virtual_id = str(
+                    uuid5(NAMESPACE_URL, f"depot:group:{library.id}:{obs.group_kind}:{obs.boundary_key}")
+                )
+                parent_item = db.get(CatalogItem, virtual_id)
+                if parent_item is None:
+                    parent_item = CatalogItem(
+                        id=virtual_id,
+                        library_id=library.id,
+                        asset_id=None,
+                        kind=obs.kind,
+                        format=obs.format,
+                        handler_id="automatic",
+                        handler_revision="1",
+                        technical_json=json.dumps(obs.metadata or {}),
+                    )
+                    db.add(parent_item)
+                    db.flush()
+            if parent_item is None:
+                continue
+            parent_item.technical_json = json.dumps(obs.metadata or {})
+
+        # Ensure CatalogGroup row
+        grp = db.get(CatalogGroup, parent_item.id)
+        if grp is None:
+            grp = CatalogGroup(
+                item_id=parent_item.id,
+                library_id=library.id,
+                group_kind=obs.group_kind,
+                boundary_key=obs.boundary_key,
+                split_subkey="",
+                group_revision=obs.evidence_revision,
+            )
+            db.add(grp)
+        else:
+            grp.group_revision = obs.evidence_revision
+
+        # Ensure CatalogProduct profile
+        ensure_product_profile(
+            db,
+            parent_item,
+            product_kind=obs.product_kind,
+            local_boundary_key=obs.boundary_key,
+            inventory_state="complete" if coverage.can_reconcile else "partial",
+            title_override=obs.title if obs.parent_relative_path is None else None,
+        )
+
+        # Record local product evidence fields without overwriting manual edits
+        local_ev = (obs.metadata or {}).get("local_product_evidence")
+        if isinstance(local_ev, dict) and local_ev:
+            src_key = f"local:{parent_item.id}"
+            for field_name, meta_key in (
+                ("description", "description"),
+                ("publisher", "publisher"),
+                ("license", "license"),
+                ("local_product_id", "local_product_id"),
+            ):
+                val = local_ev.get(meta_key)
+                if val:
+                    record_product_field(
+                        db,
+                        parent_item.id,
+                        source_id=src_key,
+                        field_name=field_name,
+                        value=val,
+                        provenance="local_fact",
+                        evidence=str(local_ev.get("manifest_file") or "local_documentation"),
+                    )
+
+        db.flush()
+
+        # Respect durable human grouping decision (show_separately / ignore suppress active memberships)
+        cur_dec = get_current_decision(db, "grouping", f"group:{parent_item.id}")
+        suppressed_state = None
+        if cur_dec is not None and cur_dec.action == "show_separately":
+            suppressed_state = "split"
+        elif cur_dec is not None and cur_dec.action == "ignore":
+            suppressed_state = "ignored"
+
+        existing_mems = {
+            (m.occurrence_id, m.role): m
+            for m in db.scalars(
+                select(CatalogMembership).where(CatalogMembership.parent_item_id == parent_item.id)
+            ).all()
+        }
+        seen_keys: set[tuple[str, str]] = set()
+        for mem_obs in obs.members:
+            mem_asset = assets_by_rel.get(mem_obs.relative_path)
+            if mem_asset is None:
+                continue
+            occ = occ_by_asset.get(mem_asset.id)
+            if occ is None:
+                continue
+            key = (occ.id, mem_obs.role)
+            seen_keys.add(key)
+            existing = existing_mems.get(key)
+            target_state = suppressed_state or "active"
+            if existing is None:
+                if not would_create_item_cycle(db, parent_item.id, occ.item_id):
+                    db.add(
+                        CatalogMembership(
+                            parent_item_id=parent_item.id,
+                            occurrence_id=occ.id,
+                            role=mem_obs.role,
+                            sort_order=mem_obs.sort_order,
+                            decision_id=cur_dec.id if cur_dec else None,
+                            state=target_state,
+                            source_revision=occ.source_revision,
+                        )
+                    )
+                    members_synced += 1
+            else:
+                existing.sort_order = mem_obs.sort_order
+                existing.source_revision = occ.source_revision
+                if suppressed_state is not None:
+                    existing.state = suppressed_state
+                elif existing.state == "missing":
+                    existing.state = "active"
+                members_synced += 1
+
+        # Negative reconciliation ONLY on complete verified coverage
+        if coverage.can_reconcile and coverage.covers(obs.boundary_key if obs.parent_relative_path else ""):
+            for key, mem_row in existing_mems.items():
+                if key not in seen_keys and mem_row.state == "active":
+                    mem_row.state = "missing"
+
+        groups_synced += 1
+
+    db.flush()
+    return {"groups_synced": groups_synced, "members_synced": members_synced}

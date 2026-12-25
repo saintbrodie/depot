@@ -219,20 +219,22 @@ async def download_asset(
         file_size = os.fstat(staged_handle.fileno()).st_size
     elif stat.S_ISREG(source_mode):
         try:
-            regular_file_revision(source_path)
+            frev = regular_file_revision(source_path)
         except BundleError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         except OSError as exc:
             raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage") from exc
         download_name = source_path.name
-        file_size = source_path.stat().st_size
+        file_size = frev[2]
+        file_etag = f'"{frev[0]}-{frev[1]}-{frev[2]}-{frev[3]}"'
     else:
         raise HTTPException(status_code=403, detail="Source is not a regular file or directory")
 
     content_type = mimetypes.guess_type(download_name)[0] or "application/octet-stream"
 
-    # HTTP Range support for resumable direct downloads
+    # HTTP Range + If-Range support for resumable direct downloads on verified revision
     range_header = request.headers.get("range")
+    if_range = request.headers.get("if-range")
     start = 0
     end = max(0, file_size - 1)
     status_code = 200
@@ -241,28 +243,33 @@ async def download_asset(
         "Content-Disposition": attachment_header(download_name),
         "X-Depot-Delivery-Mode": delivery_mode,
     }
+    if staged_handle is None:
+        headers["ETag"] = file_etag
 
     if range_header and range_header.startswith("bytes=") and file_size > 0:
-        try:
-            range_spec = range_header[6:].split(",")[0].strip()
-            s_str, e_str = range_spec.split("-", 1)
-            if s_str:
-                start = int(s_str)
-                end = int(e_str) if e_str else file_size - 1
-            elif e_str:
-                suffix = int(e_str)
-                start = max(0, file_size - suffix)
+        if if_range and staged_handle is None and if_range.strip() != file_etag:
+            start, end, status_code = 0, file_size - 1, 200
+        else:
+            try:
+                range_spec = range_header[6:].split(",")[0].strip()
+                s_str, e_str = range_spec.split("-", 1)
+                if s_str:
+                    start = int(s_str)
+                    end = int(e_str) if e_str else file_size - 1
+                elif e_str:
+                    suffix = int(e_str)
+                    start = max(0, file_size - suffix)
+                    end = file_size - 1
+                if start >= file_size or start > end:
+                    if staged_handle is not None:
+                        staged_handle.close()
+                    raise HTTPException(status_code=416, detail="Requested range not satisfiable")
+                end = min(end, file_size - 1)
+                status_code = 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+            except ValueError:
+                start = 0
                 end = file_size - 1
-            if start >= file_size or start > end:
-                if staged_handle is not None:
-                    staged_handle.close()
-                raise HTTPException(status_code=416, detail="Requested range not satisfiable")
-            end = min(end, file_size - 1)
-            status_code = 206
-            headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
-        except ValueError:
-            start = 0
-            end = file_size - 1
 
     sent_length = (end - start + 1) if file_size > 0 else 0
     headers["Content-Length"] = str(sent_length)
@@ -270,15 +277,20 @@ async def download_asset(
 
     # Record download history only on full start (start == 0)
     if start == 0:
+        from app.services.catalog import resolve_item_id_for_asset
+
+        resolved_item_id = resolve_item_id_for_asset(db, asset.id) or asset.id
         asset.download_count = (asset.download_count or 0) + 1
         db.add(
             DownloadHistory(
                 asset_id=asset.id,
+                item_id=resolved_item_id,
                 version_id=version.id if version else None,
                 user_id=user.id,
                 filename=download_name,
                 bytes_sent=file_size,
                 delivery_mode=delivery_mode,
+                completion_status="completed",
                 ip_address=get_client_ip(request),
             )
         )

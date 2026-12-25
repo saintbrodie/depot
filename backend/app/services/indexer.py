@@ -24,8 +24,10 @@ from app.models.library import Library, LibraryRelocationLog
 from app.models.taxonomy import Category
 from app.services.catalog import (
     deduplicated_storage_bytes,
+    resolve_catalog_item,
     resolve_item_id_for_asset,
     sync_catalog_relationships,
+    sync_discovered_groups,
     sync_physical_item,
     sync_product_sources_from_links,
     sync_zip_member_items,
@@ -497,17 +499,25 @@ def _upsert_discovered_asset(
             if is_new
             else any(p.is_primary and p.media_type == "image" for p in asset.previews)
         )
+        resolved_item, _, resolved_occ = resolve_catalog_item(db, asset.id)
+        item_id_val = resolved_item.id if resolved_item is not None else None
+        occ_id_val = resolved_occ.id if resolved_occ is not None else None
         for idx, dp in enumerate(disc.previews):
             if dp.relative_path in existing_previews:
                 continue
             preview = AssetPreview(
                 asset_id=asset.id,
+                item_id=item_id_val,
+                input_occurrence_id=occ_id_val,
                 media_type=dp.media_type,
                 origin="local",
                 source_relative_path=dp.relative_path,
                 mime_type="video/mp4" if dp.media_type == "video" else "image/webp",
                 is_primary=(dp.is_primary and not has_primary_img),
                 sort_order=idx,
+                source_revision=asset.content_fingerprint or "",
+                profile="local_thumb",
+                state="ready",
             )
             db.add(preview)
             db.flush()
@@ -522,6 +532,12 @@ def _upsert_discovered_asset(
                             preview.height = h
                             if preview.is_primary:
                                 has_primary_img = True
+                                if item_id_val:
+                                    from app.models.catalog import CatalogProduct
+
+                                    prod = db.get(CatalogProduct, item_id_val)
+                                    if prod is not None and not prod.cover_preview_id:
+                                        prod.cover_preview_id = preview.id
                 except Exception:
                     pass
 
@@ -911,6 +927,9 @@ def scan_library(
         group = AutomaticDiscoveryHandler(override, None).group(tuple(discovered))
         sync_photo_groups(db, library, group.relationships, coverage)
         sync_catalog_relationships(db, library, group.relationships, coverage)
+        sync_discovered_groups(db, library, result.groups, coverage)
+    elif library.library_type == "automatic" and result.groups:
+        sync_discovered_groups(db, library, result.groups, coverage)
     elif coverage.can_reconcile and library.library_type in {"photography", "mixed"}:
         group = PhotographyHandler().group(tuple(discovered))
         sync_photo_groups(db, library, group.relationships, coverage)

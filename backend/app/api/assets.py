@@ -1303,3 +1303,160 @@ def undo_item_group_decision(
         ip_address=get_client_ip(request),
     )
     return {"decision_id": undone.id, "item_id": item.id, "action": undone.action}
+
+
+class DeliveryPlanRequest(BaseModel):
+    scope: Literal[
+        "direct_file",
+        "unreal_version",
+        "intact_archive",
+        "directory_release",
+        "virtual_sequence",
+        "multipart_set",
+        "approved_subset",
+        "zip_members",
+    ] | None = None
+    version_id: str | None = None
+    occurrence_id: str | None = None
+    selected_member_ids: list[str] | None = Field(default=None, max_length=256)
+    selection_revision: str | None = Field(default=None, max_length=128)
+
+
+def _caller_token_scopes(request: Request) -> frozenset[str] | None:
+    tok = request_token(request)
+    if tok is None:
+        return None
+    from app.services.catalog_access import token_operations
+
+    return token_operations(tok.scopes_json)
+
+
+@items_router.post("/{item_id}/delivery-plan")
+def create_item_delivery_plan(
+    item_id: str,
+    body: DeliveryPlanRequest,
+    request: Request,
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    """Side-effect-free delivery preview returning exact scope, entries, size, selection_revision, and any blocker."""
+    from app.services.delivery import DeliveryError, plan_item_delivery
+
+    try:
+        plan = plan_item_delivery(
+            db,
+            item_id,
+            user,
+            scope=body.scope,
+            version_id=body.version_id,
+            selected_member_ids=body.selected_member_ids,
+            occurrence_id=body.occurrence_id,
+            token_scopes=_caller_token_scopes(request),
+        )
+    except DeliveryError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    return plan.to_dict()
+
+
+@items_router.post("/{item_id}/deliver")
+def execute_item_delivery(
+    item_id: str,
+    body: DeliveryPlanRequest,
+    request: Request,
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    """Execute a verified delivery plan (bound to selection_revision if provided) and stream exact bytes."""
+    from fastapi.responses import StreamingResponse
+    from app.api.downloads import BundleResponse, STREAM_CHUNK, _stream_file_range, _stream_handle_range, attachment_header
+    from app.services.delivery import DeliveryError, execute_delivery_plan
+
+    tok = request_token(request)
+    try:
+        delivered = execute_delivery_plan(
+            db,
+            item_id,
+            user,
+            scope=body.scope,
+            version_id=body.version_id,
+            selected_member_ids=body.selected_member_ids,
+            expected_selection_revision=body.selection_revision,
+            token_scopes=_caller_token_scopes(request),
+            token_id=tok.id if tok else None,
+            ip_address=get_client_ip(request),
+        )
+    except DeliveryError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": attachment_header(delivered.output_filename),
+        "Content-Length": str(delivered.size_bytes),
+        "Cache-Control": "private, no-store",
+        "X-Depot-Delivery-Scope": delivered.plan.scope,
+        "X-Depot-Selection-Revision": delivered.plan.selection_revision,
+        "X-Depot-Manifest-Id": delivered.manifest_id,
+        "ETag": f'"{delivered.plan.selection_revision}"',
+    }
+    log_audit(
+        db,
+        "item_delivery",
+        "catalog_item",
+        delivered.plan.item_id,
+        user=user,
+        details={
+            "manifest_id": delivered.manifest_id,
+            "scope": delivered.plan.scope,
+            "member_count": delivered.plan.member_count,
+            "bytes": delivered.size_bytes,
+        },
+        ip_address=get_client_ip(request),
+    )
+
+    if delivered.staged_handle is not None:
+        handle = delivered.staged_handle
+        resp = BundleResponse(
+            _stream_handle_range(handle, 0, max(0, delivered.size_bytes - 1)),
+            media_type=delivered.content_type,
+            headers=headers,
+        )
+        resp.close = handle.close
+        return resp
+
+    assert delivered.file_path is not None
+    # Support HTTP Range + If-Range on verified single-file delivery
+    range_header = request.headers.get("range")
+    if_range = request.headers.get("if-range")
+    etag = headers["ETag"]
+    start = 0
+    end = max(0, delivered.size_bytes - 1)
+    status_code = 200
+    if range_header and range_header.startswith("bytes=") and delivered.size_bytes > 0:
+        if if_range and if_range.strip() != etag:
+            # RFC 9110: mismatched If-Range sends complete 200 representation rather than stale slice
+            start, end, status_code = 0, delivered.size_bytes - 1, 200
+        else:
+            try:
+                spec = range_header[6:].split(",")[0].strip()
+                s_str, e_str = spec.split("-", 1)
+                if s_str:
+                    start = int(s_str)
+                    end = int(e_str) if e_str else delivered.size_bytes - 1
+                elif e_str:
+                    start = max(0, delivered.size_bytes - int(e_str))
+                    end = delivered.size_bytes - 1
+                if start >= delivered.size_bytes or start > end:
+                    raise HTTPException(status_code=416, detail="Requested range not satisfiable")
+                end = min(end, delivered.size_bytes - 1)
+                status_code = 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{delivered.size_bytes}"
+                headers["Content-Length"] = str(end - start + 1)
+            except ValueError:
+                start, end, status_code = 0, delivered.size_bytes - 1, 200
+
+    return StreamingResponse(
+        _stream_file_range(delivered.file_path, start, end),
+        status_code=status_code,
+        media_type=delivered.content_type,
+        headers=headers,
+    )

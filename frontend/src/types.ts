@@ -356,3 +356,112 @@ export interface BackgroundJob {
   started_at?: string | null;
   finished_at: string | null;
 }
+
+export interface DeliveryPlanEntry {
+  ordinal: number;
+  occurrence_id: string | null;
+  output_name: string;
+  role: string;
+  size_bytes: number;
+  source_revision: string;
+}
+
+export interface DeliveryPlan {
+  item_id: string;
+  asset_id: string | null;
+  scope: string;
+  version_id: string | null;
+  release_label: string | null;
+  selection_revision: string;
+  policy_revision: string;
+  required_operation: string;
+  output_type: 'file' | 'zip';
+  output_filename: string;
+  member_count: number;
+  source_bytes_total: number;
+  eligible: boolean;
+  blocker_reason: string | null;
+  blocker_status: number;
+  warnings: string[];
+  entries: DeliveryPlanEntry[];
+  entries_truncated: boolean;
+}
+
+export interface ProductSource {
+  source_id: string;
+  asset_link_id: string | null;
+  provider_key: string;
+  external_id: string | null;
+  canonical_url: string;
+  evidence_type: string;
+  association_state: string;
+  fetch_status: string;
+  last_observed_at: string;
+}
+
+export interface ProductMember {
+  item_id: string;
+  asset_id: string | null;
+  occurrence_id: string;
+  member_key: string;
+  role: string;
+  title: string;
+  kind: string;
+  format: string;
+  size_bytes: number;
+  availability_status: string;
+  download_url: string | null;
+}
+
+export interface ProductDetail {
+  schema_version: string;
+  item_id: string;
+  asset_id: string | null;
+  occurrence_id: string | null;
+  library_id: string;
+  library_name: string | null;
+  product_kind: string;
+  kind: string;
+  format: string;
+  title: string;
+  description: string;
+  creator_credits: { name: string; role?: string }[];
+  original_publisher: string | null;
+  provenance: Record<string, { source_id: string; provenance: string; evidence: string; observed_at: string; competing_count: number } | null>;
+  sources: ProductSource[];
+  tags: TagSummary[];
+  collections: { id: string; name: string; scope: string; color: string }[];
+  is_favorite: boolean;
+  gallery: { id: string; media_type: string; origin: string; mime_type: string; url: string; width: number | null; height: number | null; is_primary: boolean }[];
+  compatibility: {
+    detected_local: { application: string; version: string; evidence: string; origin: string }[];
+    advertised: { application?: string; version?: string; label?: string; origin?: string }[];
+  };
+  local_releases: {
+    id: string;
+    label: string;
+    ue_version: string | null;
+    package_format: string;
+    size_bytes: number;
+    is_primary: boolean;
+    availability_status: string;
+    download_url: string | null;
+    download_blocked_reason: string | null;
+  }[];
+  advertised_releases: { label?: string; version?: string }[];
+  inventory_state: string;
+  contents: {
+    total_authorized_members: number;
+    members: ProductMember[];
+    nested_children: { item_id: string; asset_id: string | null; role: string; product_kind: string; title: string; kind: string; format: string }[];
+  };
+  grouping: {
+    group_kind: string;
+    boundary_key: string;
+    group_revision: string;
+    decision: string;
+    decision_id: string | null;
+  } | null;
+  delivery_blockers: string[];
+  availability_status: string;
+}
