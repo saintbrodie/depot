@@ -1866,3 +1866,95 @@ a:focus-visible {
   font-weight: 600;
   background: linear-gradient(145deg, #161b26 0%, #0e1119 100%);
 }
+
+/* ---- Card Backdrops, Vector Fit, Inline Audio & Folder Context Bar ---- */
+.asset-thumb.thumb-bg-mid {
+  background: #475569;
+}
+
+.asset-thumb.thumb-bg-checker {
+  background-color: #2b3240;
+  background-image:
+    linear-gradient(45deg, #1d232e 25%, transparent 25%),
+    linear-gradient(-45deg, #1d232e 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1d232e 75%),
+    linear-gradient(-45deg, transparent 75%, #1d232e 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.asset-thumb.is-vector img {
+  object-fit: contain;
+  padding: 12px;
+}
+
+.vector-stage-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  padding: 18px;
+  transition: transform 0.18s ease;
+}
+
+.gallery-stage.vector-zoomed {
+  overflow: auto;
+}
+
+.audio-play-btn {
+  position: absolute;
+  right: 10px;
+  bottom: 36px;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(11, 13, 17, 0.84);
+  color: var(--text-primary);
+  display: grid;
+  place-items: center;
+  backdrop-filter: blur(4px);
+  z-index: 2;
+  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.audio-play-btn:hover {
+  transform: scale(1.08);
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #0b0d11;
+}
+
+.audio-play-btn.playing {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #0b0d11;
+}
+
+.folder-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.folder-context-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.folder-format-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}

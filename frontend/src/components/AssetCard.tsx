@@ -1,13 +1,16 @@
 import React from 'react';
-import { Check, Copy, Film, FolderMinus, Heart } from 'lucide-react';
+import { Check, Copy, Film, FolderMinus, Heart, Pause, Play, Volume2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { formatBytes, formatFormatLabel } from '../api';
+import { formatBytes, formatFormatLabel, STREAMABLE_AUDIO_FORMATS } from '../api';
 import { AssetSummary } from '../types';
 
 interface Props {
   asset: AssetSummary;
   selected?: boolean;
   showSelect?: boolean;
+  backdrop?: 'dark' | 'mid' | 'checker';
+  isPlayingAudio?: boolean;
+  onToggleAudio?: (asset: AssetSummary) => void;
   onToggleSelect?: (id: string, shiftKey?: boolean) => void;
   onToggleFavorite?: (id: string) => void;
   onCopyPath?: (path: string) => void;
@@ -18,22 +21,31 @@ export const AssetCard: React.FC<Props> = ({
   asset,
   selected = false,
   showSelect = true,
+  backdrop = 'dark',
+  isPlayingAudio = false,
+  onToggleAudio,
   onToggleSelect,
   onToggleFavorite,
   onCopyPath,
   onRemoveFromCollection,
 }) => {
   const glowColor = asset.category?.color ? `${asset.category.color}30` : 'rgba(56,189,248,0.18)';
+  const fmtLower = (asset.package_format || '').toLowerCase();
+  const isVector = fmtLower === 'svg';
+  const isStreamableAudio = STREAMABLE_AUDIO_FORMATS.has(fmtLower) && asset.availability_status === 'available';
 
   const favorite = asset.photo_group?.is_favorite ?? asset.is_favorite;
   return (
     <article className={`asset-card ${selected ? 'selected' : ''}`}>
-      <div className="asset-thumb">
+      <div className={`asset-thumb thumb-bg-${backdrop} ${isVector ? 'is-vector' : ''}`}>
         <Link to={`/assets/${asset.id}`} style={{ width: '100%', height: '100%', display: 'block' }}>
           {asset.primary_preview_url ? (
             <img src={asset.primary_preview_url} alt={asset.title} loading="lazy" />
           ) : (
             <div className="asset-thumb-fallback" style={{ ['--tile-glow' as string]: glowColor }}>
+              {isStreamableAudio && (
+                <Volume2 size={24} style={{ color: asset.category?.color || 'var(--accent)', zIndex: 1 }} />
+              )}
               <span
                 className="fallback-cat"
                 style={{ color: asset.category?.color || 'var(--text-muted)' }}
@@ -57,6 +69,23 @@ export const AssetCard: React.FC<Props> = ({
             </div>
           )}
         </Link>
+
+        {isStreamableAudio && onToggleAudio && (
+          <button
+            type="button"
+            className={`audio-play-btn ${isPlayingAudio ? 'playing' : ''}`}
+            title={isPlayingAudio ? `Pause ${asset.title}` : `Play ${asset.title}`}
+            aria-label={isPlayingAudio ? `Pause ${asset.title}` : `Play ${asset.title}`}
+            aria-pressed={isPlayingAudio}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onToggleAudio(asset);
+            }}
+          >
+            {isPlayingAudio ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" style={{ marginLeft: 2 }} />}
+          </button>
+        )}
 
         <div className="asset-overlay-top">
           {showSelect && onToggleSelect ? (

@@ -87,16 +87,26 @@ export function formatFormatLabel(fmt: string): string {
     uplugin: 'UE Plugin',
     vaultcache: 'Vault Cache',
     extracted_folder: 'Folder',
+    unity: 'Unity',
+    unitypackage: 'Unity Pack',
+    godot: 'Godot',
+    pbr_material: 'PBR Material',
+    webfont: 'Webfont Kit',
+    blend: 'Blender',
+    c4d: 'Cinema 4D',
+    hip: 'Houdini',
     image_sequence: 'Image Seq',
     aep: 'After Effects',
     aet: 'AE Template',
     aepx: 'After Effects',
     prproj: 'Premiere',
+    drp: 'DaVinci',
     key: 'Keynote',
     pages: 'Pages',
     numbers: 'Numbers',
     fcpbundle: 'Final Cut',
     logicx: 'Logic Pro',
+    garageband: 'GarageBand',
     zip: 'ZIP',
     rar: 'RAR',
     '7z': '7Z',
@@ -107,6 +117,9 @@ export function formatFormatLabel(fmt: string): string {
   };
   return map[fmt] || fmt.toUpperCase();
 }
+
+export const STREAMABLE_AUDIO_FORMATS = new Set(['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aif', 'aiff']);
+export const STREAMABLE_VIDEO_FORMATS = new Set(['mp4', 'webm', 'mov']);
 
 export function formatDate(iso: string | null | undefined): string {
   if (!iso) return '—';

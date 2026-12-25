@@ -23,6 +23,8 @@ import {
   formatFormatLabel,
   formatMarketplaceLabel,
   isReferenceMarketplace,
+  STREAMABLE_AUDIO_FORMATS,
+  STREAMABLE_VIDEO_FORMATS,
 } from '../api';
 import { useAuth } from '../AuthContext';
 import { ConfirmDialog, Modal } from '../components/Modal';
@@ -41,6 +43,7 @@ export const AssetDetailPage: React.FC = () => {
   const assetLoadRevision = useRef(0);
   const [activeMediaIdx, setActiveMediaIdx] = useState(0);
   const [backdrop, setBackdrop] = useState<GalleryBackdrop>('dark');
+  const [vectorZoom, setVectorZoom] = useState<1 | 2>(1);
   const [tab, setTab] = useState<'overview' | 'manifest' | 'components' | 'notes'>('overview');
 
   const [manifest, setManifest] = useState<any | null>(null);
@@ -73,6 +76,12 @@ export const AssetDetailPage: React.FC = () => {
       if (revision !== assetLoadRevision.current) return;
       setAsset(data);
       setActiveMediaIdx(0);
+      setVectorZoom(1);
+      if ((data.package_format || '').toLowerCase() === 'svg') {
+        setBackdrop('checker');
+      } else {
+        setBackdrop('dark');
+      }
     } catch (err: any) {
       if (revision !== assetLoadRevision.current) return;
       setAsset(null);
@@ -371,39 +380,79 @@ export const AssetDetailPage: React.FC = () => {
       <div className="detail-grid">
         {/* Left: Media Gallery */}
         <div style={{ minWidth: 0 }}>
-          <div className={`gallery-stage bg-${backdrop}`}>
-            {activeMedia ? (
-              activeMedia.media_type === 'video' ? (
-                <video src={activeMedia.url} controls playsInline />
-              ) : activeMedia.media_type === 'audio' ? (
-                <div style={{ width: '100%', padding: 20, display: 'flex', flexDirection: 'column', gap: 14, alignItems: 'center' }}>
-                  {waveformPreview && (
-                    <img src={waveformPreview.url} alt={`${asset.title} waveform`} style={{ width: '100%', maxHeight: 240, objectFit: 'contain', borderRadius: 'var(--radius-sm)' }} />
-                  )}
-                  <audio src={activeMedia.url} controls style={{ width: '100%' }} />
-                </div>
-              ) : activeMedia.media_type === 'model' ? (
-                <ModelViewer url={activeMedia.url} title={asset.title} />
-              ) : (
-                <img src={activeMedia.url} alt={asset.title} />
-              )
-            ) : photoPreview ? (
-              <img src={photoPreview.primary_preview_url || undefined} alt={`Preview from ${photoPreview.original_name}`} />
-            ) : (
-              <div className="asset-thumb-fallback" style={{ ['--tile-glow' as string]: `${asset.category?.color || '#38bdf8'}30` }}>
-                <FileArchive size={36} color="var(--text-muted)" />
-                <span className="fallback-cat">{asset.category?.name || 'Asset'}</span>
-                <span style={{ fontSize: 18, fontWeight: 600, maxWidth: 420 }}>{asset.title}</span>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)', zIndex: 1 }}>
-                  {asset.capabilities?.preview && asset.capabilities.preview !== 'available'
-                    ? `Preview status: ${asset.capabilities.preview.replace(/_/g, ' ')}`
-                    : photo
-                      ? 'No compatible preview is available for this file.'
-                      : 'No preview cached yet — enrich from marketplace or add local preview image'}
-                </span>
+          {(() => {
+            const fmtLower = (asset.package_format || '').toLowerCase();
+            const isVectorMedia =
+              activeMedia?.mime_type === 'image/svg+xml' ||
+              (fmtLower === 'svg' && activeMedia?.media_type === 'image');
+            const hasVideoPreview = asset.previews.some((p) => p.media_type === 'video');
+            const hasAudioPreview = asset.previews.some((p) => p.media_type === 'audio');
+            const canStreamVideo =
+              asset.availability_status === 'available' &&
+              STREAMABLE_VIDEO_FORMATS.has(fmtLower) &&
+              !hasVideoPreview;
+            const canStreamAudio =
+              asset.availability_status === 'available' &&
+              STREAMABLE_AUDIO_FORMATS.has(fmtLower) &&
+              !hasAudioPreview;
+            const posterUrl = asset.previews.find((p) => p.media_type === 'image')?.url;
+
+            return (
+              <div className={`gallery-stage bg-${backdrop} ${isVectorMedia && vectorZoom === 2 ? 'vector-zoomed' : ''}`}>
+                {canStreamVideo && (!activeMedia || activeMedia.origin === 'derivative_poster') ? (
+                  <video
+                    src={`/api/media/stream/${asset.id}`}
+                    poster={posterUrl}
+                    controls
+                    playsInline
+                    preload="metadata"
+                  />
+                ) : canStreamAudio && !activeMedia ? (
+                  <div style={{ width: '100%', padding: 24, display: 'flex', flexDirection: 'column', gap: 14, alignItems: 'center' }}>
+                    {waveformPreview && (
+                      <img src={waveformPreview.url} alt={`${asset.title} waveform`} style={{ width: '100%', maxHeight: 240, objectFit: 'contain', borderRadius: 'var(--radius-sm)' }} />
+                    )}
+                    <audio src={`/api/media/stream/${asset.id}`} controls style={{ width: '100%' }} preload="metadata" />
+                  </div>
+                ) : activeMedia ? (
+                  activeMedia.media_type === 'video' ? (
+                    <video src={activeMedia.url} controls playsInline />
+                  ) : activeMedia.media_type === 'audio' ? (
+                    <div style={{ width: '100%', padding: 20, display: 'flex', flexDirection: 'column', gap: 14, alignItems: 'center' }}>
+                      {waveformPreview && (
+                        <img src={waveformPreview.url} alt={`${asset.title} waveform`} style={{ width: '100%', maxHeight: 240, objectFit: 'contain', borderRadius: 'var(--radius-sm)' }} />
+                      )}
+                      <audio src={activeMedia.url} controls style={{ width: '100%' }} />
+                    </div>
+                  ) : activeMedia.media_type === 'model' ? (
+                    <ModelViewer url={activeMedia.url} title={asset.title} />
+                  ) : (
+                    <img
+                      src={activeMedia.url}
+                      alt={asset.title}
+                      className={isVectorMedia ? 'vector-stage-img' : undefined}
+                      style={isVectorMedia ? { transform: `scale(${vectorZoom})` } : undefined}
+                    />
+                  )
+                ) : photoPreview ? (
+                  <img src={photoPreview.primary_preview_url || undefined} alt={`Preview from ${photoPreview.original_name}`} />
+                ) : (
+                  <div className="asset-thumb-fallback" style={{ ['--tile-glow' as string]: `${asset.category?.color || '#38bdf8'}30` }}>
+                    <FileArchive size={36} color="var(--text-muted)" />
+                    <span className="fallback-cat">{asset.category?.name || 'Asset'}</span>
+                    <span style={{ fontSize: 18, fontWeight: 600, maxWidth: 420 }}>{asset.title}</span>
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)', zIndex: 1 }}>
+                      {asset.capabilities?.preview && asset.capabilities.preview !== 'available'
+                        ? `Preview status: ${asset.capabilities.preview.replace(/_/g, ' ')}`
+                        : photo
+                          ? 'No compatible preview is available for this file.'
+                          : 'No preview cached yet — enrich from marketplace or add local preview image'}
+                    </span>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            );
+          })()}
           {!activeMedia && photoPreview && (
             <p className="photo-preview-credit">Preview from {photoPreview.original_name}</p>
           )}
@@ -416,24 +465,43 @@ export const AssetDetailPage: React.FC = () => {
                 {asset.previews.length > 1 ? ' · Use ← / → keys' : ''}
               </span>
               {activeMedia.media_type === 'image' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} role="group" aria-label="Preview backdrop">
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)', marginRight: 4 }}>Backdrop:</span>
-                  {([
-                    ['dark', 'Dark'],
-                    ['mid', 'Neutral'],
-                    ['checker', 'Grid'],
-                  ] as [GalleryBackdrop, string][]).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      className={`btn btn-sm ${backdrop === key ? 'btn-primary' : 'btn-ghost'}`}
-                      style={{ minHeight: 26, padding: '2px 8px', fontSize: 11.5 }}
-                      aria-pressed={backdrop === key}
-                      onClick={() => setBackdrop(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  {(activeMedia.mime_type === 'image/svg+xml' || (asset.package_format || '').toLowerCase() === 'svg') && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginRight: 6 }} role="group" aria-label="Vector zoom">
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Zoom:</span>
+                      {([1, 2] as const).map((z) => (
+                        <button
+                          key={z}
+                          type="button"
+                          className={`btn btn-sm ${vectorZoom === z ? 'btn-primary' : 'btn-ghost'}`}
+                          style={{ minHeight: 26, padding: '2px 8px', fontSize: 11.5 }}
+                          aria-pressed={vectorZoom === z}
+                          onClick={() => setVectorZoom(z)}
+                        >
+                          {z === 1 ? 'Fit' : '200%'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} role="group" aria-label="Preview backdrop">
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)', marginRight: 4 }}>Backdrop:</span>
+                    {([
+                      ['dark', 'Dark'],
+                      ['mid', 'Neutral'],
+                      ['checker', 'Grid'],
+                    ] as [GalleryBackdrop, string][]).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`btn btn-sm ${backdrop === key ? 'btn-primary' : 'btn-ghost'}`}
+                        style={{ minHeight: 26, padding: '2px 8px', fontSize: 11.5 }}
+                        aria-pressed={backdrop === key}
+                        onClick={() => setBackdrop(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

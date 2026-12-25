@@ -75,6 +75,9 @@ def build_folder_browser(
     sub_stats: dict[str, dict[str, Any]] = {}
     direct_asset_count = 0
     total_asset_count = 0
+    current_total_size_bytes = 0
+    current_formats: Counter[str] = Counter()
+    current_categories: Counter[str] = Counter()
 
     current_prefix_ci = (current.casefold() + "/") if current else ""
 
@@ -104,6 +107,11 @@ def build_folder_browser(
             if not rel_path.casefold().startswith(current_prefix_ci):
                 continue
         total_asset_count += 1
+        current_total_size_bytes += int(size_bytes or 0)
+        if fmt:
+            current_formats[fmt] += 1
+        if cat_id:
+            current_categories[cat_id] += 1
 
         if len(dir_segs) == current_depth:
             direct_asset_count += 1
@@ -235,11 +243,28 @@ def build_folder_browser(
         acc.append(seg)
         breadcrumbs.append({"name": seg, "path": "/".join(acc)})
 
+    current_top_formats = [
+        {"format": fmt, "count": cnt}
+        for fmt, cnt in current_formats.most_common(10)
+    ]
+    current_dom_cat = None
+    if current_categories:
+        dom_cid, _ = current_categories.most_common(1)[0]
+        current_dom_cat = cat_map.get(dom_cid)
+
     return {
         "current_folder": current,
         "breadcrumbs": breadcrumbs,
         "direct_asset_count": direct_asset_count,
         "total_asset_count": total_asset_count,
+        "current_total_size_bytes": current_total_size_bytes,
+        "current_dominant_category": current_dom_cat,
+        "current_formats": current_top_formats,
+        "current_summary": _format_summary(
+            total_asset_count,
+            current_top_formats,
+            current_dom_cat["name"] if current_dom_cat else None,
+        ),
         "subfolders": subfolders,
         "tree": _serialize_tree("") if include_tree else [],
     }

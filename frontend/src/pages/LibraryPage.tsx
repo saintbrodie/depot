@@ -13,6 +13,8 @@ import {
   Layers,
   LayoutGrid,
   List,
+  Pause,
+  Play,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -20,7 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { api, formatBytes, formatDate, formatFormatLabel } from '../api';
+import { api, formatBytes, formatDate, formatFormatLabel, STREAMABLE_AUDIO_FORMATS } from '../api';
 import { useAuth } from '../AuthContext';
 import { AssetCard } from '../components/AssetCard';
 import { FolderCard } from '../components/FolderCard';
@@ -60,6 +62,7 @@ const VALID_THUMB_SIZES = ['sm', 'md', 'lg'] as const;
 
 interface LibraryPrefs {
   thumbSize?: 'sm' | 'md' | 'lg';
+  backdrop?: 'dark' | 'mid' | 'checker';
   view?: 'grid' | 'list';
   browse?: 'folders' | 'all';
   sort?: string;
@@ -169,6 +172,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       ? initialPrefs.thumbSize
       : 'md'
   );
+  const [cardBackdrop, setCardBackdrop] = useState<'dark' | 'mid' | 'checker'>(() =>
+    initialPrefs.backdrop === 'mid' || initialPrefs.backdrop === 'checker' ? initialPrefs.backdrop : 'dark'
+  );
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [tagFilterInput, setTagFilterInput] = useState('');
 
   // URL-synced state (falling back to remembered browser prefs only before initial restore completes)
@@ -275,6 +283,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     const prev = loadLibraryPrefs();
     const payload: LibraryPrefs = {
       thumbSize,
+      backdrop: cardBackdrop !== 'dark' ? cardBackdrop : undefined,
       view: viewMode,
       browse: browseMode === 'all' ? 'all' : undefined,
       sort,
@@ -298,6 +307,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     initialPrefsRef.current = payload;
   }, [
     thumbSize,
+    cardBackdrop,
     viewMode,
     browseMode,
     sort,
@@ -526,6 +536,40 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       return next;
     });
   };
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    };
+  }, []);
+
+  const toggleInlineAudio = useCallback(
+    (asset: AssetSummary) => {
+      if (playingAudioId === asset.id) {
+        audioRef.current?.pause();
+        setPlayingAudioId(null);
+        return;
+      }
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+      const el = new Audio(`/api/media/stream/${asset.id}`);
+      audioRef.current = el;
+      setPlayingAudioId(asset.id);
+      el.onended = () => setPlayingAudioId((cur) => (cur === asset.id ? null : cur));
+      el.onerror = () => {
+        setPlayingAudioId((cur) => (cur === asset.id ? null : cur));
+        notify('Could not play audio preview', 'error');
+      };
+      el.play().catch(() => {
+        setPlayingAudioId((cur) => (cur === asset.id ? null : cur));
+      });
+    },
+    [playingAudioId, notify]
+  );
 
   const toggleFavorite = async (id: string) => {
     try {
@@ -1403,18 +1447,32 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
             )}
 
             {viewMode === 'grid' && (
-              <select
-                className="select"
-                aria-label="Thumbnail size"
-                style={{ height: 32, padding: '0 10px' }}
-                value={thumbSize}
-                onChange={(e) => setThumbSize(e.target.value as 'sm' | 'md' | 'lg')}
-                title="Thumbnail size"
-              >
-                <option value="sm">Small grid</option>
-                <option value="md">Medium grid</option>
-                <option value="lg">Large grid</option>
-              </select>
+              <>
+                <select
+                  className="select"
+                  aria-label="Thumbnail size"
+                  style={{ height: 32, padding: '0 10px' }}
+                  value={thumbSize}
+                  onChange={(e) => setThumbSize(e.target.value as 'sm' | 'md' | 'lg')}
+                  title="Thumbnail size"
+                >
+                  <option value="sm">Small grid</option>
+                  <option value="md">Medium grid</option>
+                  <option value="lg">Large grid</option>
+                </select>
+                <select
+                  className="select"
+                  aria-label="Card backdrop"
+                  style={{ height: 32, padding: '0 10px' }}
+                  value={cardBackdrop}
+                  onChange={(e) => setCardBackdrop(e.target.value as 'dark' | 'mid' | 'checker')}
+                  title="Thumbnail backdrop for transparent icons and SVGs"
+                >
+                  <option value="dark">Backdrop: Dark</option>
+                  <option value="mid">Backdrop: Neutral</option>
+                  <option value="checker">Backdrop: Grid</option>
+                </select>
+              </>
             )}
 
             <div style={{ display: 'flex', border: '1px solid var(--border-default)', borderRadius: 'var(--radius-sm)', overflow: 'hidden' }}>
@@ -1502,6 +1560,57 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           </nav>
         )}
 
+        {shelf === 'all' &&
+          folder !== '' &&
+          folderData &&
+          folderData.current_folder.toLowerCase() === folder.toLowerCase() &&
+          (folderData.current_formats?.length ?? 0) > 0 && (
+            <div className="folder-context-bar" aria-label="Folder summary and quick formats">
+              <div className="folder-context-meta">
+                {folderData.current_dominant_category && (
+                  <span className="badge badge-neutral">
+                    <span
+                      className="filter-dot"
+                      style={{ background: folderData.current_dominant_category.color, width: 6, height: 6 }}
+                    />
+                    {folderData.current_dominant_category.name}
+                  </span>
+                )}
+                <span>
+                  <strong className="mono" style={{ color: 'var(--text-primary)' }}>
+                    {folderData.total_asset_count.toLocaleString()}
+                  </strong>{' '}
+                  {folderData.total_asset_count === 1 ? 'item' : 'items'}
+                </span>
+                {(folderData.current_total_size_bytes ?? 0) > 0 && (
+                  <span className="mono">{formatBytes(folderData.current_total_size_bytes || 0)}</span>
+                )}
+              </div>
+              <div className="folder-format-chips" role="group" aria-label="Filter folder by format">
+                <button
+                  type="button"
+                  className={`type-pill ${!pkgFormat ? 'active' : ''}`}
+                  onClick={() => updateParams({ package_format: null })}
+                >
+                  All formats
+                </button>
+                {folderData.current_formats!.slice(0, 8).map((f) => (
+                  <button
+                    key={f.format}
+                    type="button"
+                    className={`type-pill ${pkgFormat === f.format ? 'active' : ''}`}
+                    onClick={() =>
+                      updateParams({ package_format: pkgFormat === f.format ? null : f.format })
+                    }
+                  >
+                    <span>{formatFormatLabel(f.format)}</span>
+                    <span className="type-pill-count">{f.count.toLocaleString()}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
         {(() => {
           const currentSubfolders =
             effectiveBrowseMode === 'folders' &&
@@ -1578,6 +1687,9 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                           asset={a}
                           selected={!isGuest && selected.has(a.id)}
                           showSelect={!isGuest}
+                          backdrop={cardBackdrop}
+                          isPlayingAudio={playingAudioId === a.id}
+                          onToggleAudio={toggleInlineAudio}
                           onToggleSelect={isGuest ? undefined : toggleSelect}
                           onToggleFavorite={isGuest ? undefined : toggleFavorite}
                           onCopyPath={copyPath}
@@ -1727,6 +1839,20 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                         {a.source_mtime ? formatDate(new Date(a.source_mtime * 1000).toISOString()) : '—'}
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        {STREAMABLE_AUDIO_FORMATS.has((a.package_format || '').toLowerCase()) &&
+                          a.availability_status === 'available' && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost btn-icon"
+                              onClick={() => toggleInlineAudio(a)}
+                              title={playingAudioId === a.id ? 'Pause audio' : 'Play audio'}
+                              aria-label={playingAudioId === a.id ? `Pause ${a.title}` : `Play ${a.title}`}
+                              aria-pressed={playingAudioId === a.id}
+                              style={playingAudioId === a.id ? { color: 'var(--accent)' } : undefined}
+                            >
+                              {playingAudioId === a.id ? <Pause size={14} /> : <Play size={14} />}
+                            </button>
+                          )}
                         <button
                           type="button"
                           className="btn btn-sm btn-ghost btn-icon"

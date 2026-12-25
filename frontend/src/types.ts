@@ -287,6 +287,10 @@ export interface FolderBrowserResponse {
   breadcrumbs: { name: string; path: string }[];
   direct_asset_count: number;
   total_asset_count: number;
+  current_total_size_bytes?: number;
+  current_dominant_category?: { slug: string; name: string; color: string } | null;
+  current_formats?: { format: string; count: number }[];
+  current_summary?: string;
   subfolders: SubfolderCard[];
   tree: FolderTreeNode[];
 }

@@ -33,7 +33,12 @@ _FAMILIES = (
     ("unreal_project", "uproject uplugin", ("unreal",)),
     ("unreal_content", "uasset umap", ("unreal",)),
     ("unity_project", "unitypackage unity prefab", ("unity",)),
+    ("godot_project", "godot tres tscn", ("godot",)),
     ("model", "blend", ("blender",)),
+    ("model", "c4d", ("cinema4d",)),
+    ("model", "ma mb", ("maya",)),
+    ("model", "max", ("3dsmax",)),
+    ("model", "hip hipnc", ("houdini",)),
     ("model", "fbx obj mtl gltf glb usd usda usdc usdz abc stl", ("blender", "maya")),
     ("video", "mov mp4 mxf mkv avi webm", ()),
     ("audio", "wav aif aiff flac mp3 ogg m4a", ()),
@@ -49,7 +54,7 @@ _FAMILIES = (
     ("material_project", "spp", ("substance-3d-painter",)),
     ("video_project", "drp dra drt drfx", ("davinci-resolve",)),
     ("motion_project", "comp setting", ("davinci-resolve", "fusion")),
-    ("font", "otf ttf ttc woff woff2", ()),
+    ("font", "otf ttf ttc woff woff2 eot", ()),
     ("lut", "cube 3dl look", ()),
     ("preset", "ffx", ("adobe-after-effects",)),
     ("preset", "atn abr asl pat grd csh aco", ("adobe-photoshop",)),
@@ -249,8 +254,8 @@ def infer_creative_category(
         return "brushes-presets", subcat
     if kind == "document":
         return (folder_hint if folder_hint in ("graphics", "motion-video") else "documents-templates"), subcat
-    if kind in ("unreal_project", "unreal_content"):
-        return "complete-projects", subcat
+    if kind in ("unreal_project", "unreal_content", "unity_project", "godot_project"):
+        return (folder_hint if folder_hint and folder_hint != "miscellaneous" else "complete-projects"), subcat
     if kind == "camera_original" or kind == "photo_sidecar" or fmt in _RAW_CAMERA_EXTS:
         return "photography", subcat
 

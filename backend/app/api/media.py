@@ -45,12 +45,20 @@ def serve_preview(
                 st = cached.stat()
                 etag = f'W/"{preview.id}-{st.st_mtime_ns}-{st.st_size}"'
                 # private, no-cache ensures browser always revalidates authorization while avoiding re-downloading bytes.
-                cache_headers = {"Cache-Control": "private, no-cache", "ETag": etag}
+                media_type = preview.mime_type or "image/webp"
+                cache_headers = {
+                    "Cache-Control": "private, no-cache",
+                    "ETag": etag,
+                    "X-Content-Type-Options": "nosniff",
+                }
+                if media_type == "image/svg+xml" or cached.suffix.lower() == ".svg":
+                    media_type = "image/svg+xml"
+                    cache_headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
                 if request.headers.get("if-none-match") == etag:
                     return Response(status_code=304, headers=cache_headers)
                 return FileResponse(
                     cached,
-                    media_type=preview.mime_type or "image/webp",
+                    media_type=media_type,
                     headers=cache_headers,
                 )
         except PathSecurityError:
@@ -84,3 +92,49 @@ def serve_preview(
         return RedirectResponse(url=preview.remote_url)
 
     raise HTTPException(status_code=404, detail="Preview file unavailable")
+
+
+_STREAMABLE_MEDIA_TYPES: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+    ".aif": "audio/aiff",
+    ".aiff": "audio/aiff",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/mp4",
+}
+
+
+@router.get("/stream/{asset_id}")
+def stream_media(
+    asset_id: str,
+    user: User = Depends(require_preview),
+    db: Session = Depends(get_db),
+):
+    """Authorized read-only direct stream for browser-playable audio and video assets (supports HTTP Range)."""
+    asset = visible_asset(db, asset_id, user.id, Operation.PREVIEW)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Media asset not found")
+    lib = db.get(Library, asset.library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    try:
+        local_file = safe_resolve_under_root(lib.root_path, asset.relative_path)
+    except PathSecurityError:
+        raise HTTPException(status_code=403, detail="Invalid media source path")
+    if not local_file.is_file():
+        raise HTTPException(status_code=404, detail="Media file unavailable")
+    media_type = _STREAMABLE_MEDIA_TYPES.get(local_file.suffix.lower())
+    if media_type is None:
+        raise HTTPException(status_code=415, detail="Asset format is not directly streamable")
+    return FileResponse(
+        local_file,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

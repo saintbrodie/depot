@@ -13,7 +13,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from PIL import Image
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -28,6 +28,13 @@ from app.services.catalog import (
 from app.services.discovery import DiscoveredAsset
 from app.services.handler_contracts import CoverageGap, DiscoveryRequest, ResourceLimits, ScanCoverage, ScanStatus
 from app.services.handlers import library_reader, observe_library
+from app.services.media_inspectors import (
+    _inspect_font,
+    _inspect_psd,
+    _inspect_texture,
+    extract_video_poster_webp,
+    sanitize_svg_bytes,
+)
 from app.services.photo_groups import sync_photo_groups
 from app.services.photography import PhotographyHandler, render_photo_preview
 from app.services.search import sync_asset_fts
@@ -106,6 +113,168 @@ def _refresh_photo_preview(
     preview.cached_filename = cached_path
 
 
+def _ensure_quick_local_preview(
+    db: Session,
+    library: Library,
+    asset: Asset,
+    disc: DiscoveredAsset,
+    *,
+    is_new: bool = False,
+) -> None:
+    """Generate fast, safe scan-time local previews for SVGs, Fonts, PSD/TGA, and Videos."""
+    fmt = (disc.package_format or "").casefold()
+    if fmt not in {"svg", "ttf", "otf", "ttc", "psd", "tga", "mov", "mp4", "webm", "avi", "mkv"}:
+        return
+
+    settings = get_settings()
+    if not is_new:
+        for existing in asset.previews:
+            if existing.media_type == "image" and existing.is_primary and existing.cached_filename:
+                try:
+                    cached = safe_resolve_under_root(str(settings.thumbnails_dir), existing.cached_filename)
+                    if cached.is_file():
+                        # Upgrade legacy Pillow-rasterized SVG WebPs to crisp sanitized native SVG previews
+                        if fmt == "svg" and existing.mime_type != "image/svg+xml":
+                            break
+                        return
+                except PathSecurityError:
+                    pass
+
+    # Determine source path (for webfont_kit bundles, point to the lead TTF/OTF file)
+    rel_source = disc.relative_path
+    platform_meta = (disc.technical_metadata or {}).get("platform")
+    if isinstance(platform_meta, dict) and platform_meta.get("lead_font_relative_path"):
+        rel_source = str(platform_meta["lead_font_relative_path"])
+
+    try:
+        source = safe_resolve_under_root(library.root_path, rel_source)
+        if not source.is_file():
+            return
+    except (OSError, PathSecurityError):
+        return
+
+    origin: str
+    mime_type: str
+    suffix: str
+    payload: bytes | None = None
+    width: int | None = None
+    height: int | None = None
+
+    try:
+        if fmt == "svg":
+            payload, width, height, _meta, _active = sanitize_svg_bytes(source)
+            origin, mime_type, suffix = "derivative_vector", "image/svg+xml", ".svg"
+        elif fmt in {"ttf", "otf", "ttc"}:
+            if not settings.optional_decoders_enabled:
+                return
+            res = _inspect_font(source)
+            if not res.outputs or not res.outputs[0].content_bytes:
+                return
+            out = res.outputs[0]
+            payload, width, height = out.content_bytes, out.width, out.height
+            origin, mime_type, suffix = "derivative_font", "image/webp", ".webp"
+        elif fmt == "psd":
+            if not settings.optional_decoders_enabled:
+                return
+            res = _inspect_psd(source)
+            if not res.outputs or not res.outputs[0].content_bytes:
+                return
+            out = res.outputs[0]
+            payload, width, height = out.content_bytes, out.width, out.height
+            origin, mime_type, suffix = "derivative_design", "image/webp", ".webp"
+        elif fmt == "tga":
+            if not settings.optional_decoders_enabled:
+                return
+            res = _inspect_texture(source, "tga")
+            if not res.outputs or not res.outputs[0].content_bytes:
+                return
+            out = res.outputs[0]
+            payload, width, height = out.content_bytes, out.width, out.height
+            origin, mime_type, suffix = "derivative_texture", "image/webp", ".webp"
+        else:
+            extracted = extract_video_poster_webp(source, timeout=3.5)
+            if not extracted:
+                return
+            payload, width, height = extracted
+            origin, mime_type, suffix = "derivative_poster", "image/webp", ".webp"
+    except Exception as exc:
+        logger.debug("Quick preview skipped for %s (%s): %s", asset.relative_path, fmt, exc)
+        return
+
+    if not payload:
+        return
+
+    out_dir = settings.thumbnails_dir / asset.id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rel_cache = f"{asset.id}/quick-{origin}{suffix}"
+    try:
+        dest = safe_resolve_under_root(str(settings.thumbnails_dir), rel_cache)
+        dest.write_bytes(payload)
+    except (OSError, PathSecurityError):
+        return
+
+    if not is_new:
+        for old in list(asset.previews):
+            if old.origin == origin:
+                db.delete(old)
+    db.add(
+        AssetPreview(
+            asset_id=asset.id,
+            media_type="image",
+            origin=origin,
+            cached_filename=rel_cache,
+            mime_type=mime_type,
+            width=width,
+            height=height,
+            is_primary=True,
+            sort_order=0,
+        )
+    )
+
+
+def _prune_superseded_assets(db: Session, asset_ids: list[str]) -> int:
+    """Cleanly delete stale child/container assets superseded by updated pack boundaries."""
+    if not asset_ids:
+        return 0
+    chunk_size = 400
+    tables_by_asset = (
+        "UPDATE background_jobs SET asset_id = NULL WHERE asset_id IN ({ph})",
+        "DELETE FROM photo_links WHERE occurrence_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN ({ph}) OR item_id IN ({ph})) "
+        "OR anchor_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN ({ph}) OR item_id IN ({ph}))",
+        "DELETE FROM catalog_relationships WHERE parent_id IN ({ph}) "
+        "OR occurrence_id IN (SELECT id FROM catalog_occurrences WHERE container_asset_id IN ({ph}) OR item_id IN ({ph}))",
+        "DELETE FROM catalog_occurrences WHERE container_asset_id IN ({ph}) OR item_id IN ({ph}) OR id IN ({ph})",
+        "DELETE FROM catalog_applications WHERE item_id IN ({ph})",
+        "DELETE FROM catalog_items WHERE id IN ({ph})",
+        "DELETE FROM ai_suggestions WHERE asset_id IN ({ph})",
+        "DELETE FROM ai_observations WHERE asset_id IN ({ph})",
+        "DELETE FROM catalog_vectors WHERE asset_id IN ({ph})",
+        "DELETE FROM asset_content_hashes WHERE asset_id IN ({ph})",
+        "DELETE FROM inference_jobs WHERE asset_id IN ({ph})",
+        "DELETE FROM zip_export_requests WHERE asset_id IN ({ph})",
+        "DELETE FROM folder_delivery_manifests WHERE asset_id IN ({ph})",
+        "DELETE FROM download_history WHERE asset_id IN ({ph})",
+        "DELETE FROM asset_notes WHERE asset_id IN ({ph})",
+        "DELETE FROM favorites WHERE asset_id IN ({ph})",
+        "DELETE FROM collection_assets WHERE asset_id IN ({ph})",
+        "DELETE FROM asset_tags WHERE asset_id IN ({ph})",
+        "DELETE FROM asset_embeddings WHERE asset_id IN ({ph})",
+        "DELETE FROM asset_file_manifests WHERE asset_id IN ({ph})",
+        "DELETE FROM asset_previews WHERE asset_id IN ({ph})",
+        "DELETE FROM asset_links WHERE asset_id IN ({ph})",
+        "DELETE FROM asset_versions WHERE asset_id IN ({ph})",
+        "DELETE FROM assets_fts WHERE asset_id IN ({ph})",
+        "DELETE FROM assets WHERE id IN ({ph})",
+    )
+    for start in range(0, len(asset_ids), chunk_size):
+        chunk = asset_ids[start : start + chunk_size]
+        params = {f"a{i}": aid for i, aid in enumerate(chunk)}
+        ph = ", ".join(f":a{i}" for i in range(len(chunk)))
+        for sql_tmpl in tables_by_asset:
+            db.execute(text(sql_tmpl.format(ph=ph)), params)
+    return len(asset_ids)
+
+
 def _upsert_discovered_asset(
     db: Session,
     library: Library,
@@ -142,12 +311,32 @@ def _upsert_discovered_asset(
             and (coverage is None or coverage.covers(disc.relative_path))
         )
         if unchanged:
+            overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
+            cat_updated = False
+            resolved_cat = None
+            if "category_id" not in overrides:
+                resolved_cat = cat_map.get(disc.category_slug) or cat_map.get("miscellaneous")
+                expected_cat_id = resolved_cat.id if resolved_cat else None
+                if existing.category_id != expected_cat_id:
+                    existing.category_id = expected_cat_id
+                    cat_updated = True
+            if "subcategory" not in overrides and existing.subcategory != disc.subcategory:
+                existing.subcategory = disc.subcategory
+                cat_updated = True
             _sync_item_observation(db, library, existing, disc)
             if disc.handler_id == "photography":
                 _refresh_photo_preview(db, library, existing, disc)
+            else:
+                _ensure_quick_local_preview(db, library, existing, disc, is_new=False)
             if library.library_type == "automatic" and disc.handler_id == "automatic" and disc.package_format == "zip":
                 cfg = json.loads(library.discovery_config_json or "{}")
                 sync_zip_member_items(db, library, existing, allow_software=bool(cfg.get("allow_software", False)))
+            if cat_updated:
+                sync_asset_fts(
+                    db, existing.id, is_new=False, asset=existing,
+                    cat_name=resolved_cat.name if resolved_cat else "",
+                )
+                return "updated"
             return "skipped"
 
         overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
@@ -317,6 +506,9 @@ def _upsert_discovered_asset(
                                 has_primary_img = True
                 except Exception:
                     pass
+
+    if not disc.previews:
+        _ensure_quick_local_preview(db, library, asset, disc, is_new=is_new)
 
     sync_asset_fts(
         db, asset.id, is_new=is_new, asset=asset, cat_name=cat_name, version_paths=version_paths,
@@ -595,9 +787,58 @@ def scan_library(
         if progress_cb:
             progress_cb(total, total, "Checking for removed or moved files")
     by_path = {disc.relative_path: disc for disc in discovered}
+    # Build fast lookup structures for superseded boundary detection (collapsed packs, sequences, expanded containers)
+    seen_prefixes_ci = {p.casefold() + "/" for p in seen_rel_paths}
+    seen_ancestors_ci: set[str] = set()
+    for p in seen_rel_paths:
+        parts = p.split("/")
+        for depth in range(1, len(parts)):
+            seen_ancestors_ci.add("/".join(parts[:depth]).casefold())
+    sequence_dirs_ci: set[tuple[str, str]] = set()
+    for disc in discovered:
+        if disc.kind == "image_sequence":
+            parent_dir = disc.relative_path.rsplit("/", 1)[0].casefold() if "/" in disc.relative_path else ""
+            seq_meta = (disc.technical_metadata or {}).get("sequence") or {}
+            first_name = str(seq_meta.get("first_frame") or "")
+            stem_prefix = first_name.rsplit(".", 1)[0].rstrip("0123456789 _.-").casefold()
+            if stem_prefix:
+                sequence_dirs_ci.add((parent_dir, stem_prefix))
+    excluded_companion_prefixes_ci = {
+        ex.relative_path.casefold() + "/"
+        for ex in coverage.exclusions
+        if ex.reason in {"html_companion_dir"} and ex.relative_path
+    }
+
+    def _is_superseded_boundary(rel: str) -> bool:
+        low = rel.casefold()
+        # 1. Previously indexed child now collapsed inside a discovered directory pack
+        parts = low.split("/")
+        for depth in range(1, len(parts)):
+            if "/".join(parts[:depth]) + "/" in seen_prefixes_ci:
+                return True
+        # 2. Previously collapsed container now expanded into discovered child assets (e.g. old single-row 'Unreal')
+        if low in seen_ancestors_ci:
+            return True
+        # 3. Frame collapsed into a discovered image_sequence in the same directory
+        if sequence_dirs_ci:
+            parent_dir = low.rsplit("/", 1)[0] if "/" in low else ""
+            fname = low.rsplit("/", 1)[-1]
+            stem_prefix = fname.rsplit(".", 1)[0].rstrip("0123456789 _.-")
+            if (parent_dir, stem_prefix) in sequence_dirs_ci:
+                return True
+        # 4. Inside an excluded HTML companion *_files/ folder
+        for pref in excluded_companion_prefixes_ci:
+            if low.startswith(pref):
+                return True
+        return False
+
     confirmed_absent: set[str] = set()
+    superseded_ids: list[str] = []
     for a in all_lib_assets:
         if a.is_demo or a.relative_path in seen_rel_paths or not coverage.covers(a.relative_path):
+            continue
+        if coverage.can_reconcile and _is_superseded_boundary(a.relative_path):
+            superseded_ids.append(a.id)
             continue
         try:
             reader.resolve_path(a.relative_path)
@@ -607,8 +848,9 @@ def scan_library(
             coverage = replace(coverage, status=ScanStatus.PARTIAL,
                                gaps=(*coverage.gaps, CoverageGap(a.relative_path, "absence_unverified")))
             break
+    superseded_set = set(superseded_ids)
     for a in all_lib_assets:
-        if not coverage.covers(a.relative_path) or a.is_demo:
+        if not coverage.covers(a.relative_path) or a.is_demo or a.id in superseded_set:
             continue
         if a.relative_path in confirmed_absent:
             if a.availability_status != "missing":
@@ -617,6 +859,10 @@ def scan_library(
             _reconcile_versions(a, set(), coverage)
         elif a.relative_path in seen_rel_paths:
             _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
+    pruned_superseded = 0
+    if superseded_ids and coverage.can_reconcile and not cancelled():
+        pruned_superseded = _prune_superseded_assets(db, superseded_ids)
+        db.commit()
 
     if coverage.can_reconcile and library.library_type in {"automatic", "photography", "mixed"} and (total > 0 or all_lib_assets):
         if details_cb:
@@ -676,6 +922,7 @@ def scan_library(
         "updated": updated,
         "skipped": skipped,
         "marked_missing": marked_missing,
+        "pruned": pruned_superseded,
         "warnings": warnings[:50],
         "asset_count": library.asset_count,
         "total_size_bytes": library.total_size_bytes,

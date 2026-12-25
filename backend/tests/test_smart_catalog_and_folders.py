@@ -287,3 +287,218 @@ def test_agent_context_includes_folder_summaries_within_budget(app_client, tmp_p
     )
     assert r_tight.status_code == 200
     assert len(r_tight.content) <= 1100
+
+
+def test_multi_platform_adapters_and_unreal_subtree_delegation(tmp_path: Path):
+    import zipfile
+
+    root = tmp_path / "multi_platform_lib"
+
+    # 1. Embedded Unreal/ category tree -> MUST auto-delegate to Unreal pack discovery (NEVER collapse into 1 'Unreal' asset!)
+    ue_anim = root / "Unreal" / "Animations" / "Dragon IK Plugin 5.4"
+    ue_anim.mkdir(parents=True)
+    with zipfile.ZipFile(ue_anim / "DragonIK_5.4.zip", "w") as zf:
+        zf.writestr("DragonIK/Content/Anim.uasset", b"\xc1\x83\x2a\x9e" + b"\x00" * 32)
+    (ue_anim / "Dragon IK _ Fab.url").write_text(
+        "[InternetShortcut]\nURL=https://www.fab.com/listings/950a94a9-b25d-4bad-a108-ba190ac91387\n",
+        encoding="utf-8",
+    )
+    ue_env = root / "Unreal" / "Enviroments" / "Desert" / "Arid Landscape 5.3"
+    (ue_env / "SL_Arid" / "Maps").mkdir(parents=True)
+    (ue_env / "SL_Arid" / "Materials").mkdir(parents=True)
+    (ue_env / "SL_Arid" / "Maps" / "Desert.umap").write_bytes(b"\xc1\x83\x2a\x9e" + b"\x00" * 32)
+    ue_veh = root / "Unreal" / "Vigilante"
+    ue_veh.mkdir(parents=True)
+    with zipfile.ZipFile(ue_veh / "CL_APC_v2.zip", "w") as zf:
+        zf.writestr("APC/Content/Mesh.uasset", b"\xc1\x83\x2a\x9e" + b"\x00" * 32)
+
+    # 2. Unity Engine project
+    unity_dir = root / "Unity" / "DungeonKit"
+    (unity_dir / "Assets" / "Scenes").mkdir(parents=True)
+    (unity_dir / "ProjectSettings").mkdir(parents=True)
+    (unity_dir / "ProjectSettings" / "ProjectVersion.txt").write_text(
+        "m_EditorVersion: 6000.0.23f1\n", encoding="utf-8"
+    )
+    (unity_dir / "Assets" / "Scenes" / "Main.unity").write_text("scene", encoding="utf-8")
+
+    # 3. Godot Engine project
+    godot_dir = root / "Godot" / "SpaceShooter"
+    godot_dir.mkdir(parents=True)
+    (godot_dir / "project.godot").write_text(
+        '[application]\nconfig/name="Space Shooter"\nconfig/features=PackedStringArray("4.3", "Forward Plus")\n',
+        encoding="utf-8",
+    )
+
+    # 4. Blender 3D pack with companion textures/
+    blend_dir = root / "Models" / "SciFi_Crate"
+    blend_dir.mkdir(parents=True)
+    (blend_dir / "Crate.blend").write_bytes(b"BLENDER-v305" + b"\x00" * 32)
+    _write_png(blend_dir / "textures" / "crate_albedo.png")
+    _write_png(blend_dir / "textures" / "crate_normal.png")
+
+    # 5. Webfont kit
+    wf_dir = root / "Fonts" / "AnotherBrushPen" / "anotherBrushPen_Webfont"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "anotherBrushPen-webfont.woff").write_bytes(b"wOFF" + b"\x00" * 32)
+    (wf_dir / "anotherBrushPen-webfont.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h10"/></svg>', encoding="utf-8")
+    (wf_dir / "stylesheet.css").write_text("@font-face {}", encoding="utf-8")
+
+    # 6. PBR Material pack (leaf folder with >= 2 distinct PBR roles)
+    pbr_dir = root / "Materials" / "RedBrick"
+    _write_png(pbr_dir / "RedBrick_4K_Albedo.png", color=(180, 60, 40))
+    _write_png(pbr_dir / "RedBrick_4K_Normal.png", color=(128, 128, 255))
+    _write_png(pbr_dir / "RedBrick_4K_Roughness.png", color=(140, 140, 140))
+
+    reader = ReadOnlyLibrary("lib-platforms", root)
+    res = AutomaticDiscoveryHandler({}, None).discover(reader, DiscoveryRequest())
+    by_rel = {a.relative_path: a for a in res.assets}
+
+    # Unreal subtree delegated cleanly (NOT collapsed into 'Unreal')
+    assert "Unreal" not in by_rel
+    assert "Unreal/Animations/Dragon IK Plugin 5.4" in by_rel
+    drag = by_rel["Unreal/Animations/Dragon IK Plugin 5.4"]
+    assert drag.handler_id == "unreal"
+    assert drag.category_slug == "animations"
+    assert "5.4" in drag.ue_versions
+    assert drag.links and "fab.com" in drag.links[0].url
+    assert "Unreal/Enviroments/Desert/Arid Landscape 5.3" in by_rel
+    assert by_rel["Unreal/Enviroments/Desert/Arid Landscape 5.3"].category_slug == "environments"
+    assert "Unreal/Vigilante/CL_APC_v2.zip" in by_rel
+    assert by_rel["Unreal/Vigilante/CL_APC_v2.zip"].category_slug == "vehicles"
+
+    # Unity, Godot, Blender 3D Pack, Webfont Kit, PBR Material Pack
+    assert "Unity/DungeonKit" in by_rel
+    assert by_rel["Unity/DungeonKit"].technical_metadata["platform"]["engine_version"] == "6000.0.23f1"
+    assert by_rel["Unity/DungeonKit"].applications == ("unity",)
+
+    assert "Godot/SpaceShooter" in by_rel
+    assert by_rel["Godot/SpaceShooter"].title == "Space Shooter"
+    assert by_rel["Godot/SpaceShooter"].technical_metadata["platform"]["engine_version"] == "4.3"
+
+    assert "Models/SciFi_Crate" in by_rel
+    assert by_rel["Models/SciFi_Crate"].category_slug == "3d-models"
+    assert "blender" in by_rel["Models/SciFi_Crate"].applications
+    assert not any("crate_albedo.png" in p for p in by_rel)
+
+    assert "Fonts/AnotherBrushPen/anotherBrushPen_Webfont" in by_rel
+    assert by_rel["Fonts/AnotherBrushPen/anotherBrushPen_Webfont"].category_slug == "fonts"
+    assert not any("anotherBrushPen-webfont.svg" in p for p in by_rel)
+
+    assert "Materials/RedBrick" in by_rel
+    pbr = by_rel["Materials/RedBrick"]
+    assert pbr.package_format == "pbr_material"
+    assert pbr.category_slug == "materials"
+    assert pbr.previews and pbr.previews[0].relative_path.endswith("RedBrick_4K_Albedo.png")
+
+
+def test_rescan_refreshes_categories_prunes_superseded_children_and_serves_safe_svg_and_audio(app_client, tmp_path: Path):
+    import math
+    import struct
+    import wave
+
+    from app.models.taxonomy import Category
+
+    client, factory, _ = app_client
+    root = tmp_path / "rescan_svg_audio_lib"
+
+    # SVG with <path> AND dangerous <script> + onload
+    svg_path = root / "Icons" / "star.svg"
+    svg_path.parent.mkdir(parents=True)
+    svg_path.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">'
+        '<script>evil()</script>'
+        '<path d="M50 5 L61 38 L95 38 L68 58 L79 91 L50 71 L21 91 L32 58 L5 38 L39 38 Z" fill="#f59e0b"/>'
+        '</svg>',
+        encoding="utf-8",
+    )
+    # PNG icon (should classify as graphics, NOT photography)
+    _write_png(root / "Icons" / "badge.png", color=(20, 160, 220))
+    # WAV sound for inline streaming test
+    wav_path = root / "Sounds" / "beep.wav"
+    wav_path.parent.mkdir(parents=True)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        frames = b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(800))
+        wf.writeframes(frames)
+    # AE bundle so we can verify stale child row pruning
+    ae_dir = root / "Video" / "IntroPack"
+    ae_dir.mkdir(parents=True)
+    (ae_dir / "Intro.aep").write_bytes(b"RIFX" + b"\x00" * 32)
+    _write_png(ae_dir / "(Footage)" / "clip_frame.png")
+
+    with factory() as db:
+        lib = Library(name="RescanTest", library_type="automatic", root_path=str(root))
+        db.add(lib)
+        db.commit()
+        db.refresh(lib)
+        lib_id = lib.id
+
+    with factory() as db:
+        first = scan_library(db, lib_id)
+        assert first["status"] == "completed"
+
+        # Simulate legacy stale state: badge.png mislabeled as photography, star.svg as miscellaneous,
+        # plus a stale collapsed child row inside Video/IntroPack/(Footage)/clip_frame.png
+        photo_cat = db.scalar(select(Category).where(Category.slug == "photography"))
+        misc_cat = db.scalar(select(Category).where(Category.slug == "miscellaneous"))
+        badge = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/badge.png"))
+        star = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/star.svg"))
+        badge.category_id = photo_cat.id
+        star.category_id = misc_cat.id
+        stale_child = Asset(
+            library_id=lib_id,
+            relative_path="Video/IntroPack/(Footage)/clip_frame.png",
+            title="clip_frame",
+            original_name="clip_frame.png",
+            slug="clip-frame",
+            category_id=photo_cat.id,
+            package_format="png",
+        )
+        db.add(stale_child)
+        db.commit()
+
+    # Normal incremental rescan (force=False) MUST fix stale categories & prune the collapsed child row!
+    with factory() as db:
+        rescan = scan_library(db, lib_id, force=False)
+        assert rescan["status"] == "completed"
+        assert rescan["pruned"] == 1
+        badge = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/badge.png"))
+        star = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Icons/star.svg"))
+        wav = db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Sounds/beep.wav"))
+        assert db.get(Category, badge.category_id).slug == "graphics"
+        assert db.get(Category, star.category_id).slug == "graphics"
+        assert db.get(Category, wav.category_id).slug == "audio"
+        assert db.scalar(select(Asset).where(Asset.library_id == lib_id, Asset.relative_path == "Video/IntroPack/(Footage)/clip_frame.png")) is None
+        star_id = star.id
+        wav_id = wav.id
+        artist = db.scalar(select(User).where(User.username == "artist"))
+        token, _ = create_api_token(db, artist, "svg-stream-test")
+        headers = {"Authorization": f"Bearer {token}"}
+
+    # Verify SVG scan-time native preview is sanitized and served with strict CSP + nosniff
+    detail = client.get(f"/api/assets/{star_id}", headers=headers)
+    assert detail.status_code == 200
+    prev_url = detail.json()["primary_preview_url"]
+    assert prev_url is not None
+    svg_resp = client.get(prev_url, headers=headers)
+    assert svg_resp.status_code == 200
+    assert svg_resp.headers["content-type"].startswith("image/svg+xml")
+    assert "sandbox" in svg_resp.headers.get("content-security-policy", "")
+    assert svg_resp.headers.get("x-content-type-options") == "nosniff"
+    assert b"<path" in svg_resp.content
+    assert b"<script" not in svg_resp.content
+    assert b"onload" not in svg_resp.content
+
+    # Verify authorized audio streaming works and respects live ACL
+    audio_resp = client.get(f"/api/media/stream/{wav_id}", headers=headers)
+    assert audio_resp.status_code == 200
+    assert audio_resp.headers["content-type"].startswith("audio/wav")
+    assert len(audio_resp.content) > 44
+
+    with factory() as db:
+        db.get(CatalogOccurrence, wav_id).allowed_operations_json = json.dumps(["search"])
+        db.commit()
+    assert client.get(f"/api/media/stream/{wav_id}", headers=headers).status_code == 404
+

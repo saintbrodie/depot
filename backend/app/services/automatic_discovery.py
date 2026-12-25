@@ -31,25 +31,17 @@ from app.services.handler_contracts import (
     ScanStatus,
 )
 from app.services.photography import PHOTO_FORMATS, PhotographyHandler, _photo_item
+from app.services.platform_adapters import (
+    NEVER_COLLAPSE_CONTAINER_NAMES,
+    delegate_unreal_subtree,
+    is_unreal_library_container,
+    match_platform_bundle,
+)
 from app.services.zip_members import inspect_zip
 
 _HEADER_LIMIT = 64 * 1024
 _UNREAL_MAGIC = (b"\xc1\x83\x2a\x9e", b"\x9e\x2a\x83\xc1")
 _UNREAL_PAYLOAD_EXTS = frozenset({".uasset", ".umap"})
-_MOTION_PROJECT_EXTS = {".aep": ("aep", "motion_project", ("adobe-after-effects",)),
-                        ".aepx": ("aepx", "motion_project", ("adobe-after-effects",)),
-                        ".aet": ("aet", "motion_project", ("adobe-after-effects",)),
-                        ".prproj": ("prproj", "video_project", ("adobe-premiere-pro",))}
-_MOTION_FOOTAGE_DIRS = frozenset({
-    "(footage)", "footage", "sourceimages", "pre-rendered elements", "prerendered elements",
-})
-_MACOS_PACKAGE_BUNDLES = {
-    ".key": ("key", "document", "documents-templates", ("apple-iwork",)),
-    ".pages": ("pages", "document", "documents-templates", ("apple-iwork",)),
-    ".numbers": ("numbers", "document", "documents-templates", ("apple-iwork",)),
-    ".fcpbundle": ("fcpbundle", "video_project", "motion-video", ("final-cut-pro",)),
-    ".logicx": ("logicx", "audio", "audio", ("logic-pro",)),
-}
 _SEQUENCE_EXTS = frozenset({"png", "jpg", "jpeg", "tga", "tif", "tiff", "exr", "bmp", "webp"})
 _SEQUENCE_FRAME_RE = re.compile(r"^(?P<prefix>.+?)[ _.-]?(?P<num>\d{3,6})$")
 _CAMERA_ROLL_PREFIXES = frozenset({
@@ -763,39 +755,36 @@ class AutomaticDiscoveryHandler(AssetHandler):
                 dir_names_lower = {d.name.casefold() for d in dirs}
                 file_names_lower = {f.name.casefold() for f in files}
 
-                # Corroborated macOS package bundles (.key, .pages, .numbers, .fcpbundle, .logicx).
-                dir_suffix = os.path.splitext(directory.name)[1].casefold()
-                if dir_suffix in _MACOS_PACKAGE_BUNDLES and (dirs or files):
-                    pkg_fmt, pkg_kind, pkg_cat, pkg_apps = _MACOS_PACKAGE_BUNDLES[dir_suffix]
-                    if target is not None and target != relative:
-                        traversal.exclude(directory, "inside_other_package")
-                        return
-                    append(_build_creative_bundle_asset(
-                        root, directory, relative,
-                        pkg_format=pkg_fmt, kind=pkg_kind, category_slug=pkg_cat,
-                        applications=pkg_apps, reason="macos_package_bundle", config=config,
-                    ))
+                # First-class Unreal library subtree delegation (e.g. `Unreal/` or category-tree folder inside an Automatic library).
+                unreal_delegation = is_unreal_library_container(directory, relative, dirs, files)
+                if unreal_delegation is not None:
+                    remaining_budget = None if self.max_items is None else max(0, self.max_items - len(assets))
+                    sub_res = delegate_unreal_subtree(
+                        root,
+                        relative,
+                        request,
+                        config,
+                        max_items=remaining_budget,
+                        target=target,
+                    )
+                    for sub_asset in sub_res.assets:
+                        append(sub_asset)
+                    for gap in sub_res.coverage.gaps:
+                        traversal.gap(root / gap.relative_path if gap.relative_path else root, gap.reason)
+                    for excl in sub_res.coverage.exclusions:
+                        traversal.exclude(root / excl.relative_path if excl.relative_path else root, excl.reason)
+                    if sub_res.coverage.status in {ScanStatus.CANCELLED, ScanStatus.PARTIAL}:
+                        if sub_res.coverage.status == ScanStatus.CANCELLED:
+                            raise TraversalStopped(ScanStatus.CANCELLED)
                     return
 
-                # Corroborated Motion / Video Template Pack (.aep/.aet/.prproj + (Footage)/ or Footage/).
-                motion_lead = next(
-                    (
-                        _MOTION_PROJECT_EXTS[os.path.splitext(f.name)[1].casefold()]
-                        for f in files
-                        if os.path.splitext(f.name)[1].casefold() in _MOTION_PROJECT_EXTS
-                    ),
-                    None,
-                )
-                if motion_lead is not None and (dir_names_lower & _MOTION_FOOTAGE_DIRS):
-                    pkg_fmt, pkg_kind, pkg_apps = motion_lead
+                # Pluggable non-Unreal platform bundle adapters (Apple iWork/macOS, Unity, Godot, Motion/AE, Webfont, 3D Pack, PBR Material).
+                bundle_asset = match_platform_bundle(root, directory, relative, dirs, files, config)
+                if bundle_asset is not None:
                     if target is not None and target != relative:
                         traversal.exclude(directory, "inside_other_package")
                         return
-                    append(_build_creative_bundle_asset(
-                        root, directory, relative,
-                        pkg_format=pkg_fmt, kind=pkg_kind, category_slug="motion-video",
-                        applications=pkg_apps, reason="motion_project_bundle", config=config,
-                    ))
+                    append(bundle_asset)
                     return
 
                 # Corroborated Epic VaultCache package: data/ + valid JSON manifest.
@@ -807,17 +796,18 @@ class AutomaticDiscoveryHandler(AssetHandler):
                         return
 
                 # Corroborated extracted Unreal Content/ pack verified by binary .uasset/.umap magic header.
-                if "content" in dir_names_lower:
+                if "content" in dir_names_lower and directory.name.casefold() not in NEVER_COLLAPSE_CONTAINER_NAMES:
                     content_dir = next(d for d in dirs if d.name.casefold() == "content")
                     if _dir_contains_unreal_payload(Path(content_dir.path)):
                         _collapse_unreal_dir(directory, relative, None, "unreal_content_structure")
                         return
 
                 # Corroborated extracted Unreal pack with multiple UE content subdirectories (Meshes, Materials, Maps, ...).
+                # Guarded: never collapse generic category containers, and require direct .uasset/.umap payload at depth <= 2.
                 ue_subdir_hits = dir_names_lower & UE_CONTENT_SUBDIRS
-                if len(ue_subdir_hits) >= 2:
+                if len(ue_subdir_hits) >= 2 and directory.name.casefold() not in NEVER_COLLAPSE_CONTAINER_NAMES:
                     matching_dirs = [d for d in dirs if d.name.casefold() in ue_subdir_hits]
-                    if any(_dir_contains_unreal_payload(Path(d.path), max_depth=3, max_entries=64) for d in matching_dirs[:4]):
+                    if any(_dir_contains_unreal_payload(Path(d.path), max_depth=2, max_entries=64) for d in matching_dirs[:4]):
                         _collapse_unreal_dir(directory, relative, None, "unreal_content_structure")
                         return
 

@@ -1337,68 +1337,82 @@ def _parse_svg_color(raw: str | None, default: tuple[int, int, int] = (56, 189, 
     return named.get(val.lower(), default)
 
 
-def _inspect_svg(source: Path) -> MediaInspectionResult:
+_SVG_BLOCKED_TAGS = frozenset({
+    "script", "foreignobject", "iframe", "embed", "object", "applet",
+    "audio", "video", "animate", "set", "animatetransform", "animatemotion",
+})
+_SVG_SHAPE_TAGS = frozenset({
+    "rect", "circle", "ellipse", "line", "polygon", "polyline", "path", "text",
+})
+_SVG_EXTERNAL_URL_RE = re.compile(r"(?:javascript:|vbscript:|data:text/html|https?://|//)", re.IGNORECASE)
+_SVG_CSS_URL_RE = re.compile(r"url\(\s*['\"]?\s*(?!#)[^)]+\)", re.IGNORECASE)
+
+
+def sanitize_svg_bytes(source: Path) -> tuple[bytes, int, int, dict[str, Any], bool]:
+    """Parse and strictly sanitize an SVG file for safe native vector preview rendering.
+
+    Preserves full vector fidelity (<path>, <g>, <text>, gradients, internal #id refs)
+    while stripping all active/scripting elements, event handlers, and external URLs.
+    """
     if source.stat().st_size > MAX_SVG_BYTES:
-        return MediaInspectionResult(
-            metadata={"media_status": "input_limit"},
-            capabilities={
-                "cataloging": "available", "metadata": "input_limit",
-                "preview": "input_limit", "native_export": "unsupported",
-            },
-        )
+        raise ValueError("SVG exceeds size limit")
     raw = source.read_bytes()
-    try:
-        text = raw.decode("utf-8-sig")
-        if "\x00" in text or "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
-            raise ValueError("SVG declarations are not supported")
-        root = ET.fromstring(text)
-    except (UnicodeError, ET.ParseError, ValueError) as exc:
-        return MediaInspectionResult(
-            metadata={"media_status": "invalid_or_unsupported"},
-            capabilities={
-                "cataloging": "available", "metadata": "invalid_or_unsupported",
-                "preview": "invalid_or_unsupported", "native_export": "unsupported",
-            },
-            warnings=[f"svg_parse_failed: {exc}"],
-        )
+    text = raw.decode("utf-8-sig")
+    if "\x00" in text or "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
+        raise ValueError("SVG declarations are not supported")
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    root = ET.fromstring(text)
 
     def _local(tag: str) -> str:
         return tag.rsplit("}", 1)[-1].lower()
 
+    if _local(root.tag) != "svg":
+        raise ValueError("Root element is not <svg>")
+
     stripped: set[str] = set()
     active_found = False
+
+    def _clean_attrs(elem: ET.Element) -> None:
+        nonlocal active_found
+        for attr, val in list(elem.attrib.items()):
+            aname = _local(attr)
+            if aname.startswith("on"):
+                stripped.add(aname)
+                active_found = True
+                del elem.attrib[attr]
+                continue
+            if not isinstance(val, str):
+                continue
+            if _SVG_EXTERNAL_URL_RE.search(val):
+                if aname in {"href", "src", "style", "fill", "stroke", "filter", "clip-path", "mask"} or attr.endswith("}href"):
+                    stripped.add(f"external_{aname}")
+                    active_found = True
+                    del elem.attrib[attr]
+                    continue
+            if aname == "style" and _SVG_CSS_URL_RE.search(val):
+                stripped.add("external_style")
+                active_found = True
+                elem.attrib[attr] = _SVG_CSS_URL_RE.sub("none", val)
 
     def _sanitize(elem: ET.Element) -> None:
         nonlocal active_found
         for child in list(elem):
             tag = _local(child.tag)
-            if tag in {"script", "foreignobject", "iframe", "embed", "object"}:
+            if tag in _SVG_BLOCKED_TAGS:
                 stripped.add(tag)
                 active_found = True
                 elem.remove(child)
                 continue
-            for attr, val in list(child.attrib.items()):
-                aname = _local(attr)
-                if aname.startswith("on"):
-                    stripped.add(aname)
-                    active_found = True
-                    del child.attrib[attr]
-                elif isinstance(val, str) and (
-                    "javascript:" in val.lower()
-                    or re.search(r"https?://", val, re.IGNORECASE)
-                ):
-                    if aname in {"href", "src", "xlink:href", "style"}:
-                        stripped.add(f"external_{aname}")
-                        active_found = True
-                        del child.attrib[attr]
+            if tag == "style" and child.text and (_SVG_EXTERNAL_URL_RE.search(child.text) or "@import" in child.text.lower()):
+                stripped.add("external_style")
+                active_found = True
+                elem.remove(child)
+                continue
+            _clean_attrs(child)
             _sanitize(child)
 
-    for attr, val in list(root.attrib.items()):
-        aname = _local(attr)
-        if aname.startswith("on"):
-            stripped.add(aname)
-            active_found = True
-            del root.attrib[attr]
+    _clean_attrs(root)
     _sanitize(root)
 
     view_box = root.attrib.get("viewBox") or root.attrib.get("viewbox")
@@ -1411,68 +1425,87 @@ def _inspect_svg(source: Path) -> MediaInspectionResult:
             except ValueError:
                 pass
     else:
-        for key, default in (("width", 512.0), ("height", 512.0)):
+        parsed_w, parsed_h = None, None
+        for key in ("width", "height"):
             raw_dim = re.match(r"^\s*(\d+(?:\.\d+)?)", root.attrib.get(key, ""))
             if raw_dim:
+                val = max(1.0, float(raw_dim.group(1)))
                 if key == "width":
-                    vw = max(1.0, float(raw_dim.group(1)))
+                    parsed_w = val
                 else:
-                    vh = max(1.0, float(raw_dim.group(1)))
+                    parsed_h = val
+        if parsed_w is not None:
+            vw = parsed_w
+        if parsed_h is not None:
+            vh = parsed_h
+        if "viewBox" not in root.attrib and "viewbox" not in root.attrib:
+            root.attrib["viewBox"] = f"0 0 {vw:g} {vh:g}"
 
-    canvas_w, canvas_h = 640, 640
-    scale = min(canvas_w / vw, canvas_h / vh)
-    ox = (canvas_w - vw * scale) * 0.5
-    oy = (canvas_h - vh * scale) * 0.5
-    img = Image.new("RGB", (canvas_w, canvas_h), (24, 30, 42))
-    draw = ImageDraw.Draw(img)
-    shape_count = 0
-
-    def _f(elem: ET.Element, attr: str, default: float = 0.0) -> float:
-        try:
-            return float(elem.attrib.get(attr, default))
-        except (ValueError, TypeError):
-            return default
-
-    for elem in root.iter():
-        tag = _local(elem.tag)
-        if tag not in {"rect", "circle", "ellipse", "line", "polygon", "polyline"}:
-            continue
-        shape_count += 1
-        fill = _parse_svg_color(elem.attrib.get("fill"), (56, 189, 248))
-        stroke = _parse_svg_color(elem.attrib.get("stroke"), (226, 232, 240)) if elem.attrib.get("stroke") else None
-        if tag == "rect":
-            x, y = ox + _f(elem, "x") * scale, oy + _f(elem, "y") * scale
-            w, h = _f(elem, "width") * scale, _f(elem, "height") * scale
-            draw.rectangle([x, y, x + w, y + h], fill=fill, outline=stroke, width=2 if stroke else 0)
-        elif tag == "circle":
-            cx, cy, r = ox + _f(elem, "cx") * scale, oy + _f(elem, "cy") * scale, _f(elem, "r") * scale
-            draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill, outline=stroke, width=2 if stroke else 0)
-        elif tag == "ellipse":
-            cx, cy = ox + _f(elem, "cx") * scale, oy + _f(elem, "cy") * scale
-            rx, ry = _f(elem, "rx") * scale, _f(elem, "ry") * scale
-            draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=fill, outline=stroke, width=2 if stroke else 0)
-        elif tag == "line":
-            x1, y1 = ox + _f(elem, "x1") * scale, oy + _f(elem, "y1") * scale
-            x2, y2 = ox + _f(elem, "x2") * scale, oy + _f(elem, "y2") * scale
-            draw.line([x1, y1, x2, y2], fill=stroke or fill or (226, 232, 240), width=3)
-        elif tag in {"polygon", "polyline"}:
-            nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", elem.attrib.get("points", ""))]
-            pts = [(ox + nums[i] * scale, oy + nums[i + 1] * scale) for i in range(0, len(nums) - 1, 2)]
-            if len(pts) >= 2:
-                if tag == "polygon" and len(pts) >= 3:
-                    draw.polygon(pts, fill=fill, outline=stroke)
-                else:
-                    draw.line(pts, fill=stroke or fill or (226, 232, 240), width=3)
-
-    webp_bytes, pw, ph = _encode_clean_webp(img, max_side=640)
+    shape_count = sum(1 for elem in root.iter() if _local(elem.tag) in _SVG_SHAPE_TAGS)
+    sanitized_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=False)
     meta = {
         "width": round(vw, 2),
         "height": round(vh, 2),
-        "view_box": view_box,
+        "view_box": root.attrib.get("viewBox") or root.attrib.get("viewbox"),
         "shape_count": shape_count,
         "has_active_content": active_found,
         "stripped_active_elements": sorted(stripped),
     }
+    return sanitized_bytes, max(1, int(round(vw))), max(1, int(round(vh))), meta, active_found
+
+
+def extract_video_poster_webp(source: Path, *, timeout: float = 3.5) -> tuple[bytes, int, int] | None:
+    """Fast single-frame WebP poster extraction for scan-time video thumbnails using ffmpeg."""
+    ffmpeg_exe = get_settings().resolved_ffmpeg_path
+    if not ffmpeg_exe:
+        return None
+    for ts in ("0.5", "0"):
+        try:
+            code, out, _ = _run_bounded_tool(
+                [
+                    ffmpeg_exe,
+                    "-nostdin",
+                    "-v", "error",
+                    "-protocol_whitelist", "file",
+                    "-ss", ts,
+                    "-i", str(source),
+                    "-frames:v", "1",
+                    "-vf", "scale='min(640,iw)':-2",
+                    "-f", "image2pipe",
+                    "-vcodec", "png",
+                    "-",
+                ],
+                timeout=timeout,
+            )
+            if code == 0 and out:
+                with Image.open(io.BytesIO(out), formats=["PNG"]) as img:
+                    return _encode_clean_webp(img, max_side=640)
+        except Exception:
+            continue
+    return None
+
+
+def _inspect_svg(source: Path) -> MediaInspectionResult:
+    if source.stat().st_size > MAX_SVG_BYTES:
+        return MediaInspectionResult(
+            metadata={"media_status": "input_limit"},
+            capabilities={
+                "cataloging": "available", "metadata": "input_limit",
+                "preview": "input_limit", "native_export": "unsupported",
+            },
+        )
+    try:
+        sanitized_bytes, pw, ph, meta, active_found = sanitize_svg_bytes(source)
+    except (UnicodeError, ET.ParseError, ValueError, OSError) as exc:
+        return MediaInspectionResult(
+            metadata={"media_status": "invalid_or_unsupported"},
+            capabilities={
+                "cataloging": "available", "metadata": "invalid_or_unsupported",
+                "preview": "invalid_or_unsupported", "native_export": "unsupported",
+            },
+            warnings=[f"svg_parse_failed: {exc}"],
+        )
+
     return MediaInspectionResult(
         metadata=meta,
         capabilities={
@@ -1480,8 +1513,8 @@ def _inspect_svg(source: Path) -> MediaInspectionResult:
             "preview": "available", "native_export": "unsupported",
         },
         outputs=[DerivativeOutput(
-            media_type="image", origin="derivative_vector", mime_type="image/webp",
-            file_suffix=".webp", content_bytes=webp_bytes, width=pw, height=ph,
+            media_type="image", origin="derivative_vector", mime_type="image/svg+xml",
+            file_suffix=".svg", content_bytes=sanitized_bytes, width=pw, height=ph,
             is_primary=True, sort_order=0,
         )],
         warnings=["Active or external SVG content was stripped during safe preview."] if active_found else [],
