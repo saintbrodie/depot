@@ -837,9 +837,6 @@ def scan_library(
     for a in all_lib_assets:
         if a.is_demo or a.relative_path in seen_rel_paths or not coverage.covers(a.relative_path):
             continue
-        if coverage.can_reconcile and _is_superseded_boundary(a.relative_path):
-            superseded_ids.append(a.id)
-            continue
         try:
             reader.resolve_path(a.relative_path)
         except FileNotFoundError:
@@ -848,6 +845,13 @@ def scan_library(
             coverage = replace(coverage, status=ScanStatus.PARTIAL,
                                gaps=(*coverage.gaps, CoverageGap(a.relative_path, "absence_unverified")))
             break
+        else:
+            if (
+                library.library_type == "automatic"
+                and coverage.can_reconcile
+                and _is_superseded_boundary(a.relative_path)
+            ):
+                superseded_ids.append(a.id)
     superseded_set = set(superseded_ids)
     for a in all_lib_assets:
         if not coverage.covers(a.relative_path) or a.is_demo or a.id in superseded_set:

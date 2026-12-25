@@ -148,20 +148,21 @@ def test_m10_runtime_and_custom_dir_exclusions(tmp_path: Path):
 
 def test_automatic_collapses_vaultcache_and_extracted_unreal_content_packs(tmp_path: Path):
     root = tmp_path / "mixed_design_and_unreal"
+    # Standalone Unreal packs outside a delegated Unreal/ library root:
     # 1. Epic VaultCache pack (data/ + binary manifest)
-    vault = root / "Unreal" / "Towns" / "The Bazaar 5.1" / "PersianPackV2"
+    vault = root / "GamePacks" / "Towns" / "The Bazaar 5.1" / "PersianPackV2"
     (vault / "data" / "Content" / "Textures").mkdir(parents=True)
     (vault / "manifest").write_bytes(b"\x0c\xc0\xbe\x44" + b"\x00" * 32)
     (vault / "data" / "Content" / "Textures" / "T_Rock.uasset").write_bytes(b"\xc1\x83\x2a\x9e" + b"\x00" * 16)
 
     # 2. Extracted Unreal Content/ pack with valid .uasset binary magic
-    content_pack = root / "Unreal" / "City" / "Havana Street"
+    content_pack = root / "GamePacks" / "City" / "Havana Street"
     (content_pack / "Content" / "Meshes").mkdir(parents=True)
     (content_pack / "Content" / "Meshes" / "SM_Wall.uasset").write_bytes(b"\xc1\x83\x2a\x9e" + b"\x00" * 16)
     (content_pack / "Content" / "Meshes" / "SM_Door.uasset").write_bytes(b"\xc1\x83\x2a\x9e" + b"\x00" * 16)
 
     # 3. Extracted Unreal multi-subdir pack (Meshes + Materials with valid .uasset binary magic)
-    subdir_pack = root / "Unreal" / "Animals" / "CompleteAnimals"
+    subdir_pack = root / "GamePacks" / "Animals" / "CompleteAnimals"
     (subdir_pack / "Meshes").mkdir(parents=True)
     (subdir_pack / "Materials").mkdir(parents=True)
     (subdir_pack / "Meshes" / "SK_Bear.uasset").write_bytes(b"\xc1\x83\x2a\x9e" + b"\x00" * 16)
@@ -177,12 +178,12 @@ def test_automatic_collapses_vaultcache_and_extracted_unreal_content_packs(tmp_p
     res = AutomaticDiscoveryHandler({}, None).discover(reader, DiscoveryRequest())
     by_path = {a.relative_path: a for a in res.assets}
 
-    assert "Unreal/Towns/The Bazaar 5.1/PersianPackV2" in by_path
-    assert by_path["Unreal/Towns/The Bazaar 5.1/PersianPackV2"].package_format == "vaultcache"
-    assert "Unreal/City/Havana Street" in by_path
-    assert by_path["Unreal/City/Havana Street"].handler_id == "unreal"
-    assert "Unreal/Animals/CompleteAnimals" in by_path
-    assert by_path["Unreal/Animals/CompleteAnimals"].handler_id == "unreal"
+    assert "GamePacks/Towns/The Bazaar 5.1/PersianPackV2" in by_path
+    assert by_path["GamePacks/Towns/The Bazaar 5.1/PersianPackV2"].package_format == "vaultcache"
+    assert "GamePacks/City/Havana Street" in by_path
+    assert by_path["GamePacks/City/Havana Street"].handler_id == "unreal"
+    assert "GamePacks/Animals/CompleteAnimals" in by_path
+    assert by_path["GamePacks/Animals/CompleteAnimals"].handler_id == "unreal"
     # None of the inner .uasset files should appear as loose top-level assets
     assert not any(p.endswith(".uasset") for p in by_path)
     # Non-Unreal Branding/Campaign/Content/* stays loose

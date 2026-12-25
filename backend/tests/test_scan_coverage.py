@@ -174,7 +174,7 @@ def test_scan_cancelled_after_positive_updates_does_not_reconcile_absence(app_cl
 
         def progress(done, total, message):
             nonlocal cancelled
-            if done and total and message.startswith("Indexed"):
+            if done and total and message.startswith(("Indexed", "Indexing")):
                 cancelled = True
 
         stopped = scan_library(
