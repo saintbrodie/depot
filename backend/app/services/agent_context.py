@@ -24,7 +24,7 @@ from app.services.catalog_access import (
     visible_asset,
 )
 from app.services.folder_context import summarize_asset_folders
-from app.services.search import search_assets
+from app.services.search import CursorMismatchError, search_assets
 
 CONTEXT_SCHEMA_VERSION = "1"
 DEFAULT_LIMIT = 8
@@ -310,13 +310,21 @@ def build_agent_context(
     tags: list[str] | None = None,
     availability: str | None = None,
     mode: str = "hybrid",
+    result_mode: str = "combined",
     limit: int = DEFAULT_LIMIT,
     max_bytes: int = DEFAULT_MAX_BYTES,
     cursor: str | None = None,
     base_url: str = "",
 ) -> dict[str, Any]:
     started = time.perf_counter()
-    offset = decode_cursor(cursor)
+    # Accept both legacy v1 offset cursors and v2 bound keyset cursors
+    offset = 0
+    bound_cursor: str | None = None
+    if cursor is not None and str(cursor).strip():
+        try:
+            offset = decode_cursor(cursor)
+        except ValueError:
+            bound_cursor = str(cursor).strip()
     clean_folder = normalize_relative_path(folder) if folder is not None and folder.strip() else None
     clamped_limit = max(1, min(MAX_LIMIT, int(limit)))
     clamped_budget = max(MIN_MAX_BYTES, min(MAX_MAX_BYTES, int(max_bytes)))
@@ -325,36 +333,43 @@ def build_agent_context(
     raw_task = _clean_text(task, 300) if task else ""
     effective_q = raw_query or raw_task or None
     requested_mode = mode if mode in ("keyword", "semantic", "hybrid") else "hybrid"
+    requested_result_mode = result_mode if result_mode in ("combined", "packs", "files") else "combined"
 
-    fetch_size = min(120, offset + clamped_limit + 1)
-    result = search_assets(
-        db,
-        q=effective_q,
-        library_id=library_id or None,
-        category_slug=category or None,
-        tag_slugs=[t.strip() for t in (tags or []) if t and t.strip()] or None,
-        package_format=package_format or None,
-        kind=kind or None,
-        application=application or None,
-        folder=clean_folder,
-        availability=availability or None,
-        sort="relevance" if effective_q else "recent",
-        page=1,
-        page_size=fetch_size,
-        include_facets=False,
-        viewer_id=user.id,
-        previews_allowed=(Operation.PREVIEW in allowed_ops),
-        mode=requested_mode,
-    )
+    try:
+        result = search_assets(
+            db,
+            q=effective_q,
+            library_id=library_id or None,
+            category_slug=category or None,
+            tag_slugs=[t.strip() for t in (tags or []) if t and t.strip()] or None,
+            package_format=package_format or None,
+            kind=kind or None,
+            application=application or None,
+            folder=clean_folder,
+            availability=availability or None,
+            sort="relevance" if effective_q else "recent",
+            page=1,
+            page_size=clamped_limit,
+            include_facets=False,
+            viewer_id=user.id,
+            previews_allowed=(Operation.PREVIEW in allowed_ops),
+            mode=requested_mode,
+            result_mode=requested_result_mode,
+            cursor=bound_cursor,
+            offset_override=offset if bound_cursor is None else None,
+        )
+    except CursorMismatchError as exc:
+        raise ValueError(f"restart_required: {exc}") from exc
 
     total_matches = int(result["total"])
     search_mode_actual = result.get("search_mode_actual", "keyword")
     fallback_reason = result.get("fallback_reason")
     evidence_map = result.get("retrieval_evidence") or {}
+    result_meta_map = result.get("result_meta") or {}
 
     active_filters: list[str] = []
     if library_id:
-        active_filters.append(f"filter:library")
+        active_filters.append("filter:library")
     if category:
         active_filters.append(f"filter:category={_clean_text(category, 40)}")
     if kind:
@@ -368,9 +383,10 @@ def build_agent_context(
     if tags:
         active_filters.append("filter:tags")
 
-    page_items = result["items"][offset : offset + clamped_limit]
-    raw_candidates = [
-        _build_candidate(
+    page_items = result["items"][:clamped_limit]
+    raw_candidates = []
+    for asset in page_items:
+        cand = _build_candidate(
             db,
             asset,
             user,
@@ -380,8 +396,17 @@ def build_agent_context(
             active_filters=active_filters,
             base_url=base_url,
         )
-        for asset in page_items
-    ]
+        meta = result_meta_map.get(asset.id)
+        if meta:
+            cand["item_id"] = meta["item_id"]
+            cand["result_kind"] = meta["result_kind"]
+            cand["product_kind"] = meta["product_kind"]
+            if meta.get("parent_context"):
+                cand["parent_context"] = meta["parent_context"]
+            if meta.get("matched_member_count"):
+                cand["matched_member_count"] = meta["matched_member_count"]
+                cand["matching_members"] = meta["matching_members"]
+        raw_candidates.append(cand)
 
     envelope: dict[str, Any] = {
         "schema_version": CONTEXT_SCHEMA_VERSION,
@@ -395,6 +420,9 @@ def build_agent_context(
         "search_mode_requested": requested_mode,
         "search_mode_actual": search_mode_actual,
         "fallback_reason": fallback_reason,
+        "result_mode": result.get("result_mode", requested_result_mode),
+        "intent_reason": result.get("intent_reason", "broad_browse"),
+        "catalog_generation": result.get("catalog_generation", 1),
         "serialized_bytes": 0,
         "estimated_tokens": 0,
         "token_count_method": "estimated_chars_div_4",
@@ -403,6 +431,7 @@ def build_agent_context(
 
     accepted: list[dict[str, Any]] = []
     budget_truncated = False
+    min_required_bytes: int | None = None
 
     for cand in raw_candidates:
         probe = {
@@ -421,11 +450,26 @@ def build_agent_context(
             continue
         slim = _strip_candidate(cand)
         probe_slim = {**probe, "candidates": [*accepted, slim]}
-        if _serialized_size(probe_slim) <= clamped_budget:
+        slim_size = _serialized_size(probe_slim)
+        if slim_size <= clamped_budget:
             accepted.append(slim)
             continue
+        if not accepted:
+            min_required_bytes = slim_size
         budget_truncated = True
         break
+
+    if not accepted and raw_candidates and min_required_bytes is not None:
+        envelope["truncated"] = True
+        envelope["truncation_reason"] = "budget_too_small"
+        envelope["minimum_bytes"] = min_required_bytes
+        envelope["next_cursor"] = None
+        envelope["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+        for _ in range(2):
+            size = _serialized_size(envelope)
+            envelope["serialized_bytes"] = size
+            envelope["estimated_tokens"] = math.ceil(size / 4)
+        return envelope
 
     has_more = (offset + len(accepted)) < total_matches
     truncated = bool(budget_truncated or has_more)

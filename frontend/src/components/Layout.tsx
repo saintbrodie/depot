@@ -292,7 +292,12 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
           onSubmit={(e) => {
             e.preventDefault();
             const q = searchQuery.trim();
-            navigate(q ? `/?q=${encodeURIComponent(q)}` : '/');
+            const next = location.pathname === '/' ? new URLSearchParams(location.search) : new URLSearchParams();
+            if (q) next.set('q', q);
+            else next.delete('q');
+            next.delete('page');
+            const qs = next.toString();
+            navigate(qs ? `/?${qs}` : '/');
           }}
         >
           <Search size={15} className="search-icon" aria-hidden="true" />

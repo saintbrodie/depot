@@ -957,6 +957,10 @@ def scan_library(
     library.asset_count = len(library_rows)
     library.total_size_bytes = deduplicated_storage_bytes(library_rows)
     _record_scan_coverage(db, library, coverage)
+    from app.services.search import bump_catalog_generation, rebuild_folder_index
+
+    rebuild_folder_index(db, library.id)
+    bump_catalog_generation(db)
     db.commit()
 
     return {

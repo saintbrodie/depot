@@ -115,6 +115,7 @@ const AuthenticatedApp: React.FC = () => {
         <Routes>
           <Route path="/" element={<LibraryPage searchQuery={searchQuery} />} />
           <Route path="/assets/:id" element={<AssetDetailPage />} />
+          <Route path="/items/:id" element={<AssetDetailPage />} />
           <Route path="/collections" element={<CollectionsPage />} />
           <Route
             path="/libraries"

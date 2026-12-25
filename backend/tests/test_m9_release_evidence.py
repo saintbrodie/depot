@@ -111,7 +111,7 @@ def test_m91_clean_upgrade_backup_restore_restart_offline_and_cancel(tmp_path: P
         assert rdb.execute("PRAGMA foreign_key_check").fetchall() == []
         assert rdb.execute("SELECT id, title FROM assets").fetchall() == [("a-legacy", "Legacy Prop")]
     with closing(sqlite3.connect(db_path)) as cdb:
-        assert cdb.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.DELIVERY_SNAPSHOTS,)
+        assert cdb.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.ITEM_SEARCH,)
         assert cdb.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert cdb.execute("PRAGMA foreign_key_check").fetchall() == []
 

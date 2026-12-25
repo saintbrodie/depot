@@ -118,6 +118,26 @@ Per [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) and [MILESTONES.md](MILESTO
 - **Verified in GitHub Actions run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) (`3c999c5`):**
   - `Build & Test (windows-latest)` (with FFmpeg): **132 passed, 0 failed, 0 skipped** (`4m 07s`)
   - `Build & Test (ubuntu-latest)` (with `bash -n`): **132 passed, 0 failed, 0 skipped** (`4m 31s`)
+
+---
+
+## Core Pilot Consolidation Verification (Phases 1–4, 2026-12-25)
+
+**Branch:** `feature/universal-catalog`  
+**Schema head:** `0012_item_search` (forward-only verified SQLite revisions `0001` → `0012`; frozen `0001`–`0008` immutable)  
+**Environment:** Windows 11, Python `3.12.9` (`pytest 8.4.2`, isolated `backend/.venv`), Node `v22.15.0` / Vite `v6.4.6`.  
+**Configuration:** Isolated disposable `tmp_path` fixtures only; `DEPOT_ENRICH_ENABLED=false`, `DEPOT_EXTERNAL_PROVIDERS_ENABLED=false`, absent AI library policies denied by default (`allow_inference=False`), zero outbound network requests, zero live/production library touches.
+
+### Phase Commits & Gate Results
+
+| Phase | Commit | Key Verification | Status |
+| --- | --- | --- | --- |
+| Specification docs | `6e681ef` | 5 authoritative consolidation contracts committed under `docs/consolidation/` | Passed |
+| Phase 1 · Immediate Safety & Correctness | `8b8d523` | Disabled destructive pruning & middle-frame sequence collapse (`7→8→10` stable IDs); fail-closed delivery eligibility (`422` legacy sequences & multipart part-1); verified non-cached directory ZIP staging; blocked all external provider fetches & remote preview redirects; absent AI policy denied; approved category/description overrides survive rescan; UI refresh on scan batch/completion (`150 passed`, `npm run build` OK) | Passed |
+| Phase 2 · Catalog Identity & Grouping Consolidation (`0009`–`0010`) | `e7d74cf` | `0009_item_identity` (`catalog_legacy_mappings`, `catalog_groups`, `catalog_decisions`, `catalog_memberships`, `catalog_products`, `catalog_product_children`, `catalog_product_sources`, `catalog_product_fields`) + `0010_item_curation` atomic cutover migrating `asset_tags`, `favorites`, `collection_assets`, `asset_notes` to `item_id` and importing `photo_*` curation deterministically; exact domain suffix matching in `detect_marketplace` (preventing spoofed-host false matches); `ProductRecord` v1 & `ProductDetail` v1 offline projection; cycle rejection across both graphs; `9/11/6` Unreal baseline intact (`156 passed`, `npm run build` OK) | Passed |
+| Phase 3 · Unified Discovery & Delivery (`0011`) | `80df6b7` | Inventory-before-grouping preserving useful companions under corroborated packs; common-base PBR material packs; virtual `CatalogGroup(group_kind='sequence')` (`7→8→10` stable frame IDs + exact 8/10-frame ZIP delivery + `409` stale plan + `422` split refusal); offline local product observation (`.url`/`.webloc`/bounded `README`/`LICENSE`/`product.json`); `0011_delivery_snapshots` (`asset_previews` item/occurrence bindings, `delivery_manifests`, `delivery_members`, `download_history.item_id`/`manifest_id`); unified `services/delivery.py` with SHA-256 verification, `Range`+`If-Range`, 10% free-space reserve, same-size preserved-mtime freshness, and cancellation (`160 passed`, `0` SQLAlchemy warnings, `npm run build` OK) | Passed |
+| Phase 4 · Search & Usability Consolidation (`0012`) | Phase 4 head | `0012_item_search` (`items_fts`, `catalog_search_meta`, `catalog_folder_index`); removed 1,000-hit keyword ceiling (`1,050` hits verified); local intent classification (`exact_filename`, `product_phrase`, `component_query`, `broad_browse`), `result_mode=combined\|packs\|files`, sidecar suppression + explicit override, authorized parent context & member collapse; keyset cursor binding (`409 restart_required` on mismatch) + 240-item `POST /api/search/context` exhaustion + `budget_too_small` terminal wire-budget enforcement; 9-discipline product acceptance matrix (`Unreal`, `Unity`, `Adobe`, `DaVinci Resolve`, `Blender`, `Stock footage`, `Audio`, `Textures & materials`, `3D models`) with REST/MCP parity; frontend URL-preserving Enter search, `AbortController` cancellation, `Combined\|Packs\|Files` selector, `/items/:id` + extended `ProductDetail` Contents/Sources/Why-grouped UI, and retired unimplemented cron schedule controls (**164 passed, 0 failed**, `npm run build` passed in `1.88s`) | Passed |
+
   - `Build & Test (macos-latest)` Apple Silicon `arm64` (with `bash -n`): **132 passed, 0 failed, 0 skipped** (`9m 21s`)
   - `Docker Build & Container Smoke Test`: **success** (`1m 23s` — Compose config validation, multi-stage image build, `ffmpeg`/`ffprobe`/`7z`, fresh container init, read-only mount scan, WebP thumbnail + WAV waveform/audio derivatives, restart persistence, unchanged source SHA-256, and `baseline_0001.sql` → `0008_catalog_performance` upgrade)
 - **Still unverified separately:** M9.3 full real-library subset review, live external MisoMaker client integration, and live multi-host LAN model quality benchmarks.

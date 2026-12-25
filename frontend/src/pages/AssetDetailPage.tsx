@@ -18,11 +18,13 @@ import { Link, useParams } from 'react-router-dom';
 import {
   api,
   cleanDisplayText,
+  executeItemDeliveryDownload,
   formatBytes,
   formatDate,
   formatFormatLabel,
   formatMarketplaceLabel,
   isReferenceMarketplace,
+  planItemDelivery,
   STREAMABLE_AUDIO_FORMATS,
   STREAMABLE_VIDEO_FORMATS,
 } from '../api';
@@ -31,7 +33,7 @@ import { ConfirmDialog, Modal } from '../components/Modal';
 import { ModelViewer } from '../components/ModelViewer';
 import { PhotoGroupPanel } from '../components/PhotoGroupPanel';
 import ZipExportPanel from '../components/ZipExportPanel';
-import { AssetDetail, CollectionSummary } from '../types';
+import { AssetDetail, CollectionSummary, DeliveryPlan, ProductDetail } from '../types';
 
 type GalleryBackdrop = 'dark' | 'mid' | 'checker';
 
@@ -39,12 +41,18 @@ export const AssetDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const { user, isGuest, notify } = useAuth();
   const [asset, setAsset] = useState<AssetDetail | null>(null);
+  const [productDetail, setProductDetail] = useState<ProductDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const assetLoadRevision = useRef(0);
   const [activeMediaIdx, setActiveMediaIdx] = useState(0);
   const [backdrop, setBackdrop] = useState<GalleryBackdrop>('dark');
   const [vectorZoom, setVectorZoom] = useState<1 | 2>(1);
-  const [tab, setTab] = useState<'overview' | 'manifest' | 'components' | 'notes'>('overview');
+  const [tab, setTab] = useState<'overview' | 'contents' | 'sources' | 'manifest' | 'components' | 'notes'>('overview');
+  const [memberSearch, setMemberSearch] = useState('');
+  const [memberRoleFilter, setMemberRoleFilter] = useState('');
+  const [deliveryPlan, setDeliveryPlan] = useState<DeliveryPlan | null>(null);
+  const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const [lastDecisionId, setLastDecisionId] = useState<string | null>(null);
 
   const [manifest, setManifest] = useState<any | null>(null);
   const [manifestLoading, setManifestLoading] = useState(false);
@@ -72,20 +80,26 @@ export const AssetDetailPage: React.FC = () => {
     const revision = ++assetLoadRevision.current;
     setLoading(true);
     try {
-      const data = await api<AssetDetail>(`/api/assets/${id}`);
+      const [assetRes, itemRes] = await Promise.allSettled([
+        api<AssetDetail>(`/api/assets/${id}`),
+        api<ProductDetail>(`/api/items/${id}`),
+      ]);
       if (revision !== assetLoadRevision.current) return;
-      setAsset(data);
-      setActiveMediaIdx(0);
-      setVectorZoom(1);
-      if ((data.package_format || '').toLowerCase() === 'svg') {
-        setBackdrop('checker');
+      const loadedProduct = itemRes.status === 'fulfilled' ? itemRes.value : null;
+      setProductDetail(loadedProduct);
+      if (assetRes.status === 'fulfilled') {
+        const data = assetRes.value;
+        setAsset(data);
+        setActiveMediaIdx(0);
+        setVectorZoom(1);
+        setBackdrop((data.package_format || '').toLowerCase() === 'svg' ? 'checker' : 'dark');
+      } else if (loadedProduct) {
+        // Virtual item/product or sequence without a physical Asset row
+        setAsset(null);
       } else {
-        setBackdrop('dark');
+        setAsset(null);
+        notify('Asset not found', 'error');
       }
-    } catch (err: any) {
-      if (revision !== assetLoadRevision.current) return;
-      setAsset(null);
-      notify(err.message || 'Asset not found', 'error');
     } finally {
       if (revision === assetLoadRevision.current) setLoading(false);
     }
@@ -159,7 +173,185 @@ export const AssetDetailPage: React.FC = () => {
     }
   }, [tab, id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (loading || (asset && asset.id !== id)) return <div className="page-container empty-state">Loading asset…</div>;
+  const handleGroupDecision = async (action: 'keep_together' | 'show_separately' | 'ignore') => {
+    if (!productDetail) return;
+    try {
+      const res = await api<{ decision_id: string }>(`/api/items/${productDetail.item_id}/decisions`, {
+        method: 'POST',
+        body: JSON.stringify({ action, reason: `User selected ${action}` }),
+      });
+      setLastDecisionId(res.decision_id);
+      notify(`Updated grouping decision: ${action.replace(/_/g, ' ')}`, 'success');
+      loadAsset();
+    } catch (err: any) {
+      notify(err.message || 'Could not update grouping decision', 'error');
+    }
+  };
+
+  const handleUndoGroupDecision = async () => {
+    if (!productDetail || !lastDecisionId) return;
+    try {
+      await api(`/api/items/${productDetail.item_id}/decisions/${lastDecisionId}/undo`, { method: 'POST' });
+      setLastDecisionId(null);
+      notify('Reverted grouping decision', 'info');
+      loadAsset();
+    } catch (err: any) {
+      notify(err.message || 'Could not undo decision', 'error');
+    }
+  };
+
+  const handlePlanAndDeliver = async (scope: string, versionId?: string | null) => {
+    const targetId = productDetail?.item_id || asset?.id;
+    if (!targetId) return;
+    setDeliveryBusy(true);
+    try {
+      const plan = await planItemDelivery(targetId, { scope, version_id: versionId ?? undefined });
+      setDeliveryPlan(plan);
+      if (!plan.eligible) {
+        notify(plan.blocker_reason || 'Delivery is blocked', 'error');
+        return;
+      }
+      await executeItemDeliveryDownload(
+        targetId,
+        { scope: plan.scope, version_id: plan.version_id, selection_revision: plan.selection_revision },
+        plan.output_filename,
+      );
+      notify(`Downloaded ${plan.output_filename} (${plan.member_count} files)`, 'success');
+    } catch (err: any) {
+      notify(err.message || 'Delivery failed', 'error');
+    } finally {
+      setDeliveryBusy(false);
+    }
+  };
+
+  if (loading || (asset && asset.id !== id && !productDetail)) return <div className="page-container empty-state">Loading asset…</div>;
+  if (!asset && productDetail) {
+    // Virtual product / image sequence view backed by ProductDetail v1
+    const filteredMembers = productDetail.contents.members.filter((m) => {
+      if (memberRoleFilter && m.role !== memberRoleFilter) return false;
+      if (memberSearch.trim()) {
+        const q = memberSearch.trim().toLowerCase();
+        return m.title.toLowerCase().includes(q) || m.role.toLowerCase().includes(q);
+      }
+      return true;
+    });
+    const uniqueRoles = Array.from(new Set(productDetail.contents.members.map((m) => m.role)));
+    return (
+      <div className="page-container">
+        <div style={{ marginBottom: 14 }}>
+          <Link to="/" className="btn btn-sm"><ArrowLeft size={14} /> Back to Library</Link>
+        </div>
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                <span className="badge badge-neutral">{productDetail.product_kind.replace(/_/g, ' ')}</span>
+                <span className="badge badge-neutral">{formatFormatLabel(productDetail.format)}</span>
+                <span className="badge badge-success">{productDetail.availability_status}</span>
+              </div>
+              <h1 style={{ margin: '4px 0', fontSize: 22 }}>{productDetail.title}</h1>
+              {productDetail.original_publisher && (
+                <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>Publisher: {productDetail.original_publisher}</div>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {productDetail.grouping?.group_kind === 'sequence' && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={deliveryBusy}
+                  onClick={() => handlePlanAndDeliver('virtual_sequence')}
+                >
+                  <Download size={14} /> Download Sequence ({productDetail.contents.total_authorized_members} frames)
+                </button>
+              )}
+              {!isGuest && (
+                <button
+                  type="button"
+                  className={`btn ${productDetail.is_favorite ? 'btn-primary' : ''}`}
+                  onClick={async () => {
+                    const res = await api<{ is_favorite: boolean }>(`/api/items/${productDetail.item_id}/favorite`, { method: 'POST' });
+                    setProductDetail({ ...productDetail, is_favorite: res.is_favorite });
+                  }}
+                >
+                  <Heart size={14} fill={productDetail.is_favorite ? 'currentColor' : 'none'} />
+                  {productDetail.is_favorite ? 'Saved' : 'Save'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {productDetail.description && (
+            <p style={{ margin: 0, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>{productDetail.description}</p>
+          )}
+
+          {productDetail.grouping && (
+            <div style={{ padding: 12, background: 'var(--bg-input)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+              <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>Why grouped?</div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
+                Kind: <strong>{productDetail.grouping.group_kind.replace(/_/g, ' ')}</strong> · State: <strong>{productDetail.grouping.decision}</strong> · Members: <strong>{productDetail.contents.total_authorized_members}</strong>
+              </div>
+              {user?.role === 'admin' && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-sm" onClick={() => handleGroupDecision('keep_together')}>Keep together</button>
+                  <button type="button" className="btn btn-sm" onClick={() => handleGroupDecision('show_separately')}>Show separately</button>
+                  <button type="button" className="btn btn-sm" onClick={() => handleGroupDecision('ignore')}>Ignore</button>
+                  {lastDecisionId && (
+                    <button type="button" className="btn btn-sm btn-primary" onClick={handleUndoGroupDecision}>Undo</button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+              <h2 style={{ margin: 0, fontSize: 15 }}>Contents ({productDetail.contents.total_authorized_members})</h2>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <input
+                  className="input"
+                  style={{ width: 200, padding: '4px 8px', fontSize: 12.5 }}
+                  placeholder="Filter members…"
+                  value={memberSearch}
+                  onChange={(e) => setMemberSearch(e.target.value)}
+                />
+                {uniqueRoles.length > 1 && (
+                  <select className="select" value={memberRoleFilter} onChange={(e) => setMemberRoleFilter(e.target.value)}>
+                    <option value="">All roles</option>
+                    {uniqueRoles.map((r) => <option key={r} value={r}>{r}</option>)}
+                  </select>
+                )}
+              </div>
+            </div>
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr><th>Name</th><th>Role</th><th>Format</th><th>Size</th><th>Action</th></tr>
+                </thead>
+                <tbody>
+                  {filteredMembers.map((m) => (
+                    <tr key={`${m.occurrence_id}-${m.role}`}>
+                      <td>
+                        <Link to={m.asset_id ? `/assets/${m.asset_id}` : `/items/${m.item_id}`}>{m.title}</Link>
+                      </td>
+                      <td><span className="badge badge-neutral">{m.role}</span></td>
+                      <td>{formatFormatLabel(m.format)}</td>
+                      <td className="mono">{formatBytes(m.size_bytes)}</td>
+                      <td>
+                        {m.download_url ? (
+                          <a href={m.download_url} className="btn btn-sm"><Download size={12} /> File</a>
+                        ) : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
   if (!asset) {
     return (
       <div className="page-container empty-state">
@@ -550,6 +742,28 @@ export const AssetDetailPage: React.FC = () => {
               >
                 Description &amp; Specs
               </button>
+              {productDetail && (productDetail.contents.total_authorized_members > 0 || productDetail.contents.nested_children.length > 0) && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'contents'}
+                  className={`tab-btn ${tab === 'contents' ? 'active' : ''}`}
+                  onClick={() => setTab('contents')}
+                >
+                  Contents ({productDetail.contents.total_authorized_members})
+                </button>
+              )}
+              {productDetail && productDetail.sources.length > 0 && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'sources'}
+                  className={`tab-btn ${tab === 'sources' ? 'active' : ''}`}
+                  onClick={() => setTab('sources')}
+                >
+                  Sources ({productDetail.sources.length})
+                </button>
+              )}
               {!photo && <button
                 type="button"
                 role="tab"
@@ -575,6 +789,132 @@ export const AssetDetailPage: React.FC = () => {
                 Internal Notes ({asset.notes.length})
               </button>
             </div>
+
+            {tab === 'contents' && productDetail && (
+              <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <input
+                      className="input"
+                      style={{ width: 220, padding: '5px 9px', fontSize: 12.5 }}
+                      placeholder="Search inside contents…"
+                      value={memberSearch}
+                      onChange={(e) => setMemberSearch(e.target.value)}
+                    />
+                    <select className="select" value={memberRoleFilter} onChange={(e) => setMemberRoleFilter(e.target.value)}>
+                      <option value="">All roles</option>
+                      {Array.from(new Set(productDetail.contents.members.map((m) => m.role))).map((r) => (
+                        <option key={r} value={r}>{r}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={deliveryBusy}
+                    onClick={() => handlePlanAndDeliver('directory_release')}
+                  >
+                    <Download size={13} /> Download Verified Local Release
+                  </button>
+                </div>
+                {deliveryPlan && (
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '8px 10px', background: 'var(--bg-input)', borderRadius: 'var(--radius-sm)' }}>
+                    <strong>{deliveryPlan.release_label || deliveryPlan.scope}</strong> · {deliveryPlan.member_count} files · Source size: <span className="mono">{formatBytes(deliveryPlan.source_bytes_total)}</span>
+                    {deliveryPlan.blocker_reason && <div style={{ color: '#fcd34d', marginTop: 4 }}>{deliveryPlan.blocker_reason}</div>}
+                  </div>
+                )}
+                {productDetail.grouping && (
+                  <div style={{ padding: 10, background: 'var(--bg-input)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+                    <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 4 }}>
+                      Why grouped? ({productDetail.grouping.group_kind.replace(/_/g, ' ')} · {productDetail.grouping.decision})
+                    </div>
+                    {user?.role === 'admin' && (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                        <button type="button" className="btn btn-sm" onClick={() => handleGroupDecision('keep_together')}>Keep together</button>
+                        <button type="button" className="btn btn-sm" onClick={() => handleGroupDecision('show_separately')}>Show separately</button>
+                        <button type="button" className="btn btn-sm" onClick={() => handleGroupDecision('ignore')}>Ignore</button>
+                        {lastDecisionId && (
+                          <button type="button" className="btn btn-sm btn-primary" onClick={handleUndoGroupDecision}>Undo</button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="data-table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr><th>File</th><th>Role</th><th>Format</th><th>Size</th><th>Action</th></tr>
+                    </thead>
+                    <tbody>
+                      {productDetail.contents.members
+                        .filter((m) => (!memberRoleFilter || m.role === memberRoleFilter) && (!memberSearch.trim() || m.title.toLowerCase().includes(memberSearch.trim().toLowerCase())))
+                        .map((m) => (
+                          <tr key={`${m.occurrence_id}-${m.role}`}>
+                            <td>
+                              <Link to={m.asset_id ? `/assets/${m.asset_id}` : `/items/${m.item_id}`}>{m.title}</Link>
+                            </td>
+                            <td><span className="badge badge-neutral">{m.role}</span></td>
+                            <td>{formatFormatLabel(m.format)}</td>
+                            <td className="mono">{formatBytes(m.size_bytes)}</td>
+                            <td>
+                              {m.download_url ? (
+                                <a href={m.download_url} className="btn btn-sm"><Download size={12} /> File</a>
+                              ) : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {tab === 'sources' && productDetail && (
+              <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <h2 style={sectionHeadingStyle}>Product Sources &amp; Marketplace References</h2>
+                <div className="data-table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr><th>Marketplace</th><th>External ID</th><th>Association</th><th>Fetch Status</th><th>URL</th></tr>
+                    </thead>
+                    <tbody>
+                      {productDetail.sources.map((s) => (
+                        <tr key={s.source_id}>
+                          <td>{formatMarketplaceLabel(s.provider_key)}</td>
+                          <td className="mono" style={{ fontSize: 12 }}>{s.external_id || '—'}</td>
+                          <td><span className="badge badge-neutral">{s.association_state.replace(/_/g, ' ')}</span></td>
+                          <td><span className="badge badge-neutral">{s.fetch_status.replace(/_/g, ' ')}</span></td>
+                          <td>
+                            {s.canonical_url ? (
+                              <a href={s.canonical_url} target="_blank" rel="noreferrer" className="btn btn-sm">
+                                <ExternalLink size={12} /> Open
+                              </a>
+                            ) : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {(productDetail.compatibility.detected_local.length > 0 || productDetail.compatibility.advertised.length > 0) && (
+                  <div>
+                    <h2 style={sectionHeadingStyle}>Compatibility Evidence</h2>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {productDetail.compatibility.detected_local.map((c, idx) => (
+                        <span key={`loc-${idx}`} className="badge badge-success" title={c.evidence}>
+                          Local: {c.application}{c.version ? ` ${c.version}` : ''}
+                        </span>
+                      ))}
+                      {productDetail.compatibility.advertised.map((c, idx) => (
+                        <span key={`adv-${idx}`} className="badge badge-neutral">
+                          Advertised: {c.label || c.application || ''}{c.version ? ` ${c.version}` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {tab === 'overview' && (
               <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>

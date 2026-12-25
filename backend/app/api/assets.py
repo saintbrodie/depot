@@ -54,7 +54,7 @@ from app.services.folder_context import build_folder_browser
 from app.services.folder_delivery import BundleError, resolve_folder_plan
 from app.services.jobs import enqueue_job
 from app.services.photo_groups import photo_membership
-from app.services.search import search_assets, search_components, sync_asset_fts
+from app.services.search import CursorMismatchError, search_assets, search_components, sync_asset_fts
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 search_router = APIRouter(prefix="/api/search", tags=["search"])
@@ -73,9 +73,10 @@ class AgentContextRequest(BaseModel):
     tags: list[str] = Field(default_factory=list, max_length=20)
     availability: str | None = None
     mode: Literal["keyword", "semantic", "hybrid"] = "hybrid"
+    result_mode: Literal["combined", "packs", "files"] = "combined"
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
     max_bytes: int = Field(default=DEFAULT_MAX_BYTES, ge=MIN_MAX_BYTES, le=MAX_MAX_BYTES)
-    cursor: str | None = Field(default=None, max_length=256)
+    cursor: str | None = Field(default=None, max_length=512)
 
 
 def _caller_operations(request: Request, user: User) -> frozenset[str]:
@@ -113,12 +114,16 @@ def search_context_endpoint(
             tags=body.tags,
             availability=body.availability,
             mode=body.mode,
+            result_mode=body.result_mode,
             limit=body.limit,
             max_bytes=body.max_bytes,
             cursor=body.cursor,
         )
     except (PathSecurityError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        msg = str(exc)
+        if msg.startswith("restart_required:"):
+            raise HTTPException(status_code=409, detail=msg) from exc
+        raise HTTPException(status_code=422, detail=msg) from exc
 
 
 class AssetUpdateRequest(BaseModel):
@@ -222,6 +227,8 @@ def list_assets(
     group_photos: bool = Query(default=False),
     include_components: bool = Query(default=False),
     mode: Literal["keyword", "semantic", "hybrid"] = Query(default="keyword"),
+    result_mode: Literal["combined", "packs", "files"] = Query(default="combined"),
+    cursor: str | None = Query(default=None, max_length=512),
     user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
@@ -236,42 +243,64 @@ def list_assets(
             collection.scope == "personal" and collection.owner_id != user.id and user.role != "admin"
         ):
             raise HTTPException(status_code=404, detail="Collection not found")
-    result = search_assets(
-        db,
-        q=q,
-        library_id=library_id,
-        category_slug=category,
-        subcategory=subcategory,
-        tag_slugs=tag_slugs,
-        publisher=publisher,
-        ue_version=ue_version,
-        package_format=package_format,
-        kind=kind,
-        application=application,
-        folder=folder,
-        folder_recursive=folder_recursive,
-        min_size=min_size,
-        max_size=max_size,
-        collection_id=collection_id,
-        availability=availability,
-        has_preview=has_preview,
-        has_link=has_link,
-        favorites_user_id=user.id if favorites_only else None,
-        sort="relevance" if (q and sort == "recent") else sort,
-        page=page,
-        page_size=page_size,
-        include_facets=include_facets,
-        viewer_id=user.id,
-        previews_allowed=token_allows(request, Operation.PREVIEW),
-        group_photos=group_photos,
-        mode=mode,
-    )
+    try:
+        result = search_assets(
+            db,
+            q=q,
+            library_id=library_id,
+            category_slug=category,
+            subcategory=subcategory,
+            tag_slugs=tag_slugs,
+            publisher=publisher,
+            ue_version=ue_version,
+            package_format=package_format,
+            kind=kind,
+            application=application,
+            folder=folder,
+            folder_recursive=folder_recursive,
+            min_size=min_size,
+            max_size=max_size,
+            collection_id=collection_id,
+            availability=availability,
+            has_preview=has_preview,
+            has_link=has_link,
+            favorites_user_id=user.id if favorites_only else None,
+            sort="relevance" if (q and sort == "recent") else sort,
+            page=page,
+            page_size=page_size,
+            include_facets=include_facets,
+            viewer_id=user.id,
+            previews_allowed=token_allows(request, Operation.PREVIEW),
+            group_photos=group_photos,
+            mode=mode,
+            result_mode=result_mode,
+            cursor=cursor,
+        )
+    except CursorMismatchError as exc:
+        raise HTTPException(status_code=409, detail={"code": "restart_required", "message": str(exc)}) from exc
     favs = _favorite_set(db, user.id)
     items = serialize_visible_assets(db, result["items"], user, request, favorite_ids=favs)
     evidence_map = result.get("retrieval_evidence") or {}
+    result_meta = result.get("result_meta") or {}
     for item in items:
         if item["id"] in evidence_map:
             item["retrieval_evidence"] = evidence_map[item["id"]]
+        meta = result_meta.get(item["id"])
+        if meta:
+            item["item_id"] = meta["item_id"]
+            item["result_kind"] = meta["result_kind"]
+            item["product_kind"] = meta["product_kind"]
+            item["parent_context"] = meta["parent_context"]
+            item["matched_member_count"] = meta["matched_member_count"]
+            item["matching_members"] = meta["matching_members"]
+            item["matching_members_cursor"] = meta["matching_members_cursor"]
+            item["association_status"] = meta["association_status"]
+        else:
+            item["item_id"] = item["id"]
+            item["result_kind"] = "file"
+            item["parent_context"] = None
+            item["matched_member_count"] = 0
+            item["matching_members"] = []
     for item in items:
         group_id = result.get("photo_group_ids", {}).get(item["id"])
         if group_id is None:
@@ -297,6 +326,11 @@ def list_assets(
         "facets": result["facets"],
         "search_mode_actual": result.get("search_mode_actual", "keyword"),
         "fallback_reason": result.get("fallback_reason"),
+        "result_mode": result.get("result_mode", result_mode),
+        "requested_result_mode": result.get("requested_result_mode", result_mode),
+        "intent_reason": result.get("intent_reason", "broad_browse"),
+        "catalog_generation": result.get("catalog_generation", 1),
+        "next_cursor": result.get("next_cursor"),
     }
     if include_components:
         comp_result = search_components(
@@ -1460,3 +1494,69 @@ def execute_item_delivery(
         media_type=delivered.content_type,
         headers=headers,
     )
+
+
+@items_router.get("/{item_id}/members")
+def list_item_members(
+    item_id: str,
+    request: Request,
+    q: str | None = Query(default=None),
+    role: str | None = Query(default=None),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    user: User = Depends(require_search),
+    db: Session = Depends(get_db),
+):
+    """Return paged authorized members of a product/pack/sequence (never leaks restricted siblings)."""
+    from pathlib import PurePosixPath
+    from app.models.catalog import CatalogMembership
+
+    item, _, _ = _require_visible_item(db, item_id, user)
+    stmt = (
+        select(CatalogMembership, CatalogOccurrence)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .where(CatalogMembership.parent_item_id == item.id, CatalogMembership.state == "active")
+        .order_by(CatalogMembership.sort_order.asc(), CatalogMembership.role.asc(), CatalogOccurrence.id.asc())
+    )
+    if role:
+        stmt = stmt.where(CatalogMembership.role == role)
+    rows = db.execute(stmt).all()
+
+    q_low = (q or "").strip().casefold()
+    show_dl = token_allows(request, Operation.DOWNLOAD)
+    authorized: list[dict] = []
+    role_counts: dict[str, int] = {}
+    for mem, occ in rows:
+        member_asset = visible_asset(db, occ.container_asset_id, user.id, Operation.SEARCH)
+        if member_asset is None:
+            continue
+        title = member_asset.title if occ.member_key == "" else PurePosixPath(occ.member_key).name
+        orig = member_asset.original_name if occ.member_key == "" else PurePosixPath(occ.member_key).name
+        if q_low and q_low not in title.casefold() and q_low not in orig.casefold() and q_low not in (member_asset.relative_path or "").casefold():
+            continue
+        role_counts[mem.role] = role_counts.get(mem.role, 0) + 1
+        member_item = db.get(CatalogItem, occ.item_id)
+        can_dl = show_dl and visible_asset(db, member_asset.id, user.id, Operation.DOWNLOAD) is not None
+        authorized.append({
+            "item_id": occ.item_id,
+            "asset_id": member_asset.id if occ.member_key == "" else None,
+            "occurrence_id": occ.id,
+            "role": mem.role,
+            "title": title,
+            "original_name": orig,
+            "kind": member_item.kind if member_item else "unknown",
+            "format": member_item.format if member_item else member_asset.package_format,
+            "size_bytes": occ.observed_size_bytes if occ.observed_size_bytes is not None else member_asset.total_size_bytes,
+            "availability_status": member_asset.availability_status,
+            "download_url": f"/api/downloads/assets/{member_asset.id}" if (can_dl and occ.member_key == "") else None,
+        })
+    page_rows = authorized[offset : offset + limit]
+    return {
+        "item_id": item.id,
+        "total": len(authorized),
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + len(page_rows)) < len(authorized),
+        "role_counts": role_counts,
+        "items": page_rows,
+    }

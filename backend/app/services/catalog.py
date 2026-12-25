@@ -404,6 +404,9 @@ def apply_group_decision(
     group = db.get(CatalogGroup, group_item_id)
     if group is not None:
         group.group_revision = hashlib.sha256(f"{group_item_id}:{decision.id}:{new_state}".encode()).hexdigest()[:24]
+    from app.services.search import bump_catalog_generation
+
+    bump_catalog_generation(db)
     db.flush()
     return decision
 
@@ -449,6 +452,9 @@ def undo_catalog_decision(
         ).all():
             child.state = restored_state
             child.decision_id = undo_dec.id
+        from app.services.search import bump_catalog_generation
+
+        bump_catalog_generation(db)
         db.flush()
         return undo_dec
     return record_catalog_decision(
@@ -1431,6 +1437,9 @@ def sync_discovered_groups(
                     mem_row.state = "missing"
 
         groups_synced += 1
+        from app.services.search import sync_item_fts
+
+        sync_item_fts(db, parent_item.id)
 
     db.flush()
     return {"groups_synced": groups_synced, "members_synced": members_synced}

@@ -223,8 +223,14 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const searchModeParam = searchParams.get('mode') || 'keyword';
   const searchMode: 'keyword' | 'hybrid' | 'semantic' =
     searchModeParam === 'hybrid' || searchModeParam === 'semantic' ? searchModeParam : 'keyword';
+  const resultModeParam = searchParams.get('result_mode') || 'combined';
+  const resultMode: 'combined' | 'packs' | 'files' =
+    resultModeParam === 'packs' || resultModeParam === 'files' ? resultModeParam : 'combined';
   const [actualMode, setActualMode] = useState<string>('keyword');
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
+  const [intentReason, setIntentReason] = useState<string | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const searchReqIdRef = useRef(0);
 
   const hasNonFolderFilters = Boolean(
     searchQuery.trim() ||
@@ -410,6 +416,10 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
 
   const loadAssets = useCallback(async () => {
     if (!restoredRef.current && pendingRestoreParams) return;
+    if (searchAbortRef.current) searchAbortRef.current.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    const reqId = ++searchReqIdRef.current;
     setLoading(true);
     try {
       if (shelf === 'viewed' || shelf === 'downloaded' || shelf === 'recent') {
@@ -417,7 +427,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           recently_added: AssetSummary[];
           recently_viewed: AssetSummary[];
           frequently_downloaded: AssetSummary[];
-        }>('/api/assets/shelves');
+        }>('/api/assets/shelves', { signal: controller.signal });
+        if (reqId !== searchReqIdRef.current) return;
         const map = {
           recent: shelves.recently_added,
           viewed: shelves.recently_viewed,
@@ -427,7 +438,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         setTotal(map[shelf].length);
         setTotalPages(1);
         if (!facetsLoadedRef.current) {
-          const fRes = await api<{ facets: Facets }>('/api/assets?page_size=1');
+          const fRes = await api<{ facets: Facets }>('/api/assets?page_size=1', { signal: controller.signal });
+          if (reqId !== searchReqIdRef.current) return;
           setFacets(fRes.facets);
           facetsLoadedRef.current = true;
           facetsLibraryIdRef.current = '';
@@ -455,6 +467,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       if (availability) params.set('availability', availability);
       if (hasPreview === 'true' || hasPreview === 'false') params.set('has_preview', hasPreview);
       if (searchMode !== 'keyword') params.set('mode', searchMode);
+      if (resultMode !== 'combined') params.set('result_mode', resultMode);
       if (shelf === 'favorites') params.set('favorites_only', 'true');
       params.set('sort', sort);
       params.set('page', String(page));
@@ -467,7 +480,9 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         facets: Facets;
         search_mode_actual?: string;
         fallback_reason?: string | null;
-      }>(`/api/assets?${params.toString()}`);
+        intent_reason?: string | null;
+      }>(`/api/assets?${params.toString()}`, { signal: controller.signal });
+      if (reqId !== searchReqIdRef.current) return;
 
       for (const asset of res.items) {
         if (asset.photo_group) photoSelectionGroups.current.set(asset.id, asset.photo_group.id);
@@ -483,10 +498,12 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       }
       setActualMode(res.search_mode_actual || 'keyword');
       setFallbackReason(res.fallback_reason || null);
+      setIntentReason(res.intent_reason || null);
     } catch (err: any) {
+      if (err?.name === 'AbortError' || reqId !== searchReqIdRef.current) return;
       notify(err.message || 'Failed loading assets', 'error');
     } finally {
-      setLoading(false);
+      if (reqId === searchReqIdRef.current) setLoading(false);
     }
   }, [
     searchQuery,
@@ -503,6 +520,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     availability,
     hasPreview,
     searchMode,
+    resultMode,
     shelf,
     effectiveBrowseMode,
     sort,
@@ -1321,6 +1339,43 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                 </button>
               </div>
             )}
+            <div
+              role="group"
+              aria-label="Result mode"
+              style={{
+                display: 'flex',
+                border: '1px solid var(--border-default)',
+                borderRadius: 'var(--radius-sm)',
+                overflow: 'hidden',
+              }}
+            >
+              {(['combined', 'packs', 'files'] as const).map((rm) => (
+                <button
+                  key={rm}
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{
+                    borderRadius: 0,
+                    background: resultMode === rm ? 'var(--bg-hover)' : undefined,
+                    color: resultMode === rm ? 'var(--text-primary)' : undefined,
+                  }}
+                  aria-pressed={resultMode === rm}
+                  onClick={() => updateParams({ result_mode: rm === 'combined' ? null : rm })}
+                >
+                  {rm === 'combined' ? 'Combined' : rm === 'packs' ? 'Packs' : 'Files'}
+                </button>
+              ))}
+            </div>
+            {searchQuery.trim() && (libraryId || folder) && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => updateParams({ library_id: null, folder: null })}
+                title="Remove library and folder scope to search across all authorized libraries"
+              >
+                Search everywhere
+              </button>
+            )}
             <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
               {effectiveBrowseMode === 'folders' &&
               folderData &&
@@ -1351,6 +1406,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                 <span>
                   {' '}
                   matching <span className="badge badge-accent">&ldquo;{searchQuery.trim()}&rdquo;</span>
+                  {intentReason && intentReason !== 'broad_browse' && (
+                    <span className="badge badge-neutral" style={{ marginLeft: 6, fontSize: 11 }}>
+                      {intentReason.replace(/_/g, ' ')}
+                    </span>
+                  )}
                 </span>
               )}
             </div>

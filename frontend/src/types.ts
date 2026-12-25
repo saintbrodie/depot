@@ -59,6 +59,27 @@ export interface AssetSummary {
   source_mtime: number | null;
   display_path: string;
   indexed_at: string | null;
+  item_id?: string;
+  result_kind?: 'pack' | 'file';
+  product_kind?: string;
+  parent_context?: {
+    item_id: string;
+    asset_id: string | null;
+    title: string;
+    product_kind: string;
+    role: string;
+  } | null;
+  matched_member_count?: number;
+  matching_members?: {
+    item_id: string;
+    asset_id: string | null;
+    title: string;
+    original_name: string;
+    format: string;
+    size_bytes: number;
+  }[];
+  matching_members_cursor?: string | null;
+  association_status?: string | null;
   photo_group?: PhotoGroup;
   retrieval_evidence?: {
     source: string;

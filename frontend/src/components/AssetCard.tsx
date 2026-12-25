@@ -189,6 +189,18 @@ export const AssetCard: React.FC<Props> = ({
           {asset.title}
         </Link>
 
+        {asset.parent_context && (
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            In{' '}
+            <Link
+              to={asset.parent_context.asset_id ? `/assets/${asset.parent_context.asset_id}` : `/items/${asset.parent_context.item_id}`}
+              style={{ color: 'var(--accent)', textDecoration: 'none' }}
+            >
+              {asset.parent_context.title}
+            </Link>
+          </div>
+        )}
+
         {asset.ue_versions.length > 0 && (
           <div className="asset-versions">
             {asset.ue_versions.slice(0, 4).map((v) => (
@@ -199,6 +211,42 @@ export const AssetCard: React.FC<Props> = ({
             {asset.ue_versions.length > 4 && (
               <span className="ue-pill">+{asset.ue_versions.length - 4}</span>
             )}
+          </div>
+        )}
+
+        {asset.matching_members && asset.matching_members.length > 0 && (
+          <div
+            style={{
+              marginTop: 6,
+              paddingTop: 6,
+              borderTop: '1px solid var(--border-subtle)',
+              fontSize: 11.5,
+              color: 'var(--text-secondary)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+            }}
+          >
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              {asset.matched_member_count || asset.matching_members.length} matching{' '}
+              {(asset.matched_member_count || asset.matching_members.length) === 1 ? 'item' : 'items'}
+            </div>
+            {asset.matching_members.slice(0, 3).map((m) => (
+              <Link
+                key={m.item_id}
+                to={m.asset_id ? `/assets/${m.asset_id}` : `/items/${m.item_id}`}
+                style={{
+                  color: 'var(--text-primary)',
+                  textDecoration: 'none',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={m.original_name}
+              >
+                · {m.original_name}
+              </Link>
+            ))}
           </div>
         )}
 

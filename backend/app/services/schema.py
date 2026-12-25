@@ -28,6 +28,7 @@ CATALOG_PERFORMANCE = "0008_catalog_performance"
 ITEM_IDENTITY = "0009_item_identity"
 ITEM_CURATION = "0010_item_curation"
 DELIVERY_SNAPSHOTS = "0011_delivery_snapshots"
+ITEM_SEARCH = "0012_item_search"
 MIGRATIONS = PROJECT_ROOT / "backend" / "alembic"
 _SCHEMA_FILES = {
     BASELINE: "baseline_0001.sql",
@@ -41,6 +42,7 @@ _SCHEMA_FILES = {
     ITEM_IDENTITY: "item_identity_0009.sql",
     ITEM_CURATION: "item_curation_0010.sql",
     DELIVERY_SNAPSHOTS: "delivery_snapshots_0011.sql",
+    ITEM_SEARCH: "item_search_0012.sql",
 }
 
 
@@ -112,7 +114,8 @@ def _schema(execute) -> dict[tuple[str, str], str]:
             "SELECT type, name, sql FROM sqlite_master "
             "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
             "AND name NOT IN ('assets_fts_data','assets_fts_idx','assets_fts_content',"
-            "'assets_fts_docsize','assets_fts_config','alembic_version')"
+            "'assets_fts_docsize','assets_fts_config','items_fts_data','items_fts_idx',"
+            "'items_fts_content','items_fts_docsize','items_fts_config','alembic_version')"
         )
     }
 

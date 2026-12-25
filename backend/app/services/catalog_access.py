@@ -10,7 +10,7 @@ from sqlalchemy import and_, case, exists, func, literal, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.models.asset import Asset, AssetVersion
-from app.models.catalog import CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
+from app.models.catalog import CatalogGroup, CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
 from app.models.library import Library
 
 
@@ -204,9 +204,23 @@ def _occurrence_and_alias_access(operation: Operation):
     )
     direct_ok = or_(~exists(select(1).where(root)), allowed)
     exact_alias, child_alias, version_alias = _alias_denials(operation)
+    # A denied child always blocks intact container delivery/export and ungrouped directory wrappers.
+    # For CatalogGroup products whose contents are mediated individually via CatalogMembership,
+    # search/preview of the authorized parent card remains allowed while restricted children stay hidden.
+    if operation in (Operation.DOWNLOAD, Operation.EXPORT):
+        alias_ok = and_(~exists(exact_alias), ~exists(child_alias), ~exists(version_alias))
+    else:
+        grouped_product = exists(
+            select(1)
+            .select_from(CatalogGroup)
+            .join(CatalogItem, CatalogItem.id == CatalogGroup.item_id)
+            .where(CatalogItem.asset_id == Asset.id)
+            .correlate(Asset)
+        )
+        alias_ok = and_(~exists(exact_alias), ~exists(version_alias), or_(~exists(child_alias), grouped_product))
     return or_(
         no_restricted_anywhere,
-        and_(direct_ok, ~exists(exact_alias), ~exists(child_alias), ~exists(version_alias)),
+        and_(direct_ok, alias_ok),
     )
 
 

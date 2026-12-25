@@ -413,6 +413,9 @@ def _bulk_delete_library_sqlite_safe(db: Session, library_id: str) -> None:
         "DELETE FROM photo_collections WHERE group_id IN (SELECT id FROM photo_groups WHERE library_id = :lid)",
         "DELETE FROM photo_favorites WHERE group_id IN (SELECT id FROM photo_groups WHERE library_id = :lid)",
         "DELETE FROM photo_groups WHERE library_id = :lid",
+        # Item search index & folder prefix index (0012)
+        "DELETE FROM items_fts WHERE library_id = :lid",
+        "DELETE FROM catalog_folder_index WHERE library_id = :lid",
         # Delivery snapshots (0011)
         "DELETE FROM delivery_members WHERE manifest_id IN (SELECT id FROM delivery_manifests WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid))",
         "DELETE FROM delivery_manifests WHERE item_id IN (SELECT id FROM catalog_items WHERE library_id = :lid)",

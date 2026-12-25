@@ -867,28 +867,9 @@ export const StorageLibrariesPage: React.FC = () => {
                   <label htmlFor="add-lib-unc">Network share (UNC) path (optional)</label>
                   <input id="add-lib-unc" className="input mono" placeholder="\\fileserver\Assets\Textures" value={newUnc} onChange={(e) => setNewUnc(e.target.value)} />
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 120px', gap: 10 }}>
-                  <div className="field">
-                    <label htmlFor="add-lib-cron">Scan schedule (cron, optional)</label>
-                    <input id="add-lib-cron" className="input mono" placeholder="0 2 * * *" value={newCron} onChange={(e) => setNewCron(e.target.value)} />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="add-lib-conc">Workers</label>
-                    <input id="add-lib-conc" className="input" type="number" min={1} max={16} value={newConc} onChange={(e) => setNewConc(Number(e.target.value))} />
-                  </div>
-                </div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                  {CRON_PRESETS.map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      className={`badge ${newCron === p.value ? 'badge-accent' : 'badge-neutral'}`}
-                      style={{ cursor: 'pointer', minHeight: 26, padding: '3px 9px' }}
-                      onClick={() => setNewCron(p.value)}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
+                <div className="field">
+                  <label htmlFor="add-lib-conc">Scan workers</label>
+                  <input id="add-lib-conc" className="input" type="number" min={1} max={16} value={newConc} onChange={(e) => setNewConc(Number(e.target.value))} style={{ maxWidth: 140 }} />
                 </div>
               </div>
             )}
@@ -946,28 +927,9 @@ export const StorageLibrariesPage: React.FC = () => {
             <label htmlFor="edit-lib-unc">Preferred UNC Path (optional)</label>
             <input id="edit-lib-unc" className="input mono" placeholder="\\fileserver\Assets\Unreal" value={editUnc} onChange={(e) => setEditUnc(e.target.value)} />
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 120px', gap: 10 }}>
-            <div className="field">
-              <label htmlFor="edit-lib-cron">Scan Schedule (cron, optional)</label>
-              <input id="edit-lib-cron" className="input mono" placeholder="0 2 * * *" value={editCron} onChange={(e) => setEditCron(e.target.value)} />
-            </div>
-            <div className="field">
-              <label htmlFor="edit-lib-conc">Concurrency</label>
-              <input id="edit-lib-conc" className="input" type="number" min={1} max={16} value={editConc} onChange={(e) => setEditConc(Number(e.target.value))} />
-            </div>
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {CRON_PRESETS.map((p) => (
-              <button
-                key={p.label}
-                type="button"
-                className={`badge ${editCron === p.value ? 'badge-accent' : 'badge-neutral'}`}
-                style={{ cursor: 'pointer', minHeight: 26, padding: '3px 9px' }}
-                onClick={() => setEditCron(p.value)}
-              >
-                {p.label}
-              </button>
-            ))}
+          <div className="field">
+            <label htmlFor="edit-lib-conc">Scan Concurrency</label>
+            <input id="edit-lib-conc" className="input" type="number" min={1} max={16} value={editConc} onChange={(e) => setEditConc(Number(e.target.value))} style={{ maxWidth: 140 }} />
           </div>
           <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
             To change the root directory while preserving all asset IDs, tags, and collections, use <strong>Relocate Root Path</strong> from the More menu.
