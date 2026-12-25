@@ -1,15 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { Lock } from 'lucide-react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useSearchParams } from 'react-router-dom';
 import { AuthProvider, useAuth } from './AuthContext';
 import { Layout } from './components/Layout';
-import { AdminDashboardPage } from './pages/AdminDashboardPage';
-import { AssetDetailPage } from './pages/AssetDetailPage';
-import { CollectionsPage } from './pages/CollectionsPage';
 import { LibraryPage } from './pages/LibraryPage';
-import { LoginPage } from './pages/LoginPage';
-import { SetupWizardPage } from './pages/SetupWizardPage';
-import { StorageLibrariesPage } from './pages/StorageLibrariesPage';
+
+const AdminDashboardPage = lazy(() =>
+  import('./pages/AdminDashboardPage').then((m) => ({ default: m.AdminDashboardPage }))
+);
+const AssetDetailPage = lazy(() =>
+  import('./pages/AssetDetailPage').then((m) => ({ default: m.AssetDetailPage }))
+);
+const CollectionsPage = lazy(() =>
+  import('./pages/CollectionsPage').then((m) => ({ default: m.CollectionsPage }))
+);
+const LoginPage = lazy(() =>
+  import('./pages/LoginPage').then((m) => ({ default: m.LoginPage }))
+);
+const SetupWizardPage = lazy(() =>
+  import('./pages/SetupWizardPage').then((m) => ({ default: m.SetupWizardPage }))
+);
+const StorageLibrariesPage = lazy(() =>
+  import('./pages/StorageLibrariesPage').then((m) => ({ default: m.StorageLibrariesPage }))
+);
+
+const RouteLoadingFallback: React.FC = () => (
+  <div className="page-container empty-state">Loading…</div>
+);
 
 const AdminRouteGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, isGuest, openAdminLogin } = useAuth();
@@ -71,7 +88,11 @@ const AuthenticatedApp: React.FC = () => {
   }
 
   if (!user) {
-    return <LoginPage />;
+    return (
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <LoginPage />
+      </Suspense>
+    );
   }
 
   if (user.role === 'admin' && needsSetup && location.pathname === '/') {
@@ -81,35 +102,39 @@ const AuthenticatedApp: React.FC = () => {
   if (location.pathname === '/setup') {
     return (
       <AdminRouteGate>
-        <SetupWizardPage />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <SetupWizardPage />
+        </Suspense>
       </AdminRouteGate>
     );
   }
 
   return (
     <Layout searchQuery={searchQuery} onSearchChange={handleSearchChange}>
-      <Routes>
-        <Route path="/" element={<LibraryPage searchQuery={searchQuery} />} />
-        <Route path="/assets/:id" element={<AssetDetailPage />} />
-        <Route path="/collections" element={<CollectionsPage />} />
-        <Route
-          path="/libraries"
-          element={
-            <AdminRouteGate>
-              <StorageLibrariesPage />
-            </AdminRouteGate>
-          }
-        />
-        <Route
-          path="/admin"
-          element={
-            <AdminRouteGate>
-              <AdminDashboardPage />
-            </AdminRouteGate>
-          }
-        />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <Routes>
+          <Route path="/" element={<LibraryPage searchQuery={searchQuery} />} />
+          <Route path="/assets/:id" element={<AssetDetailPage />} />
+          <Route path="/collections" element={<CollectionsPage />} />
+          <Route
+            path="/libraries"
+            element={
+              <AdminRouteGate>
+                <StorageLibrariesPage />
+              </AdminRouteGate>
+            }
+          />
+          <Route
+            path="/admin"
+            element={
+              <AdminRouteGate>
+                <AdminDashboardPage />
+              </AdminRouteGate>
+            }
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </Suspense>
     </Layout>
   );
 };
