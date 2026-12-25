@@ -251,7 +251,8 @@ jobs:
           assets = req("GET", "/api/assets")
           assert assets["total"] == 3, assets
           PYEOF
-          docker exec depot-smoke python -m alembic current | grep -q "0008_catalog_performance"
+          EXPECTED_HEAD="$(docker exec depot-smoke python -c "from app.services import schema; print(list(schema._SCHEMA_FILES)[-1])")"
+          docker exec depot-smoke python -m alembic current | grep -q "${EXPECTED_HEAD} (head)"
 
           # Verify source files were never modified
           sha256sum -c "${WORK_DIR}/before.sha256"
@@ -287,5 +288,6 @@ jobs:
             sleep 1
           done
           curl -sf http://127.0.0.1:8001/api/health | grep -q '"status":"ok"'
-          docker exec depot-upgrade-smoke python -m alembic current | grep -q "0008_catalog_performance"
+          EXPECTED_HEAD="$(docker exec depot-upgrade-smoke python -c "from app.services import schema; print(list(schema._SCHEMA_FILES)[-1])")"
+          docker exec depot-upgrade-smoke python -m alembic current | grep -q "${EXPECTED_HEAD} (head)"
           docker rm -f depot-upgrade-smoke
