@@ -269,7 +269,13 @@ def _seed_m8_fixture(factory, tmp_path: Path) -> dict:
         ])
 
         # Add an unreviewed AI observation (library policy enabled for this test fixture)
-        db.add(AiLibraryPolicy(library_id=lib_open.id, allow_unreviewed_retrieval=True, updated_at=now_iso))
+        db.add(AiLibraryPolicy(
+            library_id=lib_open.id,
+            allow_inference=True,
+            processing_mode="manual",
+            allow_unreviewed_retrieval=True,
+            updated_at=now_iso,
+        ))
         db.add(AiObservation(
             id=str(uuid4()),
             asset_id=footage.id,

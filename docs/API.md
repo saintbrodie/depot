@@ -31,8 +31,11 @@ Admin endpoints enforce `role == "admin"`. Bearer calls also require the `admin`
 | Libraries | `POST /api/libraries/{id}/scan` | Queue incremental background scan |
 | Libraries | `POST /api/libraries/{id}/enrich` | Queue public metadata enrichment |
 | Libraries | `POST /api/libraries/{id}/relocate/preview`, `/apply` | Portable root relocation |
-| Assets | `GET /api/assets` | FTS5/hybrid/semantic search (`mode`) + facets + pagination |
-| Search Context | `POST /api/search/context` | Compact, authorized, budget-bounded agent retrieval context |
+| Assets | `GET /api/assets` | FTS5/hybrid/semantic search (`mode`, `result_mode=combined\|packs\|files`, bound `cursor`) + facets + pagination |
+| Search Context | `POST /api/search/context` | Compact, authorized, budget-bounded agent retrieval context (`result_mode`, bound cursors returning `409 restart_required` on mismatch, terminal `budget_too_small`) |
+| Items & Products | `GET /api/items/{item_id}`, `GET /api/items/{item_id}/members` | Unified `ProductDetail` v1 resolver (works for physical assets and virtual groups) + paged member listing |
+| Unified Delivery | `POST /api/items/{item_id}/delivery-plan`, `POST /api/items/{item_id}/deliver` | Side-effect-free delivery plan and revision-bound verified download/ZIP staging |
+| Local AI | `GET/PATCH /api/ai/libraries/{id}/policy`, `GET /api/ai/libraries/{id}/payload-preview`, `GET /api/ai/coverage`, `GET /api/ai/jobs`, `POST /api/ai/jobs/{id}/retry` | Per-library AI consent (`off\|manual\|automatic`), outbound payload preview, coverage, and explicit retry |
 | Assets | `GET /api/assets/shelves` | Recently added, viewed, most downloaded |
 | Assets | `GET/PATCH /api/assets/{id}` | Detail view / admin manual edit |
 | Assets | `GET /api/assets/{id}/previews` | Scope-checked (`preview`) preview URL list |
@@ -104,23 +107,28 @@ python -m app.mcp_server.server
 ```
 
 Example agent workflow (search context -> preview -> authorized download):
-1. Call `search_asset_context` with `{"task": "dark metal texture", "limit": 8, "max_bytes": 12000}`.
-2. Call `get_asset_details` / `get_asset_preview` (requires `preview` scope) for the selected ID.
+1. Call `search_asset_context` with `{"task": "Studio furniture collection", "result_mode": "combined", "limit": 8, "max_bytes": 12000}`.
+2. Call `get_asset_details` (returns `ProductDetail` with detected vs. advertised compatibility and source provenance) / `get_asset_preview` (requires `preview` scope) for the selected ID.
 3. Call `get_asset_download_url` (requires `download` scope) and fetch the returned URL with `Authorization: Bearer <depot-api-token>`.
 4. For selective ZIP members, call `request_archive_export`, poll `get_export_status` (works after dashboard history expires), and fetch the result with both `export` and `download` scopes.
+
+Wire-budget guarantees (`DEPOT_MCP_MODE=http` and `local`):
+- Stdio responses use compact JSON-RPC 2.0 framing (no pretty-printing) and enforce `max_bytes` (`512`–`32,768`) against the **complete serialized UTF-8 JSON-RPC response line including envelope, escaping, normalized absolute URLs, and trailing newline**.
+- When even one stripped candidate exceeds `max_bytes`, Depot returns a terminal `truncation_reason: "budget_too_small"` envelope with `minimum_bytes` and `next_cursor: null`.
+- Pagination cursors bind the catalog generation and query/filter signature; stale or mismatched cursors fail closed with `409` / `restart_required`.
 
 ### Exposed Tools
 Legacy 7 tools (preserved signatures and return fields):
 - `search_assets` — keyword + category/UE version/format search
-- `get_asset_details` — full asset record, versions, tags, links
+- `get_asset_details` — full item/product record (`ProductDetail` v1), versions, tags, links, detected vs. advertised compatibility
 - `list_categories` — all categories and counts
 - `list_collections` — accessible team/project/personal collections
 - `get_asset_preview` — authorized thumbnail/video URLs
 - `get_asset_download_url` — authorized ID-based download URL
 - `get_asset_source_path` — read-only network/UNC path (trusted local admin + legacy `read` + `download` only; denied in HTTP/LAN mode)
 
-Additive M8 tools:
-- `search_asset_context` — compact, budget-bounded, authorized candidate context with explicit truncation and estimate labels
+Additive M8 / Phase 6 tools:
+- `search_asset_context` — compact, wire-budget-bounded, authorized candidate context supporting `result_mode` (`combined|packs|files`), bound cursors, and explicit truncation/refusal labels
 - `request_archive_export` — queue a private selective ZIP member export job
 - `get_export_status` — poll a caller-owned export job by opaque job ID
 - `cancel_archive_export` — cancel a queued or running caller-owned export job

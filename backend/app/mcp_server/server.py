@@ -99,6 +99,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "availability": {"type": "string"},
                 "mode": {"type": "string", "enum": ["keyword", "semantic", "hybrid"], "default": "hybrid"},
+                "result_mode": {"type": "string", "enum": ["combined", "packs", "files"], "default": "combined"},
                 "limit": {"type": "integer", "default": 8},
                 "max_bytes": {"type": "integer", "default": 12000},
                 "cursor": {"type": "string"},
@@ -230,31 +231,57 @@ def invoke_remote_tool(
 
         if tool_name == "get_asset_details":
             asset_id = str(args.get("asset_id", ""))
-            d = _call(http, "GET", f"/api/assets/{asset_id}")
-            return {
-                "id": d["id"],
-                "title": d["title"],
-                "description": d.get("description", ""),
-                "publisher": d.get("publisher"),
-                "category": d["category"]["name"] if isinstance(d.get("category"), dict) else d.get("category"),
-                "subcategory": d.get("subcategory"),
-                "package_format": d["package_format"],
-                "ue_versions": d.get("ue_versions") or [],
-                "total_size_bytes": d.get("total_size_bytes"),
-                "availability_status": d.get("availability_status"),
-                "tags": [t["name"] if isinstance(t, dict) else t for t in (d.get("tags") or [])],
-                "links": [l["url"] if isinstance(l, dict) else l for l in (d.get("links") or [])],
-                "versions": [
-                    {
-                        "id": v["id"],
-                        "label": v["label"],
-                        "ue_version": v.get("ue_version"),
-                        "size_bytes": v.get("size_bytes"),
-                        "package_format": v.get("package_format"),
-                    }
-                    for v in (d.get("versions") or [])
-                ],
-            }
+            try:
+                d = _call(http, "GET", f"/api/assets/{asset_id}")
+                try:
+                    prod_detail = _call(http, "GET", f"/api/items/{asset_id}")
+                except Exception:
+                    prod_detail = None
+                return {
+                    "id": d["id"],
+                    "item_id": d.get("item_id", d["id"]),
+                    "title": d["title"],
+                    "description": d.get("description", ""),
+                    "publisher": d.get("publisher"),
+                    "category": d["category"]["name"] if isinstance(d.get("category"), dict) else d.get("category"),
+                    "subcategory": d.get("subcategory"),
+                    "package_format": d["package_format"],
+                    "ue_versions": d.get("ue_versions") or [],
+                    "total_size_bytes": d.get("total_size_bytes"),
+                    "availability_status": d.get("availability_status"),
+                    "tags": [t["name"] if isinstance(t, dict) else t for t in (d.get("tags") or [])],
+                    "links": [l["url"] if isinstance(l, dict) else l for l in (d.get("links") or [])],
+                    "versions": [
+                        {
+                            "id": v["id"],
+                            "label": v["label"],
+                            "ue_version": v.get("ue_version"),
+                            "size_bytes": v.get("size_bytes"),
+                            "package_format": v.get("package_format"),
+                        }
+                        for v in (d.get("versions") or [])
+                    ],
+                    "product_detail": prod_detail,
+                }
+            except ValueError:
+                d = _call(http, "GET", f"/api/items/{asset_id}")
+                return {
+                    "id": d.get("item_id", asset_id),
+                    "item_id": d.get("item_id", asset_id),
+                    "title": d.get("title", ""),
+                    "description": d.get("description") or "",
+                    "publisher": d.get("original_publisher"),
+                    "category": None,
+                    "subcategory": None,
+                    "package_format": d.get("product_kind") or "group",
+                    "ue_versions": [],
+                    "total_size_bytes": d.get("total_size_bytes", 0),
+                    "availability_status": d.get("availability_status", "available"),
+                    "tags": [t["name"] if isinstance(t, dict) else str(t) for t in (d.get("tags") or [])],
+                    "links": [s.get("canonical_url") for s in (d.get("sources") or []) if s.get("canonical_url")],
+                    "versions": d.get("releases") or [],
+                    "product_detail": d,
+                }
 
         if tool_name == "list_categories":
             data = _call(http, "GET", "/api/categories")
@@ -453,11 +480,22 @@ def invoke_tool(
         }
 
     if tool_name == "get_asset_details":
+        from app.services.catalog import build_product_detail
+
         asset = visible_asset(db, str(args.get("asset_id", "")), user.id)
         if asset is None:
             raise ValueError("Asset not found")
+        prod_detail = build_product_detail(
+            db,
+            asset.id,
+            user,
+            show_previews=(Operation.PREVIEW in ops),
+            show_download=(Operation.DOWNLOAD in ops),
+            show_path=False,
+        )
         return {
             "id": asset.id,
+            "item_id": prod_detail["item_id"] if prod_detail else asset.id,
             "title": asset.title,
             "description": asset.description,
             "publisher": asset.publisher,
@@ -479,6 +517,7 @@ def invoke_tool(
                 }
                 for v in asset.versions
             ],
+            "product_detail": prod_detail,
         }
 
     if tool_name == "list_categories":
@@ -644,8 +683,145 @@ def invoke_tool(
     raise ValueError(f"Unknown MCP tool: {tool_name}")
 
 
+def _encode_wire_line(req_id: Any, out: dict[str, Any]) -> str:
+    text_blob = json.dumps(out, separators=(",", ":"), ensure_ascii=False)
+    resp = {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {"content": [{"type": "text", "text": text_blob}]},
+    }
+    return json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n"
+
+
+def _slim_wire_candidate(c: dict[str, Any]) -> dict[str, Any]:
+    slim = {
+        "id": c.get("id"),
+        "title": str(c.get("title") or "")[:64],
+        "library_id": c.get("library_id"),
+        "kind": c.get("kind"),
+        "format": c.get("format"),
+        "availability_status": c.get("availability_status"),
+        "allowed_operations": c.get("allowed_operations") or [],
+        "actions": c.get("actions") or {},
+    }
+    if c.get("parent_context"):
+        slim["parent_context"] = c["parent_context"]
+    return slim
+
+
+def _fit_context_wire_envelope(
+    req_id: Any,
+    out: dict[str, Any],
+    *,
+    max_bytes: int,
+    cursor_in: str | None,
+) -> str:
+    """Enforce exact serialized JSON-RPC wire budget (including wrapper, escaping, long URLs, and newline)."""
+    from app.services.agent_context import MAX_MAX_BYTES, MIN_MAX_BYTES, encode_cursor
+
+    budget = max(MIN_MAX_BYTES, min(MAX_MAX_BYTES, int(max_bytes)))
+
+    # Parse cursor metadata (offset, gen, sig) if present so re-computed next_cursor stays bound
+    base_offset = 0
+    gen = out.get("catalog_generation")
+    sig: str | None = None
+    for probe_cur in (cursor_in, out.get("next_cursor")):
+        if probe_cur and isinstance(probe_cur, str):
+            try:
+                import base64 as _b64
+
+                pad = "=" * (-len(probe_cur) % 4)
+                parsed = json.loads(_b64.urlsafe_b64decode((probe_cur + pad).encode("ascii")).decode("utf-8"))
+                if isinstance(parsed, dict):
+                    if probe_cur == cursor_in and isinstance(parsed.get("offset"), int):
+                        base_offset = parsed["offset"]
+                    if "g" in parsed and gen is None:
+                        gen = parsed["g"]
+                    if "s" in parsed and sig is None:
+                        sig = parsed["s"]
+            except Exception:
+                pass
+
+    def _measure(payload: dict[str, Any]) -> tuple[str, int]:
+        line = _encode_wire_line(req_id, payload)
+        return line, len(line.encode("utf-8"))
+
+    line, size = _measure(out)
+    if size <= budget:
+        return line
+
+    # 1. Drop optional folder_contexts first
+    work = dict(out)
+    if "folder_contexts" in work:
+        work.pop("folder_contexts", None)
+        line, size = _measure(work)
+        if size <= budget:
+            return line
+
+    # 2. Progressively slim candidates, then trim trailing candidates while advancing bound cursor cleanly
+    cands = list(work.get("candidates") or [])
+    if cands:
+        slimmed = [_slim_wire_candidate(c) for c in cands]
+        work["candidates"] = slimmed
+        line, size = _measure(work)
+        if size <= budget:
+            return line
+
+        while len(slimmed) > 1:
+            slimmed.pop()
+            work["candidates"] = slimmed
+            work["returned"] = len(slimmed)
+            work["truncated"] = True
+            work["truncation_reason"] = "byte_budget"
+            work["next_cursor"] = encode_cursor(base_offset + len(slimmed), gen=gen, sig=sig)
+            line, size = _measure(work)
+            if size <= budget:
+                return line
+
+        # Even 1 stripped candidate does not fit -> return terminal budget_too_small refusal
+        single_line, single_size = _measure(work)
+        if single_size > budget:
+            refusal = {
+                "schema_version": work.get("schema_version", "1"),
+                "candidates": [],
+                "total_matches": work.get("total_matches", 0),
+                "returned": 0,
+                "truncated": True,
+                "truncation_reason": "budget_too_small",
+                "minimum_bytes": single_size,
+                "next_cursor": None,
+                "result_mode": work.get("result_mode", "combined"),
+                "catalog_generation": work.get("catalog_generation", 1),
+            }
+            ref_line, ref_size = _measure(refusal)
+            refusal["serialized_bytes"] = ref_size
+            return _encode_wire_line(req_id, refusal)
+    elif work.get("truncation_reason") == "budget_too_small" and size > budget:
+        refusal = {
+            "schema_version": work.get("schema_version", "1"),
+            "candidates": [],
+            "total_matches": work.get("total_matches", 0),
+            "returned": 0,
+            "truncated": True,
+            "truncation_reason": "budget_too_small",
+            "minimum_bytes": max(int(work.get("minimum_bytes") or budget + 1), size),
+            "next_cursor": None,
+            "result_mode": work.get("result_mode", "combined"),
+            "catalog_generation": work.get("catalog_generation", 1),
+        }
+        ref_line, ref_size = _measure(refusal)
+        refusal["serialized_bytes"] = ref_size
+        return _encode_wire_line(req_id, refusal)
+
+    return line
+
+
 def run_stdio_server() -> None:
     """Minimal JSON-RPC 2.0 MCP stdio server (supports local DB or remote HTTP bridge mode)."""
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     token = os.environ.get("DEPOT_API_TOKEN")
     base_url = os.environ.get("DEPOT_BASE_URL", "http://127.0.0.1:8000")
     mode = os.environ.get("DEPOT_MCP_MODE", "local").strip().lower()
@@ -663,6 +839,7 @@ def run_stdio_server() -> None:
             continue
         req_id = None
         has_id = False
+        wire_line: str | None = None
         try:
             msg = json.loads(line)
             has_id = "id" in msg
@@ -684,11 +861,13 @@ def run_stdio_server() -> None:
                         "serverInfo": {"name": "depot-mcp", "version": "0.2.0"},
                     },
                 }
+                wire_line = json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n"
             elif method == "tools/list":
                 resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}}
+                wire_line = json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n"
             elif method == "tools/call":
                 tool_name = params.get("name", "")
-                tool_args = params.get("arguments")
+                tool_args = params.get("arguments") or {}
                 if use_remote:
                     out = invoke_remote_tool(
                         tool_name,
@@ -706,23 +885,30 @@ def run_stdio_server() -> None:
                             api_token=token,
                             base_url=base_url,
                         )
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": [{"type": "text", "text": json.dumps(out, indent=2)}]},
-                }
+                if tool_name == "search_asset_context":
+                    wire_line = _fit_context_wire_envelope(
+                        req_id,
+                        out,
+                        max_bytes=int(tool_args.get("max_bytes", 12000)),
+                        cursor_in=tool_args.get("cursor"),
+                    )
+                else:
+                    wire_line = _encode_wire_line(req_id, out)
             else:
                 resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32601, "message": f"Method not found: {method}"},
                 }
+                wire_line = json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n"
         except McpAuthError as exc:
             resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": str(exc)}}
+            wire_line = json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n"
         except Exception as exc:
             resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}
-        if has_id:
-            sys.stdout.write(json.dumps(resp) + "\n")
+            wire_line = json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n"
+        if has_id and wire_line is not None:
+            sys.stdout.write(wire_line)
             sys.stdout.flush()
 
 

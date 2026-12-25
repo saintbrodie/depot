@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import re
@@ -37,12 +38,22 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
 
 
-def encode_cursor(offset: int) -> str:
-    payload = json.dumps({"v": CONTEXT_SCHEMA_VERSION, "offset": max(0, int(offset))}, separators=(",", ":"))
+def encode_cursor(offset: int, *, gen: int | None = None, sig: str | None = None) -> str:
+    body: dict[str, Any] = {"v": CONTEXT_SCHEMA_VERSION, "offset": max(0, int(offset))}
+    if gen is not None:
+        body["g"] = int(gen)
+    if sig is not None:
+        body["s"] = str(sig)
+    payload = json.dumps(body, separators=(",", ":"))
     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
 
 
-def decode_cursor(cursor: str | None) -> int:
+def decode_cursor(
+    cursor: str | None,
+    *,
+    expected_gen: int | None = None,
+    expected_sig: str | None = None,
+) -> int:
     if cursor is None or not str(cursor).strip():
         return 0
     raw = str(cursor).strip()
@@ -58,7 +69,38 @@ def decode_cursor(cursor: str | None) -> int:
     offset = data.get("offset")
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValueError("Invalid cursor")
+    if "g" in data and expected_gen is not None and int(data["g"]) != int(expected_gen):
+        raise ValueError("restart_required: catalog generation changed since cursor was issued")
+    if "s" in data and expected_sig is not None and str(data["s"]) != str(expected_sig):
+        raise ValueError("restart_required: query or filter parameters changed since cursor was issued")
     return offset
+
+
+def _cursor_sig(
+    *,
+    viewer_id: str,
+    q: str | None,
+    library_id: str | None,
+    category: str | None,
+    kind: str | None,
+    application: str | None,
+    package_format: str | None,
+    folder: str | None,
+    tags: list[str] | None,
+    availability: str | None,
+    mode: str,
+    result_mode: str,
+) -> str:
+    raw = json.dumps(
+        [
+            viewer_id, q or "", library_id or "", category or "", kind or "",
+            application or "", package_format or "", folder or "",
+            sorted(tags or []), availability or "", mode, result_mode,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def _clean_text(value: Any, max_len: int) -> str:
@@ -317,14 +359,6 @@ def build_agent_context(
     base_url: str = "",
 ) -> dict[str, Any]:
     started = time.perf_counter()
-    # Accept both legacy v1 offset cursors and v2 bound keyset cursors
-    offset = 0
-    bound_cursor: str | None = None
-    if cursor is not None and str(cursor).strip():
-        try:
-            offset = decode_cursor(cursor)
-        except ValueError:
-            bound_cursor = str(cursor).strip()
     clean_folder = normalize_relative_path(folder) if folder is not None and folder.strip() else None
     clamped_limit = max(1, min(MAX_LIMIT, int(limit)))
     clamped_budget = max(MIN_MAX_BYTES, min(MAX_MAX_BYTES, int(max_bytes)))
@@ -334,6 +368,36 @@ def build_agent_context(
     effective_q = raw_query or raw_task or None
     requested_mode = mode if mode in ("keyword", "semantic", "hybrid") else "hybrid"
     requested_result_mode = result_mode if result_mode in ("combined", "packs", "files") else "combined"
+    clean_tags = [t.strip() for t in (tags or []) if t and t.strip()]
+
+    from app.services.search import get_catalog_generation
+
+    current_gen = get_catalog_generation(db)
+    sig = _cursor_sig(
+        viewer_id=user.id,
+        q=effective_q,
+        library_id=library_id,
+        category=category,
+        kind=kind,
+        application=application,
+        package_format=package_format,
+        folder=clean_folder,
+        tags=clean_tags,
+        availability=availability,
+        mode=requested_mode,
+        result_mode=requested_result_mode,
+    )
+
+    # Accept both bound v1 cursors and v2 bound keyset cursors; reject stale/mismatched cursors with restart_required
+    offset = 0
+    bound_cursor: str | None = None
+    if cursor is not None and str(cursor).strip():
+        try:
+            offset = decode_cursor(cursor, expected_gen=current_gen, expected_sig=sig)
+        except ValueError as exc:
+            if str(exc).startswith("restart_required:"):
+                raise
+            bound_cursor = str(cursor).strip()
 
     try:
         result = search_assets(
@@ -432,6 +496,7 @@ def build_agent_context(
     accepted: list[dict[str, Any]] = []
     budget_truncated = False
     min_required_bytes: int | None = None
+    cursor_gen = int(result.get("catalog_generation", current_gen))
 
     for cand in raw_candidates:
         probe = {
@@ -440,7 +505,7 @@ def build_agent_context(
             "returned": len(accepted) + 1,
             "truncated": True,
             "truncation_reason": "byte_budget",
-            "next_cursor": encode_cursor(offset + len(accepted) + 1),
+            "next_cursor": encode_cursor(offset + len(accepted) + 1, gen=cursor_gen, sig=sig),
             "serialized_bytes": clamped_budget,
             "estimated_tokens": math.ceil(clamped_budget / 4),
             "latency_ms": 99999.9,
@@ -483,7 +548,7 @@ def build_agent_context(
     envelope["returned"] = len(accepted)
     envelope["truncated"] = truncated
     envelope["truncation_reason"] = truncation_reason
-    envelope["next_cursor"] = encode_cursor(offset + len(accepted)) if has_more else None
+    envelope["next_cursor"] = encode_cursor(offset + len(accepted), gen=cursor_gen, sig=sig) if has_more else None
     envelope["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
 
     # Attach compact folder/pack context rollups when they fit cleanly inside the byte budget.

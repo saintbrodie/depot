@@ -765,24 +765,43 @@ def search_assets(
                         keyword_ranked.insert(0, aid)
 
         # Opt-in retrieval-only observations (strictly off by default per library policy)
+        from app.models.ai import AiLibraryPolicy, AiObservation
         from app.services.retrieval import (
             find_active_host_for_op,
             reciprocal_rank_fusion,
             search_compatible_vectors,
             search_unreviewed_observations,
         )
-        eligible_ids = set(db.scalars(eligible).all())
-        obs_hits = search_unreviewed_observations(db, q, eligible_ids)
-        if obs_hits:
-            retrieval_evidence.update(obs_hits)
-            for aid in obs_hits:
-                if aid not in rank_map:
-                    rank_map[aid] = 0.0
-                    keyword_ranked.append(aid)
+        has_unreviewed_obs = (
+            db.scalar(
+                select(AiObservation.id)
+                .join(Asset, Asset.id == AiObservation.asset_id)
+                .join(AiLibraryPolicy, AiLibraryPolicy.library_id == Asset.library_id)
+                .where(
+                    AiObservation.status == "active",
+                    AiLibraryPolicy.allow_inference.is_(True),
+                    AiLibraryPolicy.allow_unreviewed_retrieval.is_(True),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+        eligible_ids: set[str] | None = None
+        if has_unreviewed_obs:
+            eligible_ids = set(db.scalars(eligible).all())
+            obs_hits = search_unreviewed_observations(db, q, eligible_ids)
+            if obs_hits:
+                retrieval_evidence.update(obs_hits)
+                for aid in obs_hits:
+                    if aid not in rank_map:
+                        rank_map[aid] = 0.0
+                        keyword_ranked.append(aid)
 
         if mode in {"semantic", "hybrid"}:
-            from app.models.ai import AiLibraryPolicy
             from app.services.inference import library_ai_policy
+
+            if eligible_ids is None:
+                eligible_ids = set(db.scalars(eligible).all())
 
             requested_libs: set[str]
             scope_allows_embed = False
