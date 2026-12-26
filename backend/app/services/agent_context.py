@@ -19,8 +19,8 @@ from app.models.catalog import CatalogApplication, CatalogItem, CatalogRelations
 from app.models.user import User
 from app.services.catalog_access import (
     Operation,
+    asset_access,
     check_download_eligibility,
-    intact_container_allowed,
     relationship_access,
     visible_asset,
 )
@@ -172,7 +172,7 @@ def _build_candidate(
     asset: Asset,
     user: User,
     *,
-    allowed_ops: frozenset[str],
+    authorized_ops: list[Operation],
     retrieval_evidence: dict[str, Any] | None,
     search_mode_actual: str,
     active_filters: list[str],
@@ -268,25 +268,12 @@ def _build_candidate(
             "title": _clean_text(other.title, 80),
         })
 
-    # Re-evaluate effective operations per asset
-    effective_ops: list[str] = []
-    if Operation.SEARCH in allowed_ops and visible_asset(db, asset.id, user.id, Operation.SEARCH) is not None:
-        effective_ops.append(Operation.SEARCH.value)
-    if Operation.PREVIEW in allowed_ops and visible_asset(db, asset.id, user.id, Operation.PREVIEW) is not None:
-        effective_ops.append(Operation.PREVIEW.value)
-    download_eligible, download_blocked_reason, _ = check_download_eligibility(db, asset)
-    if (
-        Operation.DOWNLOAD in allowed_ops
-        and visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is not None
-        and download_eligible
-    ):
-        effective_ops.append(Operation.DOWNLOAD.value)
-    if (
-        user.auth_provider != "guest"
-        and Operation.EXPORT in allowed_ops
-        and visible_asset(db, asset.id, user.id, Operation.EXPORT) is not None
-    ):
-        effective_ops.append(Operation.EXPORT.value)
+    effective_ops = [op.value for op in authorized_ops]
+    download_blocked_reason = None
+    if Operation.DOWNLOAD in authorized_ops:
+        download_eligible, download_blocked_reason, _ = check_download_eligibility(db, asset)
+        if not download_eligible:
+            effective_ops.remove(Operation.DOWNLOAD.value)
 
     actions: dict[str, str] = {
         "detail_url": f"{prefix}/api/assets/{asset.id}",
@@ -319,12 +306,7 @@ def _build_candidate(
     }
     if summary:
         candidate["summary"] = summary
-    if (
-        Operation.DOWNLOAD in allowed_ops
-        and visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is not None
-        and not download_eligible
-        and download_blocked_reason
-    ):
+    if download_blocked_reason:
         candidate["download_blocked_reason"] = download_blocked_reason
     technical = _compact_technical(asset)
     if technical:
@@ -448,13 +430,20 @@ def build_agent_context(
         active_filters.append("filter:tags")
 
     page_items = result["items"][:clamped_limit]
+    page_ids = [asset.id for asset in page_items]
+    # Apply the same live rights predicates once per scoped operation across the page.
+    authorized_ids_by_op = {
+        op: set(db.scalars(select(Asset.id).where(Asset.id.in_(page_ids), asset_access(user.id, op))))
+        for op in (Operation.SEARCH, Operation.PREVIEW, Operation.DOWNLOAD, Operation.EXPORT)
+        if page_ids and op in allowed_ops and (op != Operation.EXPORT or user.auth_provider != "guest")
+    }
     raw_candidates = []
     for asset in page_items:
         cand = _build_candidate(
             db,
             asset,
             user,
-            allowed_ops=allowed_ops,
+            authorized_ops=[op for op, ids in authorized_ids_by_op.items() if asset.id in ids],
             retrieval_evidence=evidence_map.get(asset.id),
             search_mode_actual=search_mode_actual,
             active_filters=active_filters,

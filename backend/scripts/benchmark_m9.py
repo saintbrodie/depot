@@ -150,7 +150,7 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
     from app.core.security import create_api_token, hash_password
     from app.database import get_engine, get_session_factory, reset_engine_for_tests
     from app.main import create_app
-    from app.models.ai import AiLibraryPolicy, AiObservation, InferenceHost
+    from app.models.ai import AiObservation, InferenceHost
     from app.models.asset import Asset, AssetPreview
     from app.models.catalog import CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence
     from app.models.library import Library
@@ -158,7 +158,7 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
     from app.models.user import User
     from app.services.catalog import sync_physical_item
     from app.services.indexer import scan_library
-    from app.services.inference import dispatch_host_jobs, enqueue_inference_for_library
+    from app.services.inference import dispatch_host_jobs, enqueue_inference_for_library, set_library_ai_policy
     from app.services.inference_adapters import set_inference_transport_for_tests
     from app.services.search import search_assets, sync_asset_fts
     from app.services.seed import ensure_schema, seed_defaults
@@ -292,8 +292,6 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
             for op in ("search", "preview", "download", "export"):
                 db.add(CatalogLibraryGrant(library_id=lib_secret.id, user_id=admin_id, operation=op))
 
-            db.add(AiLibraryPolicy(library_id=lib_open.id, allow_inference=True, allow_unreviewed_retrieval=True, updated_at=now_iso))
-
             open_specs = [
                 ("brand/alpha_logo.png", "Alpha Graphic Logo", "Minimal geometric brand mark logo", "image", "png", cat_mat),
                 ("motion/intro_pack.zip", "Editable Motion Intro Template", "Editable motion title template for lower thirds", "template", "zip", cat_vfx),
@@ -422,14 +420,27 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
         set_inference_transport_for_tests(lambda: httpx.MockTransport(_handler))
 
         with factory() as db:
-            enq_cold = enqueue_inference_for_library(db, lib_open_id, host_id=host_id, operations=["text_embed"])
+            def enqueue_embeddings():
+                return enqueue_inference_for_library(
+                    db, lib_open_id, host_id=host_id, operations=["text_embed"], trigger_mode="manual",
+                )
+
+            # The isolated synthetic library starts Off, even with an enabled host.
+            assert enqueue_embeddings() == {"enqueued": 0, "skipped_reason": "inference_disabled_for_library"}
+            assert embed_call_count == 0
+            set_library_ai_policy(
+                db, lib_open_id, processing_mode="manual", allow_unreviewed_retrieval=True,
+                allow_query_embedding=True,
+            )
+            enq_cold = enqueue_embeddings()
             local_model_jobs_cold = enq_cold["enqueued"]
-            # Drain all queued jobs
-            for _ in range(10):
-                ran = dispatch_host_jobs(db, host_id, manual=True)
-                if ran == 0:
+            completed_cold = 0
+            for _ in range(local_model_jobs_cold):
+                result = dispatch_host_jobs(db, host_id, manual=True)
+                completed_cold += result["completed"]
+                if not result["dispatched"] or completed_cold == local_model_jobs_cold:
                     break
-            enq_warm = enqueue_inference_for_library(db, lib_open_id, host_id=host_id, operations=["text_embed"])
+            enq_warm = enqueue_embeddings()
             local_model_jobs_warm_rescan = enq_warm["enqueued"]
 
         tasks = [
@@ -549,7 +560,7 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
                     "warm_latency_ms": round(statistics.mean(warm_ms), 2),
                 }
 
-        cache_reuse_rate = 1.0 if (local_model_jobs_cold > 0 and local_model_jobs_warm_rescan == 0) else 0.0
+        cache_reuse_rate = 1.0 if (completed_cold == local_model_jobs_cold > 0 and local_model_jobs_warm_rescan == 0) else 0.0
         m95_summary = {
             "provider_mode": "deterministic_provider_double",
             "token_count_method": "estimated_chars_div_4",
@@ -557,6 +568,7 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
             "open_assets": len(open_specs),
             "restricted_assets": len(secret_ids),
             "local_model_jobs_cold": local_model_jobs_cold,
+            "local_model_jobs_completed_cold": completed_cold,
             "local_model_jobs_warm_rescan": local_model_jobs_warm_rescan,
             "cache_reuse_rate": cache_reuse_rate,
             "embed_http_calls": embed_call_count,

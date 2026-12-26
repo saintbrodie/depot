@@ -798,35 +798,28 @@ def search_assets(
                         keyword_ranked.append(aid)
 
         if mode in {"semantic", "hybrid"}:
-            from app.services.inference import library_ai_policy
-
             if eligible_ids is None:
                 eligible_ids = set(db.scalars(eligible).all())
 
-            requested_libs: set[str]
-            scope_allows_embed = False
-            if library_id:
+            requested_libs: set[str] = set()
+            if eligible_ids and library_id:
                 requested_libs = {library_id}
-                scope_allows_embed, _ = library_ai_policy(db, library_id)
-            else:
+            elif eligible_ids:
                 requested_libs = set(
                     db.scalars(
                         select(Asset.library_id).where(Asset.id.in_(eligible_ids)).distinct()
                     ).all()
-                ) if eligible_ids else set()
-                if requested_libs:
-                    enabled_libs = set(
-                        db.scalars(
-                            select(AiLibraryPolicy.library_id).where(
-                                AiLibraryPolicy.library_id.in_(requested_libs),
-                                AiLibraryPolicy.allow_inference.is_(True),
-                            )
-                        ).all()
-                    )
-                    # Require permitted routing for the whole requested scope; fall back locally on incompatible mixed scopes
-                    scope_allows_embed = requested_libs.issubset(enabled_libs)
-                else:
-                    scope_allows_embed = False
+                )
+            # The entire visible scope must authorize sending the query to the model host.
+            enabled_libs = set(db.scalars(
+                select(AiLibraryPolicy.library_id).where(
+                    AiLibraryPolicy.library_id.in_(requested_libs),
+                    AiLibraryPolicy.allow_inference.is_(True),
+                    AiLibraryPolicy.processing_mode.in_(("manual", "automatic")),
+                    AiLibraryPolicy.allow_query_embedding.is_(True),
+                )
+            ).all()) if requested_libs else set()
+            scope_allows_embed = bool(requested_libs) and requested_libs.issubset(enabled_libs)
             active_host = (
                 find_active_host_for_op(db, "text_embed", library_ids=requested_libs)
                 if scope_allows_embed

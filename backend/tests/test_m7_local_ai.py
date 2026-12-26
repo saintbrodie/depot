@@ -214,6 +214,18 @@ def test_m72_incremental_embeddings_title_edit_revisions_outage_and_keyword_fall
         )).all()
         assert len(active_vecs) == 1 and active_vecs[0].model_revision == "v2"
 
+    # Query consent is independent of permission to embed library metadata.
+    policy_url = f"/api/ai/libraries/{lib_id}/policy"
+    policy = client.patch(policy_url, json={"allow_query_embedding": False}).json()
+    assert policy["allow_inference"] and not policy["allow_query_embedding"]
+    for scope in ({}, {"library_id": lib_id}):
+        response = client.get("/api/assets", params={"q": "Crimson", "mode": "hybrid", **scope}).json()
+        assert response["search_mode_actual"] == "keyword"
+        assert response["fallback_reason"] == "inference_disabled_for_scope"
+        assert [item["id"] for item in response["items"]] == [apple_id]
+    assert counts["embed"] == 5
+    assert client.patch(policy_url, json={"allow_query_embedding": True}).status_code == 200
+
     # Simulated outage: hybrid search degrades gracefully to keyword search!
     counts["fail"] = True
     resp = client.get("/api/assets", params={"q": "Crimson", "mode": "hybrid"}).json()

@@ -818,7 +818,21 @@ def test_m86_compact_agent_context_budgets_and_isolation(app_client, tmp_path: P
     assert {c["id"] for c in ctx["candidates"]} == {i["id"] for i in human["items"]}
     assert ctx["total_matches"] == human["total"]
 
-    # Revoking access removes item from subsequent calls
+    # A rights change applies only to the affected result in the same context page.
+    with factory() as db:
+        db.get(CatalogOccurrence, fx["logo_id"]).allowed_operations_json = json.dumps(["search"])
+        db.commit()
+    action_scope = client.post(
+        "/api/search/context",
+        headers={"Authorization": f"Bearer {tok_dl}"},
+        json={"mode": "keyword"},
+    ).json()
+    by_id = {candidate["id"]: candidate for candidate in action_scope["candidates"]}
+    assert by_id[fx["logo_id"]]["allowed_operations"] == ["search"]
+    assert set(by_id[fx["logo_id"]]["actions"]) == {"detail_url"}
+    assert "download_url" in by_id[fx["motion_id"]]["actions"]
+
+    # Revoking search access removes the item from subsequent calls.
     with factory() as db:
         occ = db.get(CatalogOccurrence, fx["logo_id"])
         occ.allowed_operations_json = json.dumps([])

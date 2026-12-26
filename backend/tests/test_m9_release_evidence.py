@@ -196,6 +196,7 @@ def test_m95_retrieval_and_context_efficiency_contracts():
     assert m95["token_count_method"] == "estimated_chars_div_4"
     assert m95["unauthorized_leaks"] == 0
     assert m95["local_model_jobs_cold"] > 0
+    assert m95["local_model_jobs_completed_cold"] == m95["local_model_jobs_cold"] == m95["open_assets"]
     assert m95["local_model_jobs_warm_rescan"] == 0
     assert m95["cache_reuse_rate"] == 1.0
 
