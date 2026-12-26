@@ -752,10 +752,16 @@ def test_m86_compact_agent_context_budgets_and_isolation(app_client, tmp_path: P
             assert "download_url" not in c["actions"]
 
     # Check footage result surfaces unreviewed AI observation provenance
-    vapor_res = client.post(
+    no_opt_in = client.post(
         "/api/search/context",
         headers={"Authorization": f"Bearer {tok_search}"},
         json={"query": "vapor"},
+    ).json()
+    assert fx["footage_id"] not in {c["id"] for c in no_opt_in["candidates"]}
+    vapor_res = client.post(
+        "/api/search/context",
+        headers={"Authorization": f"Bearer {tok_search}"},
+        json={"query": "vapor", "include_unreviewed": True},
     ).json()
     foot_cand = next(c for c in vapor_res["candidates"] if c["id"] == fx["footage_id"])
     assert foot_cand["evidence"]["source"] == "unreviewed_local_observation"

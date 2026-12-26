@@ -70,9 +70,11 @@ class _StdioMcpClient:
         )
         self._next_id = 1
 
-    def request_raw(self, method: str, params: dict[str, Any] | None = None) -> tuple[dict[str, Any], bytes]:
+    def request_raw(
+        self, method: str, params: dict[str, Any] | None = None, *, request_id: str | None = None,
+    ) -> tuple[dict[str, Any], bytes]:
         assert self.proc.stdin is not None and self.proc.stdout is not None
-        req_id = self._next_id
+        req_id = request_id if request_id is not None else self._next_id
         self._next_id += 1
         msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
         self.proc.stdin.write((json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
@@ -298,6 +300,20 @@ def test_phase6_mcp_stdio_wire_pagination_budgets_parity_and_product_matrix(live
         assert len(seen_ids) == 200
         assert len(set(seen_ids)) == 200
 
+        page_args = {"library_id": lib_stock_id, "mode": "keyword", "limit": 3}
+        page, _ = mcp.call_tool("search_asset_context", page_args)
+        previously_visible = page["candidates"][0]["id"]
+        with factory() as db:
+            occurrence = db.get(CatalogOccurrence, previously_visible)
+            original_operations = occurrence.allowed_operations_json
+            occurrence.allowed_operations_json = "[]"
+            db.commit()
+        restarted, _ = mcp.call_tool("search_asset_context", {**page_args, "cursor": page["next_cursor"]})
+        assert "restart_required" in restarted["error"]["message"]
+        with factory() as db:
+            db.get(CatalogOccurrence, previously_visible).allowed_operations_json = original_operations
+            db.commit()
+
         # 2. Verify exact wire budgets (512, 1400, 12000, 32768), escaped Unicode, long URLs, and budget_too_small
         for budget in (1400, 12000, 32768):
             out, raw = mcp.call_tool("search_asset_context", {
@@ -305,6 +321,7 @@ def test_phase6_mcp_stdio_wire_pagination_budgets_parity_and_product_matrix(live
                 "limit": 24, "max_bytes": budget,
             })
             assert len(raw) <= budget, f"Wire line {len(raw)} exceeded budget {budget}"
+            assert out["serialized_bytes"] == len(raw)
             assert out["returned"] >= 1
 
         # 512-byte budget must either fit <= 512 bytes OR return explicit terminal budget_too_small refusal
@@ -312,12 +329,18 @@ def test_phase6_mcp_stdio_wire_pagination_budgets_parity_and_product_matrix(live
             "library_id": lib_stock_id, "query": "Quote", "mode": "keyword",
             "limit": 8, "max_bytes": 512,
         })
+        assert len(raw_512) <= 512
         if out_512.get("truncation_reason") == "budget_too_small":
             assert out_512["returned"] == 0
             assert out_512["next_cursor"] is None
             assert out_512["minimum_bytes"] > 512
-        else:
-            assert len(raw_512) <= 512
+        long_id = "review-" + "x" * 220
+        refusal, raw_long = mcp.request_raw("tools/call", {
+            "name": "search_asset_context",
+            "arguments": {"library_id": lib_stock_id, "mode": "keyword", "limit": 24, "max_bytes": 512},
+        }, request_id=long_id)
+        assert len(raw_long) <= 512
+        assert refusal["error"]["code"] == -32602
 
         # 3. REST vs MCP parity under equal permissions
         rest_resp = httpx.post(

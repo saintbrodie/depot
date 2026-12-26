@@ -773,6 +773,13 @@ def build_product_detail(
             select(CatalogApplication).where(CatalogApplication.item_id == item.id).order_by(CatalogApplication.application)
         ).all()
     ]
+    if asset is not None:
+        platform = json.loads(asset.technical_metadata_json or "{}").get("platform") or {}
+        if platform.get("ecosystem") == "unity" and platform.get("engine_version"):
+            for compatibility in local_compat:
+                if compatibility["application"] == "unity":
+                    compatibility["version"] = platform["engine_version"]
+                    compatibility["evidence"] = "Unity ProjectSettings/ProjectVersion.txt"
     advertised_compat, _ = resolve_product_field(db, item.id, "listed_compatibility", fallback=[])
 
     # Local releases vs advertised releases

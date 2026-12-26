@@ -468,6 +468,8 @@ export const StorageLibrariesPage: React.FC = () => {
                       </span>
                       {!lib.enabled && <span className="badge badge-neutral">Disabled</span>}
                     </div>
+                    <details className="library-connection-details">
+                      <summary>Connection details</summary>
                     <div className="mono" style={{ fontSize: 12.5, color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>
                       Root: {lib.root_path}
                       {lib.unc_path ? `  ·  UNC: ${lib.unc_path}` : ''}
@@ -475,6 +477,8 @@ export const StorageLibrariesPage: React.FC = () => {
                     <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
                       ID: {lib.id}
                     </div>
+                      <p className="mono">{lib.scan_concurrency} scan workers</p>
+                    </details>
                     {lib.last_error && (
                       <div style={{ marginTop: 6, fontSize: 12, color: '#fda4af' }}>{lib.last_error}</div>
                     )}
@@ -508,7 +512,7 @@ export const StorageLibrariesPage: React.FC = () => {
                       title="Fetch missing previews, descriptions, publishers, and tags for un-enriched assets"
                     >
                       {isEnriching ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                      {isEnriching ? 'Enriching…' : 'Enrich'}
+                      {isEnriching ? 'Refreshing…' : 'Refresh metadata'}
                     </button>
 
                     <div
@@ -614,7 +618,7 @@ export const StorageLibrariesPage: React.FC = () => {
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 260px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, flexWrap: 'wrap' }}>
                             <Loader2 size={14} className="spin" color="#fbbf24" style={{ flexShrink: 0 }} />
-                            <strong>{job.job_type === 'scan_library' ? 'Library Scan' : 'Metadata Enrichment'}</strong>
+                            <strong>{job.job_type === 'scan_library' ? 'Library Scan' : 'Metadata refresh'}</strong>
                             <span style={{ color: 'var(--text-secondary)' }}>{job.stage}</span>
                           </div>
                           {currentPath && (
@@ -675,14 +679,6 @@ export const StorageLibrariesPage: React.FC = () => {
                   <div>
                     <div style={{ color: 'var(--text-muted)' }}>Last Scan</div>
                     <div>{formatRelativeTime(lib.last_scan_at)}</div>
-                  </div>
-                  <div>
-                    <div style={{ color: 'var(--text-muted)' }}>Schedule</div>
-                    <div className="mono">{lib.scan_schedule_cron || 'Manual'}</div>
-                  </div>
-                  <div>
-                    <div style={{ color: 'var(--text-muted)' }}>Concurrency</div>
-                    <div className="mono">{lib.scan_concurrency} workers</div>
                   </div>
                 </div>
               </div>

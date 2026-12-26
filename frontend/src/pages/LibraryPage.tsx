@@ -65,6 +65,7 @@ interface LibraryPrefs {
   backdrop?: 'dark' | 'mid' | 'checker';
   view?: 'grid' | 'list';
   browse?: 'folders' | 'all';
+  browseByLibrary?: Record<string, 'folders' | 'all'>;
   sort?: string;
   pageSize?: number;
   sidebarOpen?: boolean;
@@ -137,7 +138,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     if (saved.has_preview) next.set('has_preview', saved.has_preview);
     if (saved.sort && saved.sort !== 'recent') next.set('sort', saved.sort);
     if (saved.view === 'list') next.set('view', 'list');
-    if (saved.browse === 'all') next.set('browse', 'all');
+    const savedBrowse = saved.browseByLibrary?.[saved.library_id || '*'] ?? saved.browse;
+    if (savedBrowse) next.set('browse', savedBrowse);
     if (saved.pageSize && saved.pageSize !== 36 && VALID_PAGE_SIZES.includes(saved.pageSize)) {
       next.set('page_size', String(saved.pageSize));
     }
@@ -211,9 +213,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const browseMode: 'folders' | 'all' =
     browseParam === 'all' || browseParam === 'folders'
       ? browseParam
-      : fallbackPrefs.browse === 'all'
-        ? 'all'
-        : 'folders';
+      : loadLibraryPrefs().browseByLibrary?.[searchParams.get('library_id') || '*'] ?? 'all';
   const sort = searchParams.get('sort') || fallbackPrefs.sort || 'recent';
   const page = Math.max(1, Number(searchParams.get('page') || 1) || 1);
   const pageSizeUrl = searchParams.get('page_size');
@@ -242,7 +242,6 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     resultModeParam === 'packs' || resultModeParam === 'files' ? resultModeParam : 'combined';
   const [actualMode, setActualMode] = useState<string>('keyword');
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
-  const [intentReason, setIntentReason] = useState<string | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchReqIdRef = useRef(0);
 
@@ -305,7 +304,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       thumbSize,
       backdrop: cardBackdrop !== 'dark' ? cardBackdrop : undefined,
       view: viewMode,
-      browse: browseMode === 'all' ? 'all' : undefined,
+      browse: browseMode,
+      browseByLibrary: { ...prev.browseByLibrary, [libraryId || '*']: browseMode },
       sort,
       pageSize,
       sidebarOpen: isDesktop ? sidebarOpen : prev.sidebarOpen,
@@ -355,6 +355,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         if (v === null || v === '') next.delete(k);
         else next.set(k, v);
       }
+      if ('library_id' in patch && !('browse' in patch)) next.delete('browse');
       if (resetPage) next.delete('page');
       setSearchParams(next, { replace: true });
     },
@@ -399,7 +400,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   // Load collapsible Explorer folder tree & current subfolder context cards
   useEffect(() => {
     if (!restoredRef.current && pendingRestoreParams) return;
-    if (shelf !== 'all') return;
+    if (shelf !== 'all' || effectiveBrowseMode !== 'folders') return;
     let cancelled = false;
     setFolderLoading(true);
     const needTree = folderTreeLibRef.current !== libraryId;
@@ -426,7 +427,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     return () => {
       cancelled = true;
     };
-  }, [libraryId, folder, shelf, folderRefreshNonce, pendingRestoreParams]);
+  }, [libraryId, folder, shelf, effectiveBrowseMode, folderRefreshNonce, pendingRestoreParams]);
 
   const loadAssets = useCallback(async () => {
     if (!restoredRef.current && pendingRestoreParams) return;
@@ -512,7 +513,6 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       }
       setActualMode(res.search_mode_actual || 'keyword');
       setFallbackReason(res.fallback_reason || null);
-      setIntentReason(res.intent_reason || null);
     } catch (err: any) {
       if (err?.name === 'AbortError' || reqId !== searchReqIdRef.current) return;
       notify(err.message || 'Failed loading assets', 'error');
@@ -645,7 +645,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     const next = new URLSearchParams();
     if (searchQuery.trim()) next.set('q', searchQuery.trim());
     if (viewMode !== 'grid') next.set('view', viewMode);
-    if (browseMode === 'all') next.set('browse', 'all');
+    if (browseMode === 'folders') next.set('browse', 'folders');
     if (sort !== 'recent') next.set('sort', sort);
     if (pageSize !== 36) next.set('page_size', String(pageSize));
     const isDesktop = typeof window === 'undefined' || window.innerWidth > 980;
@@ -653,7 +653,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     const cleared: LibraryPrefs = {
       thumbSize,
       view: viewMode,
-      browse: browseMode === 'all' ? 'all' : undefined,
+      browse: browseMode,
+      browseByLibrary: { ...prev.browseByLibrary, [libraryId || '*']: browseMode },
       sort,
       pageSize,
       sidebarOpen: isDesktop ? sidebarOpen : prev.sidebarOpen,
@@ -686,20 +687,6 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     return list.slice(0, 60);
   }, [facets?.tags, tagFilterInput]);
 
-  const quickTypeCategories = useMemo(() => {
-    if (!facets?.categories) return [];
-    const populated = facets.categories
-      .filter((c) => c.count > 0 || c.slug === category)
-      .slice()
-      .sort((a, b) => b.count - a.count);
-    const top = populated.slice(0, 12);
-    if (category && !top.some((c) => c.slug === category)) {
-      const active = populated.find((c) => c.slug === category);
-      if (active) top.push(active);
-    }
-    return top;
-  }, [facets?.categories, category]);
-
   const toggleExpandFolder = useCallback((path: string) => {
     setExpandedFolders((prev) => {
       const next = new Set(prev);
@@ -719,7 +706,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const switchToFolderBrowse = useCallback(() => {
     updateParams({
       shelf: null,
-      browse: null,
+      browse: 'folders',
       category: null,
       ue_version: null,
       package_format: null,
@@ -928,7 +915,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           )}
 
           {/* Folders (Collapsible Explorer Tree) */}
-          {folderTree.length > 0 && (
+          {effectiveBrowseMode === 'folders' && folderTree.length > 0 && (
             <div className="filter-section">
               <button
                 type="button"
@@ -1273,33 +1260,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           ))}
         </div>
 
-        {shelf === 'all' && quickTypeCategories.length >= 2 && (
-          <div className="type-tabs" role="navigation" aria-label="Browse by asset type">
-            <button
-              type="button"
-              className={`type-pill ${!category ? 'active' : ''}`}
-              onClick={() => updateParams({ shelf: null, category: null })}
-            >
-              All Types
-            </button>
-            {quickTypeCategories.map((c) => (
-              <button
-                key={c.slug}
-                type="button"
-                className={`type-pill ${category === c.slug ? 'active' : ''}`}
-                onClick={() =>
-                  updateParams({ shelf: null, category: category === c.slug ? null : c.slug })
-                }
-              >
-                <span className="filter-dot" style={{ background: c.color, width: 7, height: 7 }} />
-                <span>{c.name}</span>
-                <span className="type-pill-count">{c.count.toLocaleString()}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        <div className="toolbar">
+        <div className="toolbar library-toolbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <button
               type="button"
@@ -1310,7 +1271,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
               <Filter size={13} /> {sidebarOpen ? 'Hide Filters' : 'Filters'}
               {activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
             </button>
-            {shelf === 'all' && (folderTree.length > 0 || folder !== '') && (
+            {shelf === 'all' && !searchQuery.trim() && (
               <div
                 style={{
                   display: 'flex',
@@ -1347,10 +1308,10 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                     color: effectiveBrowseMode === 'all' ? 'var(--text-primary)' : undefined,
                   }}
                   onClick={() => updateParams({ browse: 'all' })}
-                  title="Show all files recursively across subfolders"
+                  title="Browse asset cards across subfolders"
                   aria-pressed={effectiveBrowseMode === 'all'}
                 >
-                  <Layers size={13} /> All Files
+                  <Layers size={13} /> Gallery
                 </button>
               </div>
             )}
@@ -1421,17 +1382,15 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                 <span>
                   {' '}
                   matching <span className="badge badge-accent">&ldquo;{searchQuery.trim()}&rdquo;</span>
-                  {intentReason && intentReason !== 'broad_browse' && (
-                    <span className="badge badge-neutral" style={{ marginLeft: 6, fontSize: 11 }}>
-                      {intentReason.replace(/_/g, ' ')}
-                    </span>
-                  )}
+
                 </span>
               )}
             </div>
           </div>
 
-          <div className="toolbar-group" style={{ flexWrap: 'wrap' }}>
+          <details className="library-view-menu">
+            <summary className="btn btn-sm"><LayoutGrid size={13} /> View <ChevronDown size={13} /></summary>
+            <div className="library-view-options" aria-label="Display and library options">
             {user?.role === 'admin' && facets && facets.libraries.length > 0 && (() => {
               const targetLib = libraryId
                 ? facets.libraries.find((l) => l.id === libraryId)
@@ -1579,7 +1538,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                 <List size={14} />
               </button>
             </div>
-          </div>
+            </div>
+          </details>
         </div>
 
         {shelf === 'all' && (folder !== '' || (effectiveBrowseMode === 'folders' && (folderData?.subfolders.length ?? 0) > 0)) && (

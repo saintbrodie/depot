@@ -255,3 +255,28 @@ os._exit(0)
     # Original read-only source directory remained 100% untouched!
     assert _snapshot_tree(ue_root) == before_source_snap
     get_settings.cache_clear()
+
+
+def test_f14_relocation_refuses_replacement_with_same_path_and_size(app_client, tmp_path):
+    client, factory, _ = app_client
+    original = tmp_path / "OriginalSource"
+    target = tmp_path / "RelocationTarget"
+    original.mkdir()
+    target.mkdir()
+    (original / "Poster.txt").write_bytes(b"edition A")
+    (target / "Poster.txt").write_bytes(b"edition B")
+    with factory() as db:
+        lib = Library(name="Source", root_path=str(original), library_type="automatic")
+        db.add(lib)
+        db.commit()
+        assert scan_library(db, lib.id)["status"] == "completed"
+        report = preview_library_relocation(db, lib.id, str(target))
+        assert report["matched_count"] == report["compared_files"] == 1
+        assert report["changed_samples"] == ["Poster.txt"]
+        from pytest import raises
+
+        with raises(ValueError, match="changed files"):
+            apply_library_relocation(db, lib.id, str(target))
+        assert lib.root_path == str(original)
+        (target / "Poster.txt").write_bytes(b"edition A")
+        assert apply_library_relocation(db, lib.id, str(target))["status"] == "relocated"

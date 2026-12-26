@@ -99,6 +99,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "availability": {"type": "string"},
                 "mode": {"type": "string", "enum": ["keyword", "semantic", "hybrid"], "default": "hybrid"},
+                "include_unreviewed": {"type": "boolean", "default": False},
                 "result_mode": {"type": "string", "enum": ["combined", "packs", "files"], "default": "combined"},
                 "limit": {"type": "integer", "default": 8},
                 "max_bytes": {"type": "integer", "default": 12000},
@@ -351,6 +352,7 @@ def invoke_remote_tool(
                     "tags",
                     "availability",
                     "mode",
+                    "include_unreviewed",
                     "result_mode",
                     "limit",
                     "max_bytes",
@@ -625,6 +627,7 @@ def invoke_tool(
             tags=args.get("tags"),
             availability=args.get("availability"),
             mode=args.get("mode", "hybrid"),
+            include_unreviewed=args.get("include_unreviewed") is True,
             result_mode=args.get("result_mode", "combined"),
             limit=args.get("limit", 8),
             max_bytes=args.get("max_bytes", 12000),
@@ -724,7 +727,7 @@ def _fit_context_wire_envelope(
     # Parse cursor metadata (offset, gen, sig) if present so re-computed next_cursor stays bound
     base_offset = 0
     gen = out.get("catalog_generation")
-    sig: str | None = None
+    sig: str | None = out.get("cursor_binding")
     for probe_cur in (cursor_in, out.get("next_cursor")):
         if probe_cur and isinstance(probe_cur, str):
             try:
@@ -743,7 +746,15 @@ def _fit_context_wire_envelope(
                 pass
 
     def _measure(payload: dict[str, Any]) -> tuple[str, int]:
-        line = _encode_wire_line(req_id, payload)
+        report = {**payload, "serialized_bytes": 0}
+        report.pop("cursor_binding", None)
+        for _ in range(4):
+            line = _encode_wire_line(req_id, report)
+            length = len(line.encode("utf-8"))
+            if report["serialized_bytes"] == length:
+                return line, length
+            report["serialized_bytes"] = length
+        line = _encode_wire_line(req_id, report)
         return line, len(line.encode("utf-8"))
 
     line, size = _measure(out)
@@ -767,7 +778,7 @@ def _fit_context_wire_envelope(
         if size <= budget:
             return line
 
-        while len(slimmed) > 1:
+        while len(slimmed) > 1 and sig is not None:
             slimmed.pop()
             work["candidates"] = slimmed
             work["returned"] = len(slimmed)
@@ -778,42 +789,31 @@ def _fit_context_wire_envelope(
             if size <= budget:
                 return line
 
-        # Even 1 stripped candidate does not fit -> return terminal budget_too_small refusal
-        single_line, single_size = _measure(work)
-        if single_size > budget:
-            refusal = {
-                "schema_version": work.get("schema_version", "1"),
-                "candidates": [],
-                "total_matches": work.get("total_matches", 0),
-                "returned": 0,
-                "truncated": True,
-                "truncation_reason": "budget_too_small",
-                "minimum_bytes": single_size,
-                "next_cursor": None,
-                "result_mode": work.get("result_mode", "combined"),
-                "catalog_generation": work.get("catalog_generation", 1),
-            }
-            ref_line, ref_size = _measure(refusal)
-            refusal["serialized_bytes"] = ref_size
-            return _encode_wire_line(req_id, refusal)
-    elif work.get("truncation_reason") == "budget_too_small" and size > budget:
-        refusal = {
-            "schema_version": work.get("schema_version", "1"),
-            "candidates": [],
-            "total_matches": work.get("total_matches", 0),
-            "returned": 0,
-            "truncated": True,
-            "truncation_reason": "budget_too_small",
-            "minimum_bytes": max(int(work.get("minimum_bytes") or budget + 1), size),
-            "next_cursor": None,
-            "result_mode": work.get("result_mode", "combined"),
-            "catalog_generation": work.get("catalog_generation", 1),
-        }
-        ref_line, ref_size = _measure(refusal)
-        refusal["serialized_bytes"] = ref_size
-        return _encode_wire_line(req_id, refusal)
-
-    return line
+    refusal = {
+        "schema_version": work.get("schema_version", "1"),
+        "candidates": [],
+        "total_matches": work.get("total_matches", 0),
+        "returned": 0,
+        "truncated": True,
+        "truncation_reason": "budget_too_small",
+        "minimum_bytes": max(int(work.get("minimum_bytes") or budget + 1), size),
+        "next_cursor": None,
+        "result_mode": work.get("result_mode", "combined"),
+        "catalog_generation": work.get("catalog_generation", 1),
+    }
+    line, size = _measure(refusal)
+    if size <= budget:
+        return line
+    error = {
+        "jsonrpc": "2.0", "id": req_id,
+        "error": {"code": -32602, "message": "Response exceeds max_bytes"},
+    }
+    line = json.dumps(error, separators=(",", ":"), ensure_ascii=False) + "\n"
+    if len(line.encode("utf-8")) <= budget:
+        return line
+    # The request ID itself cannot fit inside a compliant error response.
+    error["id"] = None
+    return json.dumps(error, separators=(",", ":"), ensure_ascii=False) + "\n"
 
 
 def run_stdio_server() -> None:
@@ -821,7 +821,7 @@ def run_stdio_server() -> None:
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     token = os.environ.get("DEPOT_API_TOKEN")
     base_url = os.environ.get("DEPOT_BASE_URL", "http://127.0.0.1:8000")
     mode = os.environ.get("DEPOT_MCP_MODE", "local").strip().lower()

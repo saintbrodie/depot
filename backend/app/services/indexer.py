@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import time
 from collections import deque
 from dataclasses import asdict, replace
@@ -14,7 +16,7 @@ from uuid import uuid4
 
 from PIL import Image
 from sqlalchemy import func, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, check_library_accessibility, safe_resolve_under_root
@@ -278,9 +280,10 @@ def _upsert_discovered_asset(
     coverage: ScanCoverage | None = None,
     reconcile_versions: bool = True,
     warnings: list[str] | None = None,
+    scan_assets: dict[str, Asset] | None = None,
 ) -> str:
     """Upsert a discovered asset incrementally. Returns 'added' | 'updated' | 'skipped'."""
-    existing = db.scalar(
+    existing = scan_assets.get(disc.relative_path) if scan_assets is not None else db.scalar(
         select(Asset).where(
             Asset.library_id == library.id,
             Asset.relative_path == disc.relative_path,
@@ -413,6 +416,8 @@ def _upsert_discovered_asset(
         )
         db.add(asset)
         db.flush()
+        if scan_assets is not None:
+            scan_assets[disc.relative_path] = asset
         outcome = "added"
 
     _sync_item_observation(db, library, asset, disc, is_new=is_new)
@@ -762,6 +767,10 @@ def scan_library(
     index_started = time.monotonic()
     last_index_report = 0.0
     recent_indexed: deque[str] = deque(maxlen=8)
+    scan_assets = {asset.relative_path: asset for asset in db.scalars(
+        select(Asset).where(Asset.library_id == library.id)
+        .options(selectinload(Asset.versions), selectinload(Asset.previews))
+    )}
 
     # Commit positive observations first. No version reconciliation runs during this pass.
     if coverage.status == ScanStatus.CANCELLED:
@@ -773,7 +782,7 @@ def scan_library(
         seen_rel_paths.add(disc.relative_path)
         res = _upsert_discovered_asset(
             db, library, cat_map, disc, force=force, coverage=coverage,
-            reconcile_versions=False, warnings=warnings,
+            reconcile_versions=False, warnings=warnings, scan_assets=scan_assets,
         )
         if res == "added":
             added += 1
@@ -1074,6 +1083,61 @@ def _reindex_photo_folder(db: Session, library: Library, asset: Asset) -> dict[s
     return {"status": "completed" if asset.relative_path in observed else asset.availability_status}
 
 
+def _compare_relocation_samples(library: Library, new_reader, existing_assets, observed: dict) -> tuple[int, list[str]]:
+    """Compare a bounded sample from both readable roots without relying on mount timestamps."""
+    from app.services.folder_delivery import BundleError, file_revision, readonly_source_opener, regular_file_revision
+    from app.services.schema import CatalogSchemaError
+
+    try:
+        old_reader = library_reader(library.id, library.root_path)
+        if not old_reader.configured_root.is_dir():
+            return 0, []
+    except (OSError, PathSecurityError, CatalogSchemaError):
+        return 0, []
+
+    paths = sorted({
+        path
+        for asset in existing_assets if not asset.is_demo and asset.availability_status != "missing"
+        for path in [asset.relative_path, *(version.relative_path for version in asset.versions)]
+        if asset.relative_path in observed
+    })
+    checked = 0
+    changed: list[str] = []
+
+    def digest(path: Path, revision: tuple[int, ...]) -> bytes:
+        with open(path, "rb", opener=readonly_source_opener) as handle:
+            if file_revision(os.fstat(handle.fileno())) != revision:
+                raise OSError("File changed before relocation sampling")
+            checksum = hashlib.file_digest(handle, "sha256").digest()
+            if file_revision(os.fstat(handle.fileno())) != revision:
+                raise OSError("File changed during relocation sampling")
+            return checksum
+
+    for relative in paths:
+        if checked >= 24:
+            break
+        try:
+            old_path, new_path = old_reader.resolve_path(relative), new_reader.resolve_path(relative)
+            old_rev, new_rev = regular_file_revision(old_path), regular_file_revision(new_path)
+        except (FileNotFoundError, BundleError):
+            continue  # The coverage and version inventory already account for absent paths.
+        except (OSError, PathSecurityError):
+            changed.append(relative)
+            continue
+        if old_rev[2] != new_rev[2]:
+            changed.append(relative)
+        elif old_rev[2] <= 8 * 1024**2:
+            try:
+                if digest(old_path, old_rev) != digest(new_path, new_rev):
+                    changed.append(relative)
+            except OSError:
+                changed.append(relative)
+        else:
+            continue
+        checked += 1
+    return checked, changed
+
+
 def _inspect_relocation(db: Session, library: Library, new_root_path: str):
     """Verify a proposed new library root path and reconcile against existing relative paths."""
     reader = library_reader(library.id, new_root_path)
@@ -1092,7 +1156,9 @@ def _inspect_relocation(db: Session, library: Library, new_root_path: str):
             "new_count": 0,
         }, set(), ScanCoverage(ScanStatus.OFFLINE)
 
-    existing_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
+    existing_assets = db.scalars(
+        select(Asset).where(Asset.library_id == library.id).options(selectinload(Asset.versions)),
+    ).all()
     if access.entry_count == 0 and any(not a.is_demo and a.availability_status != "missing" for a in existing_assets):
         return {
             "accessible": False,
@@ -1137,6 +1203,7 @@ def _inspect_relocation(db: Session, library: Library, new_root_path: str):
             # The file is still present even if the handler now classifies its parent as a package.
             observed[path] = None
     matched = len(observed.keys() & existing_rels)
+    sampled, changed = _compare_relocation_samples(library, reader, existing_assets, observed) if coverage.can_reconcile else (0, [])
 
     return ({
         "accessible": True,
@@ -1152,6 +1219,8 @@ def _inspect_relocation(db: Session, library: Library, new_root_path: str):
         "new_count": len(observed.keys() - existing_rels),
         "missing_samples": missing[:25],
         "new_samples": sorted(observed.keys() - existing_rels)[:25],
+        "compared_files": sampled,
+        "changed_samples": changed[:25],
         "coverage": asdict(coverage),
     }, observed, coverage)
 
@@ -1181,6 +1250,8 @@ def apply_library_relocation(
         raise ValueError(f"New path is not accessible: {preview.get('error')}")
     if not coverage.can_reconcile or preview["unknown_count"]:
         raise ValueError("Relocation requires complete coverage of existing assets.")
+    if preview["changed_samples"]:
+        raise ValueError("Relocation sample contains changed files. Verify the target root before switching.")
 
     old_root = library.root_path
     old_unc = library.unc_path

@@ -619,6 +619,54 @@ a:focus-visible {
   gap: 8px;
 }
 
+.library-toolbar {
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.library-view-menu {
+  position: relative;
+}
+
+.library-view-menu > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.library-view-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.library-view-options {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(300px, calc(100vw - 32px));
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 12px 24px #0006;
+}
+
+.library-connection-details {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.library-connection-details summary {
+  cursor: pointer;
+  margin-bottom: 6px;
+}
+
+.narrow-asset-heading {
+  display: none;
+}
+
 /* ---- Asset Grid & Cards ---- */
 .asset-grid {
   display: grid;
@@ -1400,6 +1448,32 @@ a:focus-visible {
 @media (max-width: 980px) {
   .detail-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .narrow-asset-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .narrow-asset-heading h1 {
+    margin: 0;
+    font-size: 21px;
+    line-height: 1.25;
+  }
+  .wide-asset-heading {
+    display: none;
+  }
+  .library-view-options {
+    right: auto;
+    left: 0;
+  }
+  .shelf-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    white-space: nowrap;
   }
   .collections-layout {
     grid-template-columns: minmax(0, 1fr);

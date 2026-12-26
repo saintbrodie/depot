@@ -585,6 +585,12 @@ export const AssetDetailPage: React.FC = () => {
         </Link>
       </div>
 
+      <div className="narrow-asset-heading">
+        <h1>{asset.title}</h1>
+        {(!photo || !asset.photo_group) && (asset.download_url || asset.versions.some((version) => version.download_url)) && (
+          <a className="btn btn-sm" href="#asset-downloads"><Download size={14} /> Downloads</a>
+        )}
+      </div>
       <div className="detail-grid">
         {/* Left: Media Gallery */}
         <div style={{ minWidth: 0 }}>
@@ -830,7 +836,7 @@ export const AssetDetailPage: React.FC = () => {
                     disabled={deliveryBusy}
                     onClick={() => handlePlanAndDeliver('directory_release')}
                   >
-                    <Download size={13} /> Download Verified Local Release
+                    <Download size={13} /> Download verified folder
                   </button>
                 </div>
                 {deliveryPlan && (
@@ -1153,7 +1159,7 @@ export const AssetDetailPage: React.FC = () => {
               </span>
             </div>
 
-            <h1 style={{ margin: '6px 0 4px', fontSize: 22, lineHeight: 1.25 }}>{asset.title}</h1>
+            <h1 className="wide-asset-heading" style={{ margin: '6px 0 4px', fontSize: 22, lineHeight: 1.25 }}>{asset.title}</h1>
             <div style={{ color: 'var(--text-secondary)', fontSize: 13, marginBottom: 14, overflowWrap: 'anywhere' }}>
               {asset.publisher ? `By ${asset.publisher}` : asset.original_name}
             </div>
@@ -1168,10 +1174,13 @@ export const AssetDetailPage: React.FC = () => {
             )}
 
             {asset.ue_versions.length > 0 && (
-              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 16 }}>
-                {asset.ue_versions.map((v) => (
-                  <span key={v} className="ue-pill">UE {v}</span>
-                ))}
+              <div style={{ marginBottom: 16 }}>
+                <div className="text-muted" style={{ fontSize: 12, marginBottom: 4 }}>Unreal compatibility hints</div>
+                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                  {asset.ue_versions.map((v) => (
+                    <span key={v} className="ue-pill">UE {v}</span>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -1223,7 +1232,7 @@ export const AssetDetailPage: React.FC = () => {
 
             {/* Downloads */}
             {(!photo || !asset.photo_group) && <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }}>
-              <h2 style={sectionHeadingStyle}>Downloads</h2>
+              <h2 id="asset-downloads" style={sectionHeadingStyle}>Downloads</h2>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {asset.component_bundle_url && (
                   <a href={asset.component_bundle_url} className="btn">

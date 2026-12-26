@@ -74,6 +74,7 @@ class AgentContextRequest(BaseModel):
     tags: list[str] = Field(default_factory=list, max_length=20)
     availability: str | None = None
     mode: Literal["keyword", "semantic", "hybrid"] = "hybrid"
+    include_unreviewed: bool = False
     result_mode: Literal["combined", "packs", "files"] = "combined"
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
     max_bytes: int = Field(default=DEFAULT_MAX_BYTES, ge=MIN_MAX_BYTES, le=MAX_MAX_BYTES)
@@ -115,6 +116,7 @@ def search_context_endpoint(
             tags=body.tags,
             availability=body.availability,
             mode=body.mode,
+            include_unreviewed=body.include_unreviewed,
             result_mode=body.result_mode,
             limit=body.limit,
             max_bytes=body.max_bytes,
@@ -228,6 +230,7 @@ def list_assets(
     group_photos: bool = Query(default=False),
     include_components: bool = Query(default=False),
     mode: Literal["keyword", "semantic", "hybrid"] = Query(default="keyword"),
+    include_unreviewed: bool = Query(default=False),
     result_mode: Literal["combined", "packs", "files"] = Query(default="combined"),
     cursor: str | None = Query(default=None, max_length=512),
     user: User = Depends(require_search),
@@ -274,6 +277,7 @@ def list_assets(
             previews_allowed=token_allows(request, Operation.PREVIEW),
             group_photos=group_photos,
             mode=mode,
+            include_unreviewed=include_unreviewed,
             result_mode=result_mode,
             cursor=cursor,
         )

@@ -13,7 +13,7 @@ from pathlib import PurePosixPath
 from typing import Any, Protocol
 
 from sqlalchemy import and_, asc, case, column, desc, exists, func, literal_column, or_, select, table, text, true
-from sqlalchemy.orm import Session, aliased, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, load_only, selectinload
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
 from app.models.catalog import (
@@ -326,6 +326,21 @@ def sync_asset_fts(
     if asset is None:
         return
 
+    if not is_new:
+        from app.models.ai import CatalogVector
+
+        active_text = list(db.scalars(select(CatalogVector).where(
+            CatalogVector.asset_id == asset_id, CatalogVector.modality == "text", CatalogVector.is_active.is_(True),
+        )))
+        if active_text:
+            from app.services.inference import build_safe_text_input
+
+            db.flush()
+            current_revision = build_safe_text_input(db, asset)[1]
+            for vector in active_text:
+                if vector.input_revision != current_revision:
+                    vector.is_active = False
+
     if cat_name is None:
         cat_name = ""
         if asset.category_id:
@@ -373,6 +388,7 @@ def sync_asset_fts(
         str(media.get("title") or ""),
         str(media.get("text_excerpt") or "")[:1000],
         str((tech.get("local_product_evidence") or {}).get("local_product_id") or ""),
+        str((tech.get("platform") or {}).get("engine_version") or ""),
     ]
 
     use_rowid = False
@@ -559,6 +575,7 @@ def search_assets(
     previews_allowed: bool = True,
     group_photos: bool = False,
     mode: str = "keyword",
+    include_unreviewed: bool = False,
     result_mode: str = "combined",
     cursor: str | None = None,
     offset_override: int | None = None,
@@ -593,6 +610,7 @@ def search_assets(
         "favorites_user_id": favorites_user_id,
         "group_photos": group_photos,
         "mode": mode,
+        "include_unreviewed": include_unreviewed,
     })
     effective_offset = (page - 1) * page_size
     if cursor:
@@ -766,30 +784,15 @@ def search_assets(
                     if aid not in keyword_ranked:
                         keyword_ranked.insert(0, aid)
 
-        # Opt-in retrieval-only observations (strictly off by default per library policy)
-        from app.models.ai import AiLibraryPolicy, AiObservation
+        from app.models.ai import AiLibraryPolicy
         from app.services.retrieval import (
             find_active_host_for_op,
             reciprocal_rank_fusion,
             search_compatible_vectors,
             search_unreviewed_observations,
         )
-        has_unreviewed_obs = (
-            db.scalar(
-                select(AiObservation.id)
-                .join(Asset, Asset.id == AiObservation.asset_id)
-                .join(AiLibraryPolicy, AiLibraryPolicy.library_id == Asset.library_id)
-                .where(
-                    AiObservation.status == "active",
-                    AiLibraryPolicy.allow_inference.is_(True),
-                    AiLibraryPolicy.allow_unreviewed_retrieval.is_(True),
-                )
-                .limit(1)
-            )
-            is not None
-        )
         eligible_ids: set[str] | None = None
-        if has_unreviewed_obs:
+        if include_unreviewed:
             eligible_ids = set(db.scalars(eligible).all())
             obs_hits = search_unreviewed_observations(db, q, eligible_ids)
             if obs_hits:
@@ -864,12 +867,16 @@ def search_assets(
                     fallback_reason = "embedding_provider_unavailable"
         stmt = stmt.where(Asset.id.in_(rank_map))
 
-    has_pack_graph = db.scalar(
+    visible_group_query = (
         select(CatalogMembership.parent_item_id)
         .join(CatalogItem, CatalogItem.id == CatalogMembership.parent_item_id)
         .where(CatalogMembership.state == "active", CatalogItem.asset_id.is_not(None))
-        .limit(1)
-    ) is not None
+    )
+    if library_id:
+        visible_group_query = visible_group_query.where(CatalogItem.library_id == library_id)
+    if viewer_id:
+        visible_group_query = visible_group_query.where(library_access(CatalogItem.library_id, viewer_id))
+    has_pack_graph = db.scalar(visible_group_query.limit(1)) is not None
     needs_mode_projection = has_pack_graph or requested_result_mode in ("packs", "files")
     if membership is not None and not needs_mode_projection:
         items, group_ids, matches, total = _grouped_page(db, stmt, membership, sort, rank_map, effective_offset, page_size)
@@ -1032,11 +1039,19 @@ def _execute_product_aware_search(
     policy_hash: str,
 ) -> dict[str, Any]:
     """Authorized product/pack collapse, sidecar suppression, and combined|packs|files projection."""
-    eager = _asset_summary_eager_options()
     q_clean = (q or "").strip().casefold()
 
-    # Load all authorized candidate assets matching the query/filters
-    matched_assets = list(db.scalars(stmt.options(*eager)).all())
+    # Rank only the columns needed for the projection. Hydrate cards after paging.
+    projection = [
+        load_only(
+            Asset.id, Asset.title, Asset.original_name, Asset.relative_path, Asset.total_size_bytes,
+            Asset.indexed_at, Asset.source_mtime, Asset.view_count, Asset.download_count, Asset.package_format,
+        ),
+        joinedload(Asset.library).load_only(Library.library_type),
+    ]
+    if requested_result_mode == "files":
+        projection.append(selectinload(Asset.versions).load_only(AssetVersion.package_format))
+    matched_assets = list(db.scalars(stmt.options(*projection)).all())
     matched_by_id = {a.id: a for a in matched_assets}
 
     # Build authorized pack membership map across active memberships
@@ -1053,6 +1068,10 @@ def _execute_product_aware_search(
             CatalogMembership.state == "active",
             CatalogOccurrence.member_key == "",
             CatalogItem.asset_id.is_not(None),
+            or_(
+                CatalogItem.asset_id.in_(matched_by_id),
+                CatalogOccurrence.container_asset_id.in_(matched_by_id),
+            ),
         )
     ).all()
 
@@ -1074,7 +1093,7 @@ def _execute_product_aware_search(
     }
     visible_parents: dict[str, Asset] = {}
     if candidate_parent_ids:
-        p_stmt = select(Asset).options(*eager).where(Asset.id.in_(candidate_parent_ids))
+        p_stmt = select(Asset).options(*projection).where(Asset.id.in_(candidate_parent_ids))
         if viewer_id is not None:
             p_stmt = p_stmt.where(asset_access(viewer_id, Operation.SEARCH))
         if library_id:
@@ -1097,19 +1116,6 @@ def _execute_product_aware_search(
         for aid, iid, ckind, pkind in item_rows
         if aid
     }
-
-    # Load association status for product sources
-    item_ids_for_sources = [info[0] for info in item_info_by_asset.values()]
-    assoc_by_item: dict[str, str] = {}
-    if item_ids_for_sources:
-        for sid_item, astate in db.execute(
-            select(CatalogProductSource.item_id, CatalogProductSource.association_state)
-            .where(CatalogProductSource.item_id.in_(item_ids_for_sources))
-        ).all():
-            # Prefer verified_local / confirmed over suggested
-            prev = assoc_by_item.get(sid_item)
-            if prev not in ("verified_local", "confirmed"):
-                assoc_by_item[sid_item] = astate
 
     def _is_pack(asset: Asset) -> bool:
         _, _, pkind = item_info_by_asset.get(asset.id, (asset.id, "unknown", "standalone"))
@@ -1255,6 +1261,20 @@ def _execute_product_aware_search(
         ordered = visible
     total = len(ordered)
     page_items = ordered[effective_offset : effective_offset + page_size]
+    if page_items:
+        # The identity map fills the omitted columns and relationships on the same objects.
+        db.scalars(select(Asset).where(Asset.id.in_([a.id for a in page_items])).options(
+            *_asset_summary_eager_options()
+        )).all()
+    item_ids_for_sources = [item_info_by_asset[a.id][0] for a in page_items if a.id in item_info_by_asset]
+    assoc_by_item: dict[str, str] = {}
+    if item_ids_for_sources:
+        for sid_item, astate in db.execute(
+            select(CatalogProductSource.item_id, CatalogProductSource.association_state)
+            .where(CatalogProductSource.item_id.in_(item_ids_for_sources))
+        ):
+            if assoc_by_item.get(sid_item) not in ("verified_local", "confirmed"):
+                assoc_by_item[sid_item] = astate
 
     # Build authorized per-item metadata (parent_context, matched_member_count, matching_members)
     result_meta: dict[str, dict[str, Any]] = {}

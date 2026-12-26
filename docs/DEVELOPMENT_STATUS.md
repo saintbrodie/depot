@@ -1,5 +1,7 @@
 # Depot development status
 
+The [corrective action ledger](POST_CONSOLIDATION_LEDGER.md) records current verification and pilot gates for the universal catalog branch. The milestone results below describe earlier revisions.
+
 **M0–M11 are verified across Windows, Linux, macOS Apple Silicon, and Docker CI** (GitHub Actions run [`51521691099`](https://github.com/saintbrodie/depot/actions/runs/51521691099) on `3c999c5`: **132 passed, 0 failed, 0 skipped** on all 3 OS runners + full `Docker Build & Container Smoke Test` passing). Idempotent install scripts are provided for Windows (`scripts/install.ps1`), Linux Docker (`scripts/install-docker.sh`), and Native Linux/macOS (`scripts/install.sh`). SQLite head is `0008_catalog_performance`. **M9.3** full real-library subset review, live external **MisoMaker** client verification, and live multi-host model quality trials remain explicitly **unverified**. Read [Cross-Platform Deployment](CROSS_PLATFORM_DEPLOYMENT.md), [M9 Release Evidence](RELEASE_EVIDENCE.md), [the implementation plan](IMPLEMENTATION_PLAN.md), [contracts](ARCHITECTURE_CONTRACTS.md), [migration strategy](MIGRATION_STRATEGY.md), [coverage matrix](CAPABILITY_MATRIX.md) and [acceptance tests](MILESTONES.md) for the full scope.
 
 ## Observations at handover

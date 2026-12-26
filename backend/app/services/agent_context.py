@@ -15,7 +15,9 @@ from sqlalchemy.orm import Session
 
 from app.core.path_guard import normalize_relative_path
 from app.models.asset import Asset
-from app.models.catalog import CatalogApplication, CatalogItem, CatalogRelationship
+from app.models.catalog import (
+    CatalogApplication, CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship,
+)
 from app.models.user import User
 from app.services.catalog_access import (
     Operation,
@@ -70,6 +72,8 @@ def decode_cursor(
     offset = data.get("offset")
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValueError("Invalid cursor")
+    if expected_sig is not None and ("s" not in data or "g" not in data):
+        raise ValueError("restart_required: cursor is missing its permission and generation binding")
     if "g" in data and expected_gen is not None and int(data["g"]) != int(expected_gen):
         raise ValueError("restart_required: catalog generation changed since cursor was issued")
     if "s" in data and expected_sig is not None and str(data["s"]) != str(expected_sig):
@@ -90,18 +94,45 @@ def _cursor_sig(
     tags: list[str] | None,
     availability: str | None,
     mode: str,
+    include_unreviewed: bool,
     result_mode: str,
+    rights: str,
 ) -> str:
     raw = json.dumps(
         [
             viewer_id, q or "", library_id or "", category or "", kind or "",
             application or "", package_format or "", folder or "",
-            sorted(tags or []), availability or "", mode, result_mode,
+            sorted(tags or []), availability or "", mode, include_unreviewed, result_mode, rights,
         ],
         separators=(",", ":"),
         ensure_ascii=False,
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _context_rights_revision(
+    db: Session, user_id: str, library_id: str | None, operations: frozenset[str],
+) -> str:
+    digest = hashlib.sha256(json.dumps(sorted(operations)).encode("utf-8"))
+    grants = select(CatalogLibraryGrant.library_id, CatalogLibraryGrant.operation).where(
+        CatalogLibraryGrant.user_id == user_id,
+    ).order_by(CatalogLibraryGrant.library_id, CatalogLibraryGrant.operation)
+    policies = select(CatalogLibraryPolicy.library_id, CatalogLibraryPolicy.revision).order_by(CatalogLibraryPolicy.library_id)
+    overrides = select(
+        CatalogOccurrence.id, CatalogOccurrence.allowed_operations_json,
+        CatalogOccurrence.license_status, CatalogOccurrence.policy_revision,
+    ).join(Asset, Asset.id == CatalogOccurrence.container_asset_id).where(
+        or_(CatalogOccurrence.allowed_operations_json.is_not(None), CatalogOccurrence.license_status == "restricted"),
+    ).order_by(CatalogOccurrence.id)
+    if library_id:
+        grants = grants.where(CatalogLibraryGrant.library_id == library_id)
+        policies = policies.where(CatalogLibraryPolicy.library_id == library_id)
+        overrides = overrides.where(Asset.library_id == library_id)
+    for query in (grants, policies, overrides):
+        for row in db.execute(query):
+            digest.update(json.dumps(tuple(row), separators=(",", ":")).encode("utf-8"))
+            digest.update(b"\0")
+    return digest.hexdigest()[:16]
 
 
 def _clean_text(value: Any, max_len: int) -> str:
@@ -130,7 +161,7 @@ def _compact_technical(asset: Asset) -> dict[str, Any]:
     for key in (
         "width",
         "height",
-        "duration_sec",
+        "duration_seconds",
         "video_codec",
         "audio_codec",
         "map_role",
@@ -138,7 +169,7 @@ def _compact_technical(asset: Asset) -> dict[str, Any]:
         "page_count",
         "status",
     ):
-        val = media.get(key)
+        val = media.get(key, media.get("duration_sec") if key == "duration_seconds" else None)
         if val is not None and val != "":
             out[key] = _clean_text(val, 64) if isinstance(val, str) else val
     return out
@@ -212,7 +243,7 @@ def _build_candidate(
     else:
         evidence = {
             "source": "catalog_metadata",
-            "verified": True,
+            "verified": False,
             "confidence": None,
             "label": "Catalog metadata",
         }
@@ -336,6 +367,7 @@ def build_agent_context(
     tags: list[str] | None = None,
     availability: str | None = None,
     mode: str = "hybrid",
+    include_unreviewed: bool = False,
     result_mode: str = "combined",
     limit: int = DEFAULT_LIMIT,
     max_bytes: int = DEFAULT_MAX_BYTES,
@@ -369,7 +401,9 @@ def build_agent_context(
         tags=clean_tags,
         availability=availability,
         mode=requested_mode,
+        include_unreviewed=include_unreviewed,
         result_mode=requested_result_mode,
+        rights=_context_rights_revision(db, user.id, library_id, allowed_ops),
     )
 
     # Accept both bound v1 cursors and v2 bound keyset cursors; reject stale/mismatched cursors with restart_required
@@ -403,6 +437,7 @@ def build_agent_context(
             previews_allowed=(Operation.PREVIEW in allowed_ops),
             group_photos=True,
             mode=requested_mode,
+            include_unreviewed=include_unreviewed,
             result_mode=requested_result_mode,
             cursor=bound_cursor,
             offset_override=offset if bound_cursor is None else None,
@@ -542,6 +577,12 @@ def build_agent_context(
     envelope["truncation_reason"] = truncation_reason
     envelope["next_cursor"] = encode_cursor(offset + len(accepted), gen=cursor_gen, sig=sig) if has_more else None
     envelope["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+    # When the first REST page is also the last, stdio may still need to trim it.
+    # Other pages already carry their binding in the input or output cursor.
+    if accepted and not has_more and not cursor:
+        bound = {**envelope, "cursor_binding": sig}
+        if _serialized_size(bound) + 16 <= clamped_budget:
+            envelope = bound
 
     # Attach compact folder/pack context rollups when they fit cleanly inside the byte budget.
     if clamped_budget >= 2000 and result["items"]:

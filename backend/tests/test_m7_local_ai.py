@@ -259,6 +259,9 @@ def test_m72_incremental_embeddings_title_edit_revisions_outage_and_keyword_fall
     # Title-only edit triggers text_embed ONLY — zero vision work!
     assert client.patch(f"/api/assets/{apple_id}", json={"title": "Crimson Apple"}).status_code == 200
     with factory() as db:
+        assert db.scalar(select(CatalogVector.id).where(
+            CatalogVector.asset_id == apple_id, CatalogVector.modality == "text", CatalogVector.is_active.is_(True),
+        )) is None
         enq = enqueue_inference_for_library(db, lib_id, host_id=host["id"])
         assert enq["enqueued"] == 1
         dispatch_host_jobs(db, host["id"])
@@ -525,13 +528,15 @@ def test_m76_messy_share_observations_injection_defense_and_opt_in_retrieval(app
 
     # Opt-in retrieval policy: surfaces labeled unreviewed evidence!
     assert client.patch(f"/api/ai/libraries/{lib_id}/policy", json={"allow_unreviewed_retrieval": True}).status_code == 200
-    found = client.get("/api/assets", params={"q": "distressed"}).json()
+    assert client.get("/api/assets", params={"q": "distressed"}).json()["total"] == 0
+    search_opt_in = {"q": "distressed", "include_unreviewed": True}
+    found = client.get("/api/assets", params=search_opt_in).json()
     assert found["total"] == 1
     assert found["items"][0]["retrieval_evidence"]["source"] == "unreviewed_local_observation"
 
     # Disabling opt-in immediately hides unreviewed observation from retrieval.
     assert client.patch(f"/api/ai/libraries/{lib_id}/policy", json={"allow_unreviewed_retrieval": False}).status_code == 200
-    assert client.get("/api/assets", params={"q": "distressed"}).json()["total"] == 0
+    assert client.get("/api/assets", params=search_opt_in).json()["total"] == 0
 
 
 def test_m77_natural_language_similarity_and_exact_duplicate_hashing(app_client, tmp_path):

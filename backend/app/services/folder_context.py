@@ -49,6 +49,10 @@ def build_folder_browser(
         conds.append(asset_access(viewer_id, Operation.SEARCH))
     if library_id:
         conds.append(Asset.library_id == library_id)
+    if current and not include_tree:
+        from app.services.search import _folder_prefix_filter
+
+        conds.append(_folder_prefix_filter(current))
 
     rows = db.execute(
         select(
