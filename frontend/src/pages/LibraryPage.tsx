@@ -578,11 +578,12 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     return () => window.removeEventListener('depot:catalog-updated', onCatalogUpdated);
   }, [loadAssets]);
 
+  const selectableItems = items.filter((asset) => !asset.virtual_item);
   const toggleSelect = (id: string, shiftKey = false) => {
     setSelected((prev) => {
       const next = new Set(prev);
       if (shiftKey && lastSelectedIdRef.current) {
-        const ids = items.map((a) => a.id);
+        const ids = selectableItems.map((a) => a.id);
         const start = ids.indexOf(lastSelectedIdRef.current);
         const end = ids.indexOf(id);
         if (start !== -1 && end !== -1) {
@@ -635,8 +636,10 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
 
   const toggleFavorite = async (id: string) => {
     try {
-      const group = items.find((asset) => asset.id === id)?.photo_group;
-      const endpoint = group ? `/api/photos/${group.id}/favorite` : `/api/favorites/${id}`;
+      const asset = items.find((entry) => entry.id === id);
+      const group = asset?.photo_group;
+      const endpoint = group ? `/api/photos/${group.id}/favorite`
+        : asset?.virtual_item ? `/api/items/${id}/favorite` : `/api/favorites/${id}`;
       const res = await api<{ is_favorite: boolean }>(endpoint, { method: 'POST' });
       setItems((prev) => prev.map((asset) => {
         if (asset.id !== id) return asset;
@@ -1436,16 +1439,16 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
               );
             })()}
 
-            {!isGuest && items.length > 0 && (
+            {!isGuest && selectableItems.length > 0 && (
               <button
                 type="button"
                 className="btn btn-sm"
                 onClick={() => {
-                  if (selected.size === items.length) setSelected(new Set());
-                  else setSelected(new Set(items.map((a) => a.id)));
+                  if (selected.size === selectableItems.length) setSelected(new Set());
+                  else setSelected(new Set(selectableItems.map((a) => a.id)));
                 }}
               >
-                {selected.size === items.length ? 'Deselect page' : 'Select page'}
+                {selected.size === selectableItems.length ? 'Deselect page' : 'Select page'}
               </button>
             )}
 
@@ -1748,11 +1751,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                           key={a.id}
                           asset={a}
                           selected={!isGuest && selected.has(a.id)}
-                          showSelect={!isGuest}
+                          showSelect={!isGuest && !a.virtual_item}
                           backdrop={cardBackdrop}
                           isPlayingAudio={playingAudioId === a.id}
                           onToggleAudio={toggleInlineAudio}
-                          onToggleSelect={isGuest ? undefined : toggleSelect}
+                          onToggleSelect={isGuest || a.virtual_item ? undefined : toggleSelect}
                           onToggleFavorite={isGuest ? undefined : toggleFavorite}
                           onCopyPath={copyPath}
                         />
@@ -1847,12 +1850,12 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                     <tr key={a.id}>
                       {!isGuest && (
                         <td>
-                          <input
+                          {!a.virtual_item && <input
                             type="checkbox"
                             aria-label={`Select ${a.title}`}
                             checked={selected.has(a.id)}
                             onChange={(e) => toggleSelect(a.id, (e.nativeEvent as MouseEvent).shiftKey)}
-                          />
+                          />}
                         </td>
                       )}
                       <td>

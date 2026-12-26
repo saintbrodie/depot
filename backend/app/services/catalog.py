@@ -481,11 +481,20 @@ def undo_catalog_decision(
     )
 
 
-def sync_product_sources_from_links(db: Session, item_id: str, links: list[AssetLink]) -> None:
+def sync_product_sources_from_links(
+    db: Session, item_id: str, links: list[AssetLink], retired_ids: list[str],
+) -> None:
     """Synchronize AssetLink rows into catalog_product_sources without altering AssetLink IDs."""
     from app.services.enrichment import identify
 
     now = _iso_now()
+    if retired_ids:
+        for source in db.scalars(select(CatalogProductSource).where(
+            CatalogProductSource.item_id == item_id,
+            CatalogProductSource.asset_link_id.in_(retired_ids),
+            CatalogProductSource.association_state.in_(("suggested", "confirmed", "verified_local")),
+        )):
+            source.association_state = "stale"
     for lnk in links:
         source_id = str(uuid5(NAMESPACE_URL, f"depot:product-source:link:{lnk.id}"))
         identified = identify(lnk.normalized_url or lnk.url)
@@ -522,6 +531,8 @@ def sync_product_sources_from_links(db: Session, item_id: str, links: list[Asset
                 )
             )
         else:
+            if existing.association_state == "stale" and existing.review_decision_id is None:
+                existing.association_state = assoc_state
             # A repaired URL invalidates previous verification.
             if existing.canonical_url != canonical:
                 existing.canonical_url = canonical
@@ -587,6 +598,10 @@ def resolve_product_field(
             CatalogProductField.item_id == item_id,
             CatalogProductField.field_name == field_name,
             CatalogProductField.status == "active",
+            CatalogProductField.source_id.not_in(select(CatalogProductSource.source_id).where(
+                CatalogProductSource.item_id == item_id,
+                CatalogProductSource.association_state.in_(("stale", "unlinked", "rejected", "conflict")),
+            )),
         )
     ).all()
     eligible: list[CatalogProductField] = []

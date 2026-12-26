@@ -1019,7 +1019,8 @@ def _build_asset_from_directory(
         cat_slug = "complete-projects"
 
     ue_versions = sorted(ue_versions_set)
-    extra_fp = f"v={len(versions)}|l={len(links)}|p={len(previews)}|trunc={size_truncated}"
+    link_revision = hashlib.sha256("\0".join(sorted(link.normalized_url for link in links)).encode()).hexdigest()
+    extra_fp = f"v={len(versions)}|l={link_revision}|p={len(previews)}|trunc={size_truncated}"
     fp = _compute_fingerprint(rel_path, latest_mtime, total_size, extra_fp)
 
     return DiscoveredAsset(

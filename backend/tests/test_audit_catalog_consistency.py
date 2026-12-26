@@ -5,9 +5,9 @@ import json
 from PIL import Image
 from sqlalchemy import select
 
-from app.models import AssetVersion
+from app.models import Asset, AssetVersion
 from app.models.asset import AssetLink
-from app.models.catalog import CatalogGroup
+from app.models.catalog import CatalogOccurrence
 from test_audit_delivery_guards import login, scan_fixture
 from test_photography_handler import write_bayer_dng, write_jpeg
 
@@ -64,6 +64,7 @@ def test_f9_edit_wins_and_removed_manifest_value_retires(app_client, tmp_path):
     assert detail["original_publisher"] is None
     asset = client.get(f"/api/assets/{pack}").json()
     assert asset["description"] == detail["description"]
+    assert "manual_override_baseline" not in asset["technical_metadata"]
     assert asset["title"] == detail["title"] == "Editorial title"
     assert asset["slug"] == "editorial-title"
     assert asset["ue_versions"] == ["5.4"]
@@ -80,6 +81,32 @@ def test_f9_edit_wins_and_removed_manifest_value_retires(app_client, tmp_path):
     assert again["description"] == restored.json()["description"]
     assert again["provenance"]["description"]["provenance"] == "local_fact"
     assert client.get("/api/assets", params={"library_id": lib, "q": "replacement"}).json()["total"] == 1
+
+
+def test_f9_removed_local_shortcut_leaves_history_and_recovers_same_id(app_client):
+    client, factory, root = app_client
+    login(client)
+    lib, ids = scan_fixture(factory, root, "unreal")
+    shortcut, = root.rglob("Dragon IK Plugin _ Fab.url")
+    product_id = ids[shortcut.parent.relative_to(root).as_posix()]
+    original = shortcut.read_bytes()
+    asset_route = f"/api/assets/{product_id}"
+    item_route = f"/api/items/{product_id}"
+    link, = client.get(asset_route).json()["links"]
+    source, = client.get(item_route).json()["sources"]
+    shortcut.unlink()
+    scan_fixture(factory, root, "unreal", library_id=lib)
+    assert client.get(asset_route).json()["links"] == []
+    historical, = client.get(item_route).json()["sources"]
+    assert historical["source_id"] == source["source_id"]
+    assert historical["association_state"] == "stale"
+    linked = client.get("/api/assets", params={"library_id": lib, "has_link": True}).json()["items"]
+    assert product_id not in {item["id"] for item in linked}
+    shortcut.write_bytes(original)
+    scan_fixture(factory, root, "unreal", library_id=lib)
+    restored, = client.get(asset_route).json()["links"]
+    assert restored["id"] == link["id"]
+    assert client.get(item_route).json()["sources"][0]["association_state"] == source["association_state"]
 
 
 def test_f10_packs_and_saved_mode_survive_unrelated_photo_group(app_client, tmp_path):
@@ -118,22 +145,52 @@ def test_f7_f15_saved_sequence_cover_and_current_decision_survive_rescan(app_cli
         Image.new("RGB", (16, 16), (number * 20, 10, 20)).save(root / f"Glow_{number:04}.png")
     lib, _ = scan_fixture(factory, root)
     login(client)
-    with factory() as db:
-        item = db.scalar(select(CatalogGroup.item_id).where(CatalogGroup.library_id == lib))
+    params = {"q": "Glow", "library_id": lib, "result_mode": "packs"}
+    results = client.get("/api/assets", params=params).json()
+    assert results["total"] == 1
+    item = results["items"][0]["id"]
+    assert results["items"][0]["virtual_item"]
+    assert results["items"][0]["primary_preview_url"]
+    assert client.get("/api/assets", params={**params, "result_mode": "combined"}).json()["total"] == 1
+    files = client.get("/api/assets", params={**params, "result_mode": "files"}).json()
+    assert files["total"] == 8
+    assert all(not entry.get("virtual_item") for entry in files["items"])
     route = f"/api/items/{item}"
+    context = client.post("/api/search/context", json={
+        "query": "Glow", "library_id": lib, "result_mode": "packs", "mode": "keyword",
+    }).json()
+    assert context["total_matches"] == 1
+    candidate, = context["candidates"]
+    assert candidate["id"] == item and candidate["actions"]["detail_url"] == route
     detail = client.get(route).json()
     assert detail["gallery"]
     assert client.get(detail["gallery"][0]["url"]).status_code == 200
     col = client.post("/api/collections", json={"name": "Hero renders", "scope": "personal"}).json()["id"]
     assert client.post(f"/api/collections/{col}/assets", json={"asset_id": item}).status_code == 200
     assert client.post(f"{route}/favorite").json()["is_favorite"]
+    assert [row["id"] for row in client.get("/api/assets", params={
+        **params, "favorites_only": True,
+    }).json()["items"]] == [item]
+    saved = client.post("/api/smart-collections", json={
+        "name": "Sequence query", "scope": "personal", "definition": params,
+    }).json()
+    assert [row["id"] for row in client.get(f"/api/smart-collections/{saved['id']}").json()["items"]] == [item]
     split = client.post(f"{route}/decisions", json={"action": "show_separately"}).json()["decision_id"]
     scan_fixture(factory, root, library_id=lib)
     assert client.get(route).json()["grouping"]["decision_id"] == split
     assert client.get(route).json()["contents"]["members"] == []
+    assert client.get("/api/assets", params=params).json()["total"] == 0
     assert client.get(f"/api/collections/{col}").json()["items"][0]["id"] == item
     assert client.get("/api/favorites").json()["items"][0]["id"] == item
     assert client.post(f"{route}/decisions/{split}/undo").status_code == 200
     assert client.post(f"{route}/decisions/{split}/undo").status_code == 404
     scan_fixture(factory, root, library_id=lib)
     assert len(client.get(route).json()["contents"]["members"]) == 8
+    with factory() as db:
+        frames = db.scalars(select(CatalogOccurrence).join(
+            Asset, Asset.id == CatalogOccurrence.container_asset_id,
+        ).where(Asset.library_id == lib))
+        for frame in frames:
+            frame.allowed_operations_json = "[]"
+        db.commit()
+    assert client.get("/api/assets", params=params).json()["total"] == 0

@@ -14,10 +14,12 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import (
     get_client_ip,
+    include_sequence_search_cards,
     require_admin,
     require_asset,
     require_non_guest,
     require_search,
+    serialize_sequence_cards,
     serialize_visible_assets,
     token_allows,
 )
@@ -38,7 +40,7 @@ from app.models.taxonomy import (
 )
 from app.models.universal import SmartCollection
 from app.models.user import User
-from app.services.catalog import build_product_detail, resolve_catalog_item, resolve_item_id_for_asset
+from app.services.catalog import resolve_catalog_item, resolve_item_id_for_asset
 from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.descriptors import slugify
 from app.services.photo_groups import photo_membership
@@ -207,29 +209,6 @@ def _require_collection_item(db: Session, target_id: str, user: User) -> tuple[C
     raise HTTPException(status_code=404, detail="Item not found")
 
 
-def _sequence_cards(db: Session, ids: list[str], user: User, request: Request) -> list[dict]:
-    cards = []
-    for item_id in ids:
-        detail = build_product_detail(
-            db, item_id, user, show_previews=token_allows(request, Operation.PREVIEW), show_download=False,
-        )
-        if detail is None:
-            continue
-        gallery = detail["gallery"]
-        cards.append({
-            "id": item_id, "item_id": item_id, "library_id": detail["library_id"],
-            "library_name": detail["library_name"], "library_health": "online",
-            "title": detail["title"], "original_name": detail["title"],
-            "package_format": detail["format"], "result_kind": "pack", "product_kind": "image_sequence",
-            "total_size_bytes": sum(member["size_bytes"] or 0 for member in detail["contents"]["members"]),
-            "is_favorite": detail["is_favorite"], "is_demo": False,
-            "primary_preview_url": gallery[0]["url"] if gallery else None, "has_video": False,
-            "tags": detail["tags"], "ue_versions": [], "version_count": 0, "link_count": 0,
-            "download_count": 0, "view_count": 0, "availability_status": detail["availability_status"],
-            "display_path": "",
-        })
-    return cards
-
 @router.get("/collections")
 def list_collections(user: User = Depends(require_search), db: Session = Depends(get_db)):
     stmt = select(Collection).order_by(Collection.scope, Collection.name)
@@ -334,7 +313,7 @@ def get_collection(
         CollectionAsset.collection_id == col.id,
         CollectionAsset.item_id.in_(_visible_sequence_ids(user.id)),
     )).all()
-    items.extend(_sequence_cards(db, list(sequence_ids), user, request))
+    items.extend(serialize_sequence_cards(db, list(sequence_ids), user, request))
     return {
         "id": col.id,
         "name": col.name,
@@ -451,7 +430,7 @@ def list_favorites(
     sequence_ids = db.scalars(select(Favorite.item_id).where(
         Favorite.user_id == user.id, Favorite.item_id.in_(_visible_sequence_ids(user.id)),
     )).all()
-    items.extend(_sequence_cards(db, list(sequence_ids), user, request))
+    items.extend(serialize_sequence_cards(db, list(sequence_ids), user, request))
     return {"items": items}
 
 
@@ -678,6 +657,7 @@ def _run_smart_query(db: Session, definition: dict, user: User, request: Request
         viewer_id=user.id,
         previews_allowed=token_allows(request, Operation.PREVIEW),
         group_photos=group_photos,
+        include_sequences=True,
         result_mode=definition.get("result_mode", "combined"),
     )
 
@@ -785,7 +765,7 @@ def get_smart_collection(
     items = serialize_visible_assets(db, res["items"], user, request, favorite_ids=favs)
     payload = _serialize_smart_collection(sc, int(res["total"]))
     payload.update({
-        "items": items,
+        "items": include_sequence_search_cards(db, res, items, user, request),
         "total": res["total"],
         "page": res["page"],
         "page_size": res["page_size"],

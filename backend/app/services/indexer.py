@@ -478,13 +478,18 @@ def _upsert_discovered_asset(
     if reconcile_versions and not is_new:
         _reconcile_versions(asset, seen_ver_paths, coverage)
 
-    # Sync links (never overwrite status of already-checked links; skip lazy SELECT on brand-new assets)
-    if disc.links:
-        existing_urls = set() if is_new else {lnk.normalized_url for lnk in asset.links}
-        added_links: list[AssetLink] = []
+    # A complete specialist observation can retire a local shortcut without losing its ID or review history.
+    if disc.links or library.library_type == "unreal" or disc.handler_id == "unreal":
+        existing_links = {} if is_new else {link.normalized_url: link for link in asset.links}
+        observed_urls = set()
+        active_links: list[AssetLink] = []
         for dl in disc.links:
-            if dl.normalized_url not in existing_urls:
-                new_lnk = AssetLink(
+            if dl.normalized_url in observed_urls:
+                continue
+            observed_urls.add(dl.normalized_url)
+            link = existing_links.get(dl.normalized_url)
+            if link is None:
+                link = AssetLink(
                     asset_id=asset.id,
                     url=dl.url,
                     normalized_url=dl.normalized_url,
@@ -494,13 +499,29 @@ def _upsert_discovered_asset(
                     status="broken" if dl.suspected_dead else "unchecked",
                     last_error="Shortcut title suggests listing is no longer found" if dl.suspected_dead else None,
                 )
-                db.add(new_lnk)
-                added_links.append(new_lnk)
-                existing_urls.add(dl.normalized_url)
-        if added_links:
+                db.add(link)
+                active_links.append(link)
+            elif link.status == "stale":
+                link.source_file = dl.source_file
+                link.title_hint = dl.title_hint
+                link.status = "broken" if dl.suspected_dead else "unchecked"
+                link.http_status = None
+                link.last_error = "Shortcut title suggests listing is no longer found" if dl.suspected_dead else None
+                link.last_checked_at = None
+                active_links.append(link)
+        retired_ids = []
+        if coverage is not None and coverage.can_reconcile and coverage.covers(disc.relative_path):
+            for normalized_url, link in existing_links.items():
+                if (
+                    normalized_url not in observed_urls and link.status != "stale"
+                    and (link.source_file or "").lower().endswith((".url", ".webloc"))
+                ):
+                    link.status = "stale"
+                    retired_ids.append(link.id)
+        if active_links or retired_ids:
             db.flush()
             item_id = resolve_item_id_for_asset(db, asset.id) or asset.id
-            sync_product_sources_from_links(db, item_id, added_links)
+            sync_product_sources_from_links(db, item_id, active_links, retired_ids)
 
     version_paths = [dv.relative_path for dv in disc.versions]
 

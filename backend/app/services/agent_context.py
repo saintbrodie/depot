@@ -19,6 +19,7 @@ from app.models.catalog import (
     CatalogApplication, CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship,
 )
 from app.models.user import User
+from app.services.catalog import build_product_detail
 from app.services.catalog_access import (
     Operation,
     asset_access,
@@ -28,7 +29,7 @@ from app.services.catalog_access import (
     visible_asset,
 )
 from app.services.folder_context import summarize_asset_folders
-from app.services.search import CursorMismatchError, search_assets
+from app.services.search import search_assets
 
 CONTEXT_SCHEMA_VERSION = "1"
 DEFAULT_LIMIT = 8
@@ -67,8 +68,10 @@ def decode_cursor(
         data = json.loads(base64.urlsafe_b64decode((raw + padding).encode("ascii")).decode("utf-8"))
     except Exception as exc:
         raise ValueError("Invalid cursor") from exc
-    if not isinstance(data, dict) or data.get("v") != CONTEXT_SCHEMA_VERSION:
+    if not isinstance(data, dict):
         raise ValueError("Invalid cursor")
+    if data.get("v") != CONTEXT_SCHEMA_VERSION:
+        raise ValueError("restart_required: cursor was not issued for this context format")
     offset = data.get("offset")
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValueError("Invalid cursor")
@@ -406,44 +409,31 @@ def build_agent_context(
         rights=_context_rights_revision(db, user.id, library_id, allowed_ops),
     )
 
-    # Accept both bound v1 cursors and v2 bound keyset cursors; reject stale/mismatched cursors with restart_required
-    offset = 0
-    bound_cursor: str | None = None
-    if cursor is not None and str(cursor).strip():
-        try:
-            offset = decode_cursor(cursor, expected_gen=current_gen, expected_sig=sig)
-        except ValueError as exc:
-            if str(exc).startswith("restart_required:"):
-                raise
-            bound_cursor = str(cursor).strip()
-
-    try:
-        result = search_assets(
-            db,
-            q=effective_q,
-            library_id=library_id or None,
-            category_slug=category or None,
-            tag_slugs=[t.strip() for t in (tags or []) if t and t.strip()] or None,
-            package_format=package_format or None,
-            kind=kind or None,
-            application=application or None,
-            folder=clean_folder,
-            availability=availability or None,
-            sort="relevance" if effective_q else "recent",
-            page=1,
-            page_size=clamped_limit,
-            include_facets=False,
-            viewer_id=user.id,
-            previews_allowed=(Operation.PREVIEW in allowed_ops),
-            group_photos=True,
-            mode=requested_mode,
-            include_unreviewed=include_unreviewed,
-            result_mode=requested_result_mode,
-            cursor=bound_cursor,
-            offset_override=offset if bound_cursor is None else None,
-        )
-    except CursorMismatchError as exc:
-        raise ValueError(f"restart_required: {exc}") from exc
+    offset = decode_cursor(cursor, expected_gen=current_gen, expected_sig=sig)
+    result = search_assets(
+        db,
+        q=effective_q,
+        library_id=library_id or None,
+        category_slug=category or None,
+        tag_slugs=clean_tags or None,
+        package_format=package_format or None,
+        kind=kind or None,
+        application=application or None,
+        folder=clean_folder,
+        availability=availability or None,
+        sort="relevance" if effective_q else "recent",
+        page=1,
+        page_size=clamped_limit,
+        include_facets=False,
+        viewer_id=user.id,
+        previews_allowed=(Operation.PREVIEW in allowed_ops),
+        group_photos=True,
+        mode=requested_mode,
+        include_unreviewed=include_unreviewed,
+        include_sequences=True,
+        result_mode=requested_result_mode,
+        offset_override=offset,
+    )
 
     total_matches = int(result["total"])
     search_mode_actual = result.get("search_mode_actual", "keyword")
@@ -498,6 +488,38 @@ def build_agent_context(
                 cand["matched_member_count"] = meta["matched_member_count"]
                 cand["matching_members"] = meta["matching_members"]
         raw_candidates.append(cand)
+
+    if result.get("sequence_ids"):
+        prefix = base_url.rstrip("/")
+        for item_id in result["sequence_ids"]:
+            detail = build_product_detail(
+                db, item_id, user, show_previews=Operation.PREVIEW in allowed_ops, show_download=False,
+            )
+            if detail is None:
+                continue
+            actions = {"detail_url": f"{prefix}/api/items/{item_id}"}
+            operations = [Operation.SEARCH.value]
+            if detail["gallery"]:
+                actions["preview_url"] = f"{prefix}{detail['gallery'][0]['url']}"
+                operations.append(Operation.PREVIEW.value)
+            raw_candidates.append({
+                "id": item_id,
+                "item_id": item_id,
+                "title": _clean_text(detail["title"], 140),
+                "source_ref": _clean_text(detail["library_name"], 64),
+                "library_id": detail["library_id"],
+                "kind": detail["kind"],
+                "format": detail["format"],
+                "category": "uncategorized",
+                "result_kind": "pack",
+                "product_kind": "image_sequence",
+                "availability_status": detail["availability_status"],
+                "evidence": {"source": "catalog_metadata", "verified": False, "label": "Catalog sequence"},
+                "allowed_operations": operations,
+                "actions": actions,
+            })
+        by_id = {candidate["id"]: candidate for candidate in raw_candidates}
+        raw_candidates = [by_id[item_id] for item_id in result["page_order"] if item_id in by_id]
 
     envelope: dict[str, Any] = {
         "schema_version": CONTEXT_SCHEMA_VERSION,

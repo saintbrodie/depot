@@ -62,6 +62,7 @@ export interface AssetSummary {
   item_id?: string;
   result_kind?: 'pack' | 'file';
   product_kind?: string;
+  virtual_item?: boolean;
   parent_context?: {
     item_id: string;
     asset_id: string | null;

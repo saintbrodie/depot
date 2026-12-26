@@ -1405,7 +1405,7 @@ def enrich_asset_sync(
     had_broken = False
 
     try:
-        links = list(asset.links)
+        links = [link for link in asset.links if link.status != "stale"]
         for link in links:
             url = link.normalized_url or link.url
             metadata: dict[str, Any] | None = None
@@ -1526,7 +1526,7 @@ def enrich_asset_sync(
         asset.enrichment_status = "blocked"
     elif had_broken:
         asset.enrichment_status = "broken"
-    elif not asset.links:
+    elif not any(link.status != "stale" for link in asset.links):
         asset.enrichment_status = "local_only"
     else:
         asset.enrichment_status = "failed"

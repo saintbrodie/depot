@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -28,7 +29,7 @@ from app.models.catalog import (
 )
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoFavorite, PhotoLink, PhotoTag
-from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Tag
+from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Favorite, Tag
 from app.services.catalog_access import (
     Operation, _library_case_sensitive_sql, asset_access, library_access, occurrence_access,
 )
@@ -36,6 +37,21 @@ from app.services.catalog_access import (
 
 class CursorMismatchError(ValueError):
     """Raised when a search cursor does not match the current filters, principal, policy, mode, or generation."""
+
+
+@dataclass(frozen=True)
+class _SequenceSearchHit:
+    id: str
+    library_id: str
+    title: str
+    package_format: str
+    relative_path: str
+    indexed_at: datetime | None
+    source_mtime: float | None
+    total_size_bytes: int
+    matched_frame_ids: tuple[str, ...]
+    view_count: int = 0
+    download_count: int = 0
 
 
 _FILENAME_EXT_RE = re.compile(r"^[\w .()/+@-]+\.[A-Za-z0-9]{2,8}$")
@@ -576,6 +592,7 @@ def search_assets(
     group_photos: bool = False,
     mode: str = "keyword",
     include_unreviewed: bool = False,
+    include_sequences: bool = False,
     result_mode: str = "combined",
     cursor: str | None = None,
     offset_override: int | None = None,
@@ -611,6 +628,7 @@ def search_assets(
         "group_photos": group_photos,
         "mode": mode,
         "include_unreviewed": include_unreviewed,
+        "include_sequences": include_sequences,
     })
     effective_offset = (page - 1) * page_size
     if cursor:
@@ -734,10 +752,10 @@ def search_assets(
         )
         conditions.append(has_visible_preview if has_preview else ~has_visible_preview)
     if has_link is True:
-        subq = select(AssetLink.asset_id)
+        subq = select(AssetLink.asset_id).where(AssetLink.status != "stale")
         conditions.append(Asset.id.in_(subq))
     elif has_link is False:
-        subq = select(AssetLink.asset_id)
+        subq = select(AssetLink.asset_id).where(AssetLink.status != "stale")
         conditions.append(~Asset.id.in_(subq))
 
     if conditions:
@@ -877,7 +895,21 @@ def search_assets(
     if viewer_id:
         visible_group_query = visible_group_query.where(library_access(CatalogItem.library_id, viewer_id))
     has_pack_graph = db.scalar(visible_group_query.limit(1)) is not None
-    needs_mode_projection = has_pack_graph or requested_result_mode in ("packs", "files")
+    sequence_hits = []
+    if (
+        include_sequences and requested_result_mode != "files"
+        and (intent != "file" or kind == "image_sequence")
+        and kind in (None, "image_sequence")
+        and not any((category_slug, subcategory, publisher, ue_version, application, has_link, has_preview is not None))
+        and availability in (None, "available")
+        and search_mode_actual != "semantic"
+    ):
+        sequence_hits = _search_sequences(
+            db, q=q, viewer_id=viewer_id, library_id=library_id, folder=folder,
+            folder_recursive=folder_recursive, package_format=package_format, collection_id=collection_id,
+            favorites_user_id=favorites_user_id, tag_slugs=tag_slugs, min_size=min_size, max_size=max_size,
+        )
+    needs_mode_projection = has_pack_graph or bool(sequence_hits) or requested_result_mode in ("packs", "files")
     if membership is not None and not needs_mode_projection:
         items, group_ids, matches, total = _grouped_page(db, stmt, membership, sort, rank_map, effective_offset, page_size)
         return {
@@ -917,6 +949,7 @@ def search_assets(
             viewer_id=viewer_id,
             group_photos=group_photos,
             photo_membership_cte=membership if requested_result_mode == "combined" else None,
+            sequence_hits=sequence_hits,
             library_id=library_id,
             package_format=package_format,
             kind=kind,
@@ -1010,6 +1043,84 @@ def _is_incidental_sidecar(asset: Asset, member_roles: set[str]) -> bool:
     return False
 
 
+def _search_sequences(
+    db: Session, *, q: str | None, viewer_id: str | None, library_id: str | None,
+    folder: str | None, folder_recursive: bool, package_format: str | None,
+    collection_id: str | None, favorites_user_id: str | None, tag_slugs: list[str] | None,
+    min_size: int | None, max_size: int | None,
+) -> list[_SequenceSearchHit]:
+    stmt = (
+        select(
+            CatalogGroup.item_id, CatalogGroup.library_id, CatalogGroup.boundary_key,
+            CatalogProduct.title_override, CatalogItem.format,
+            Asset.id.label("frame_id"), Asset.indexed_at, Asset.source_mtime,
+            func.coalesce(CatalogOccurrence.observed_size_bytes, Asset.total_size_bytes).label("size"),
+        )
+        .join(CatalogItem, CatalogItem.id == CatalogGroup.item_id)
+        .join(CatalogProduct, CatalogProduct.item_id == CatalogGroup.item_id)
+        .join(CatalogMembership, CatalogMembership.parent_item_id == CatalogGroup.item_id)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+        .where(
+            CatalogGroup.group_kind == "sequence", CatalogItem.asset_id.is_(None),
+            CatalogMembership.state == "active", CatalogMembership.role == "frame",
+            CatalogOccurrence.state == "available", Asset.availability_status == "available",
+            Asset.library_id == CatalogGroup.library_id,
+        )
+    )
+    if viewer_id is not None:
+        stmt = stmt.where(asset_access(viewer_id), occurrence_access(CatalogOccurrence, Operation.SEARCH))
+    if library_id:
+        stmt = stmt.where(CatalogGroup.library_id == library_id)
+    if q and q.strip():
+        expression = _build_fts_match_expr(q)
+        if not expression:
+            return []
+        fts = table("items_fts", column("item_id"))
+        stmt = stmt.where(or_(
+            CatalogGroup.item_id == q.strip(),
+            CatalogGroup.item_id.in_(select(fts.c.item_id).where(literal_column("items_fts").match(expression))),
+        ))
+    if folder:
+        stmt = stmt.where(_folder_prefix_filter(folder, recursive=folder_recursive))
+    elif not folder_recursive:
+        stmt = stmt.where(func.instr(Asset.relative_path, "/") == 0)
+    if package_format:
+        stmt = stmt.where(CatalogItem.format == package_format)
+    if collection_id:
+        stmt = stmt.where(CatalogGroup.item_id.in_(select(CollectionAsset.item_id).where(
+            CollectionAsset.collection_id == collection_id,
+        )))
+    if favorites_user_id:
+        stmt = stmt.where(CatalogGroup.item_id.in_(select(Favorite.item_id).where(
+            Favorite.user_id == favorites_user_id,
+        )))
+    for slug in tag_slugs or []:
+        stmt = stmt.where(CatalogGroup.item_id.in_(select(AssetTag.item_id).join(Tag).where(Tag.slug == slug)))
+
+    frames = defaultdict(list)
+    for row in db.execute(stmt):
+        frames[row.item_id].append(row)
+    matches = []
+    for item_id, members in frames.items():
+        first = members[0]
+        size = sum(row.size or 0 for row in members)
+        if (min_size is not None and size < min_size) or (max_size is not None and size > max_size):
+            continue
+        matches.append(_SequenceSearchHit(
+            id=item_id,
+            title=first.title_override or PurePosixPath(first.boundary_key).name,
+            library_id=first.library_id,
+            package_format=first.format,
+            relative_path=first.boundary_key,
+            total_size_bytes=size,
+            indexed_at=max((row.indexed_at for row in members if row.indexed_at), default=None),
+            source_mtime=max((row.source_mtime for row in members if row.source_mtime), default=None),
+            matched_frame_ids=tuple(row.frame_id for row in members),
+        ))
+    return matches
+
+
 def _execute_product_aware_search(
     db: Session,
     *,
@@ -1025,6 +1136,7 @@ def _execute_product_aware_search(
     viewer_id: str | None,
     group_photos: bool,
     photo_membership_cte,
+    sequence_hits: list[_SequenceSearchHit],
     library_id: str | None,
     package_format: str | None,
     kind: str | None,
@@ -1215,7 +1327,7 @@ def _execute_product_aware_search(
                 emitted_assets.setdefault(aid, a)
 
     # Sort emitted assets deterministically with stable Asset.id tie-breaker
-    def _sort_key(a: Asset):
+    def _sort_key(a: Asset | _SequenceSearchHit):
         if sort == "relevance" and q_clean:
             return (eff_rank.get(a.id, 0.0), (a.title or "").casefold(), a.id)
         if sort == "name_asc":
@@ -1259,8 +1371,15 @@ def _execute_product_aware_search(
                 photo_ids[asset.id] = gid
             visible.append(asset)
         ordered = visible
-    total = len(ordered)
-    page_items = ordered[effective_offset : effective_offset + page_size]
+    if sequence_hits and requested_result_mode == "combined":
+        grouped_frames = {aid for sequence in sequence_hits for aid in sequence.matched_frame_ids}
+        ordered = [asset for asset in ordered if asset.id not in grouped_frames]
+    for sequence in sequence_hits:
+        eff_rank[sequence.id] = min((eff_rank.get(aid, 0.0) for aid in sequence.matched_frame_ids), default=0.0) - 0.1
+    projected = sorted([*ordered, *sequence_hits], key=_sort_key) if sequence_hits else ordered
+    total = len(projected)
+    page_rows = projected[effective_offset : effective_offset + page_size]
+    page_items = [row for row in page_rows if isinstance(row, Asset)]
     if page_items:
         # The identity map fills the omitted columns and relationships on the same objects.
         db.scalars(select(Asset).where(Asset.id.in_([a.id for a in page_items])).options(
@@ -1329,17 +1448,17 @@ def _execute_product_aware_search(
             "association_status": assoc_by_item.get(iid),
         }
 
-    has_more = (effective_offset + len(page_items)) < total
+    has_more = (effective_offset + len(page_rows)) < total
     next_cursor = (
         encode_search_cursor(
-            offset=effective_offset + len(page_items),
+            offset=effective_offset + len(page_rows),
             filters_hash=filters_hash,
             principal_id=viewer_id or "",
             policy_hash=policy_hash,
             result_mode=requested_result_mode,
             sort=sort,
             generation=generation,
-            last_id=page_items[-1].id if page_items else "",
+            last_id=page_rows[-1].id if page_rows else "",
         )
         if has_more
         else None
@@ -1347,6 +1466,8 @@ def _execute_product_aware_search(
 
     return {
         "items": page_items,
+        "sequence_ids": [row.id for row in page_rows if isinstance(row, _SequenceSearchHit)],
+        "page_order": [row.id for row in page_rows],
         "photo_group_ids": photo_ids,
         "photo_group_matches": photo_matches,
         "total": total,
@@ -1356,6 +1477,7 @@ def _execute_product_aware_search(
         "facets": _compute_facets(
             db, viewer_id, group_photos=group_photos, library_id=library_id,
             projected_ids=[asset.id for asset in ordered] if requested_result_mode in {"packs", "files"} else None,
+            sequences=sequence_hits,
         ) if include_facets else {},
         "search_mode_actual": search_mode_actual,
         "fallback_reason": fallback_reason,
@@ -1521,6 +1643,7 @@ def _ue_version_sort(pair: tuple[str, int]) -> tuple[int, int]:
 def _physical_facets(
     db: Session, visible, visible_library, library_id: str | None,
     group_photos: bool, projected_ids: list[str] | None,
+    sequences: list[_SequenceSearchHit],
 ) -> dict[str, Any]:
     """Read each visible physical facet row once and reuse its authorization for tags and applications."""
     stmt = (
@@ -1568,6 +1691,13 @@ def _physical_facets(
             versions.update(json.loads(row.ue_versions_json or "[]"))
         except (TypeError, ValueError):
             pass
+    for sequence in sequences:
+        library_counts[sequence.library_id] += 1
+        if library_id and sequence.library_id != library_id:
+            continue
+        kinds["image_sequence"] += 1
+        formats[sequence.package_format] += 1
+        paths.append((sequence.relative_path,))
 
     tags = []
     applications = []
@@ -1631,6 +1761,7 @@ def _compute_facets(
     group_photos: bool = False,
     library_id: str | None = None,
     projected_ids: list[str] | None = None,
+    sequences: list[_SequenceSearchHit] | None = None,
 ) -> dict[str, Any]:
     visible = asset_access(viewer_id) if viewer_id is not None else true()
     scoped_visible = and_(visible, Asset.library_id == library_id) if library_id else visible
@@ -1643,7 +1774,7 @@ def _compute_facets(
     )
 
     if not has_photo_links or projected_ids is not None:
-        return _physical_facets(db, visible, visible_library, library_id, group_photos, projected_ids)
+        return _physical_facets(db, visible, visible_library, library_id, group_photos, projected_ids, sequences or [])
 
     category_counts = (
         select(Category.slug, Category.name, Category.color, func.count(Asset.id))

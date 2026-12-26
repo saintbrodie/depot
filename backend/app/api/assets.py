@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import (
     get_client_ip,
+    include_sequence_search_cards,
     require_admin,
     require_asset,
     require_download,
@@ -282,6 +283,7 @@ def list_assets(
             group_photos=group_photos,
             mode=mode,
             include_unreviewed=include_unreviewed,
+            include_sequences=True,
             result_mode=result_mode,
             cursor=cursor,
         )
@@ -327,7 +329,7 @@ def list_assets(
                 None,
             )
     payload = {
-        "items": items,
+        "items": include_sequence_search_cards(db, result, items, user, request),
         "total": result["total"],
         "page": result["page"],
         "page_size": result["page_size"],

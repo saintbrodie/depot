@@ -264,7 +264,7 @@ def serialize_asset_summary(
         "total_size_bytes": asset.total_size_bytes,
         "ue_versions": json.loads(asset.ue_versions_json or "[]"),
         "version_count": len(asset.versions),
-        "link_count": len(asset.links),
+        "link_count": sum(link.status != "stale" for link in asset.links),
         "availability_status": asset.availability_status,
         "enrichment_status": asset.enrichment_status,
         "is_demo": asset.is_demo,
@@ -365,13 +365,15 @@ def serialize_asset_detail(
             }
         )
 
+    technical = json.loads(asset.technical_metadata_json or "{}")
+    technical.pop("manual_override_baseline", None)
     summary.update(
         {
             "description": asset.description,
             "relative_path": asset.relative_path if show_path else None,
             "local_root_path": (resolve_display_path(lib, asset.relative_path, prefer_unc=False) if lib else asset.relative_path) if show_path else None,
             "file_count": asset.file_count,
-            "technical_metadata": json.loads(asset.technical_metadata_json or "{}"),
+            "technical_metadata": technical,
             "manual_override_fields": json.loads(asset.manual_override_fields_json or "[]"),
             "versions": [
                 _serialize_version_entry(db, asset, v, show_download=show_download, show_path=show_path)
@@ -390,7 +392,7 @@ def serialize_asset_detail(
                     "last_error": l.last_error,
                     "last_checked_at": l.last_checked_at.isoformat() if l.last_checked_at else None,
                 }
-                for l in asset.links
+                for l in asset.links if l.status != "stale"
             ],
             "previews": [
                 {
@@ -438,3 +440,44 @@ def serialize_visible_assets(
         )
         for asset in assets
     ]
+
+
+def serialize_sequence_cards(db: Session, ids: list[str], user: User, request: Request) -> list[dict]:
+    from app.services.catalog import build_product_detail
+
+    cards = []
+    for item_id in ids:
+        detail = build_product_detail(
+            db, item_id, user, show_previews=token_allows(request, Operation.PREVIEW), show_download=False,
+        )
+        if detail is None:
+            continue
+        gallery = detail["gallery"]
+        library = db.get(Library, detail["library_id"])
+        cards.append({
+            "id": item_id, "item_id": item_id, "library_id": detail["library_id"],
+            "library_name": detail["library_name"], "library_health": library.health_status if library else "unknown",
+            "title": detail["title"], "original_name": detail["title"],
+            "package_format": detail["format"], "result_kind": "pack", "product_kind": "image_sequence",
+            "virtual_item": True, "slug": "", "publisher": detail["original_publisher"],
+            "category": None, "subcategory": None, "source_mtime": None, "indexed_at": None,
+            "enrichment_status": "no_link",
+            "total_size_bytes": sum(member["size_bytes"] or 0 for member in detail["contents"]["members"]),
+            "is_favorite": detail["is_favorite"], "is_demo": False,
+            "primary_preview_url": gallery[0]["url"] if gallery else None, "has_video": False,
+            "tags": detail["tags"], "ue_versions": [], "version_count": 0, "link_count": 0,
+            "download_count": 0, "view_count": 0, "availability_status": detail["availability_status"],
+            "display_path": "",
+        })
+    return cards
+
+
+def include_sequence_search_cards(
+    db: Session, result: dict, physical_cards: list[dict], user: User, request: Request,
+) -> list[dict]:
+    sequence_ids = result.get("sequence_ids", [])
+    if not sequence_ids:
+        return physical_cards
+    cards = {card["id"]: card for card in physical_cards}
+    cards.update({card["id"]: card for card in serialize_sequence_cards(db, sequence_ids, user, request)})
+    return [cards[item_id] for item_id in result["page_order"] if item_id in cards]
