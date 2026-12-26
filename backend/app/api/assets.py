@@ -41,6 +41,7 @@ from app.services.archives import get_or_build_manifest
 from app.services.catalog import (
     apply_group_decision,
     build_product_detail,
+    get_current_decision,
     resolve_catalog_item,
     resolve_item_id_for_asset,
     undo_catalog_decision,
@@ -1322,6 +1323,9 @@ def undo_item_group_decision(
     db: Session = Depends(get_db),
 ):
     item, _, _ = _require_visible_item(db, item_id, admin)
+    current = get_current_decision(db, "grouping", f"group:{item.id}")
+    if current is None or current.id != decision_id:
+        raise HTTPException(status_code=404, detail="Current decision not found")
     try:
         undone = undo_catalog_decision(db, decision_id, actor_id=admin.id)
     except ValueError as exc:

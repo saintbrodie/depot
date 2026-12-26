@@ -26,6 +26,7 @@ from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
+from app.models.catalog import CatalogGroup, CatalogItem
 from app.models.taxonomy import (
     AssetNote,
     AssetTag,
@@ -37,8 +38,8 @@ from app.models.taxonomy import (
 )
 from app.models.universal import SmartCollection
 from app.models.user import User
-from app.services.catalog import resolve_item_id_for_asset
-from app.services.catalog_access import Operation, asset_access
+from app.services.catalog import build_product_detail, resolve_catalog_item, resolve_item_id_for_asset
+from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.descriptors import slugify
 from app.services.photo_groups import photo_membership
 from app.services.search import search_assets, sync_asset_fts
@@ -189,6 +190,46 @@ def delete_tag(tag_id: str, _admin: User = Depends(require_admin), db: Session =
 
 # ---- Collections ----
 
+def _visible_sequence_ids(user_id: str):
+    return select(CatalogGroup.item_id).where(
+        CatalogGroup.group_kind == "sequence", library_access(CatalogGroup.library_id, user_id),
+    )
+
+
+def _require_collection_item(db: Session, target_id: str, user: User) -> tuple[CatalogItem, Asset | None]:
+    item, asset, _ = resolve_catalog_item(db, target_id)
+    if item is not None:
+        if asset is not None:
+            require_asset(db, asset.id, user)
+            return item, asset
+        if db.scalar(_visible_sequence_ids(user.id).where(CatalogGroup.item_id == item.id)):
+            return item, None
+    raise HTTPException(status_code=404, detail="Item not found")
+
+
+def _sequence_cards(db: Session, ids: list[str], user: User, request: Request) -> list[dict]:
+    cards = []
+    for item_id in ids:
+        detail = build_product_detail(
+            db, item_id, user, show_previews=token_allows(request, Operation.PREVIEW), show_download=False,
+        )
+        if detail is None:
+            continue
+        gallery = detail["gallery"]
+        cards.append({
+            "id": item_id, "item_id": item_id, "library_id": detail["library_id"],
+            "library_name": detail["library_name"], "library_health": "online",
+            "title": detail["title"], "original_name": detail["title"],
+            "package_format": detail["format"], "result_kind": "pack", "product_kind": "image_sequence",
+            "total_size_bytes": sum(member["size_bytes"] or 0 for member in detail["contents"]["members"]),
+            "is_favorite": detail["is_favorite"], "is_demo": False,
+            "primary_preview_url": gallery[0]["url"] if gallery else None, "has_video": False,
+            "tags": detail["tags"], "ue_versions": [], "version_count": 0, "link_count": 0,
+            "download_count": 0, "view_count": 0, "availability_status": detail["availability_status"],
+            "display_path": "",
+        })
+    return cards
+
 @router.get("/collections")
 def list_collections(user: User = Depends(require_search), db: Session = Depends(get_db)):
     stmt = select(Collection).order_by(Collection.scope, Collection.name)
@@ -208,7 +249,8 @@ def list_collections(user: User = Depends(require_search), db: Session = Depends
             select(func.count(CollectionAsset.id)).where(
                 CollectionAsset.collection_id == c.id,
                 CollectionAsset.asset_id.is_(None),
-                CollectionAsset.item_id.in_(select(membership.c.group_id)),
+                or_(CollectionAsset.item_id.in_(select(membership.c.group_id)),
+                    CollectionAsset.item_id.in_(_visible_sequence_ids(user.id))),
             )
         ) or 0
         items.append(
@@ -288,6 +330,11 @@ def get_collection(
         ).order_by(CollectionAsset.item_id),
     ).all()
     items.extend(_photo_cards(db, group_ids, user, request))
+    sequence_ids = db.scalars(select(CollectionAsset.item_id).where(
+        CollectionAsset.collection_id == col.id,
+        CollectionAsset.item_id.in_(_visible_sequence_ids(user.id)),
+    )).all()
+    items.extend(_sequence_cards(db, list(sequence_ids), user, request))
     return {
         "id": col.id,
         "name": col.name,
@@ -328,15 +375,15 @@ def add_asset_to_collection(
         raise HTTPException(status_code=404, detail="Collection not found")
     if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
-    require_asset(db, body.asset_id, user)
-    item_id = resolve_item_id_for_asset(db, body.asset_id) or body.asset_id
+    item, asset = _require_collection_item(db, body.asset_id, user)
+    item_id = item.id
     existing = db.scalar(
         select(CollectionAsset).where(
             CollectionAsset.collection_id == col.id, CollectionAsset.item_id == item_id
         )
     )
     if existing is None:
-        db.add(CollectionAsset(collection_id=col.id, item_id=item_id, asset_id=body.asset_id, added_by=user.id))
+        db.add(CollectionAsset(collection_id=col.id, item_id=item_id, asset_id=asset.id if asset else None, added_by=user.id))
         db.commit()
     return {"status": "added"}
 
@@ -353,8 +400,8 @@ def remove_asset_from_collection(
         raise HTTPException(status_code=404, detail="Collection not found")
     if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
-    require_asset(db, asset_id, user)
-    item_id = resolve_item_id_for_asset(db, asset_id) or asset_id
+    item, _ = _require_collection_item(db, asset_id, user)
+    item_id = item.id
     existing = db.scalar(
         select(CollectionAsset).where(
             CollectionAsset.collection_id == col.id,
@@ -401,6 +448,10 @@ def list_favorites(
             Favorite.item_id.in_(select(membership.c.group_id)),
         )))
         items.extend(_photo_cards(db, ids, user, request))
+    sequence_ids = db.scalars(select(Favorite.item_id).where(
+        Favorite.user_id == user.id, Favorite.item_id.in_(_visible_sequence_ids(user.id)),
+    )).all()
+    items.extend(_sequence_cards(db, list(sequence_ids), user, request))
     return {"items": items}
 
 
@@ -410,8 +461,8 @@ def toggle_favorite(
     user: User = Depends(require_non_guest),
     db: Session = Depends(get_db),
 ):
-    require_asset(db, asset_id, user)
-    item_id = resolve_item_id_for_asset(db, asset_id) or asset_id
+    item, asset = _require_collection_item(db, asset_id, user)
+    item_id = item.id
     existing = db.scalar(
         select(Favorite).where(Favorite.user_id == user.id, Favorite.item_id == item_id)
     )
@@ -419,7 +470,7 @@ def toggle_favorite(
         db.delete(existing)
         db.commit()
         return {"is_favorite": False}
-    db.add(Favorite(user_id=user.id, item_id=item_id, asset_id=asset_id))
+    db.add(Favorite(user_id=user.id, item_id=item_id, asset_id=asset.id if asset else None))
     db.commit()
     return {"is_favorite": True}
 
@@ -557,6 +608,7 @@ class SmartCollectionDefinition(BaseModel):
     availability: str | None = None
     has_preview: bool | None = None
     mode: Literal["keyword", "semantic", "hybrid"] = "keyword"
+    result_mode: Literal["combined", "packs", "files"] = "combined"
     sort: str = "recent"
 
 
@@ -626,6 +678,7 @@ def _run_smart_query(db: Session, definition: dict, user: User, request: Request
         viewer_id=user.id,
         previews_allowed=token_allows(request, Operation.PREVIEW),
         group_photos=group_photos,
+        result_mode=definition.get("result_mode", "combined"),
     )
 
 

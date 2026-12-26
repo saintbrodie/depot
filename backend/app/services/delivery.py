@@ -42,7 +42,7 @@ from app.models.catalog import (
 from app.models.job import DownloadHistory
 from app.models.library import Library
 from app.models.user import User
-from app.services.catalog import get_current_decision, resolve_catalog_item
+from app.services.catalog import effective_group_action, get_current_decision, resolve_catalog_item
 from app.services.catalog_access import (
     Operation,
     check_download_eligibility,
@@ -400,7 +400,7 @@ def plan_item_delivery(
         if group is None or group.group_kind != "sequence":
             raise DeliveryError("Item is not a virtual sequence", 422)
         cur_dec = get_current_decision(db, "grouping", f"group:{item.id}")
-        if cur_dec is not None and cur_dec.action in ("show_separately", "ignore"):
+        if effective_group_action(cur_dec) in ("show_separately", "ignore"):
             return _blocked_plan(
                 item_id=item.id, asset_id=None, library_id=library.id, library_root=library.root_path,
                 scope="virtual_sequence", version_id=None, policy_rev=policy_rev, required_op=Operation.DOWNLOAD,

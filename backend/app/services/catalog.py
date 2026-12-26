@@ -363,6 +363,14 @@ def get_current_decision(db: Session, scope: str, target_key: str) -> CatalogDec
     )
 
 
+def effective_group_action(decision: CatalogDecision | None) -> str:
+    if decision is None:
+        return "automatic"
+    if decision.action != "undo":
+        return decision.action
+    return json.loads(decision.payload_json or "{}").get("restored_action", "automatic")
+
+
 def apply_group_decision(
     db: Session,
     group_item_id: str,
@@ -394,7 +402,8 @@ def apply_group_decision(
     for mem in db.scalars(
         select(CatalogMembership).where(CatalogMembership.parent_item_id == group_item_id)
     ).all():
-        mem.state = new_state
+        if mem.state != "missing":
+            mem.state = new_state
         mem.decision_id = decision.id
     for child in db.scalars(
         select(CatalogProductChild).where(CatalogProductChild.parent_item_id == group_item_id)
@@ -420,10 +429,10 @@ def undo_catalog_decision(
 ) -> CatalogDecision:
     """Append an undo decision restoring the previous state without deleting history."""
     target = db.get(CatalogDecision, decision_id)
-    if target is None:
-        raise ValueError("Decision not found")
+    if target is None or not target.is_current or target.action == "undo":
+        raise ValueError("Current decision not found")
     prev = db.get(CatalogDecision, target.previous_decision_id) if target.previous_decision_id else None
-    restored_action = prev.action if prev is not None else "keep_together"
+    restored_action = effective_group_action(prev)
     if target.scope == "grouping" and target.item_id is not None:
         undo_dec = record_catalog_decision(
             db,
@@ -445,7 +454,8 @@ def undo_catalog_decision(
         for mem in db.scalars(
             select(CatalogMembership).where(CatalogMembership.parent_item_id == target.item_id)
         ).all():
-            mem.state = restored_state
+            if mem.state != "missing":
+                mem.state = restored_state
             mem.decision_id = undo_dec.id
         for child in db.scalars(
             select(CatalogProductChild).where(CatalogProductChild.parent_item_id == target.item_id)
@@ -638,18 +648,19 @@ def build_product_detail(
         or (group.boundary_key.rsplit("/", 1)[-1] if group else None)
         or item.id
     )
-    title, title_prov = resolve_product_field(db, item.id, "title", fallback=default_title)
-    desc, desc_prov = resolve_product_field(
-        db,
-        item.id,
-        "description",
-        fallback=(product.description_override if product and product.description_override else (asset.description if asset else "")),
+    overrides = set(json.loads(asset.manual_override_fields_json or "[]")) if asset else set()
+
+    def resolve_field(name: str, fallback: Any):
+        if asset is not None and name in overrides:
+            return getattr(asset, name), {"provenance": "manual", "source_id": "manual"}
+        return resolve_product_field(db, item.id, name, fallback=fallback)
+
+    title, title_prov = resolve_field("title", default_title)
+    desc, desc_prov = resolve_field(
+        "description", asset.description if asset else (product.description_override if product else ""),
     )
-    publisher, pub_prov = resolve_product_field(
-        db,
-        item.id,
-        "publisher",
-        fallback=(product.original_publisher if product and product.original_publisher else (asset.publisher if asset else None)),
+    publisher, pub_prov = resolve_field(
+        "publisher", asset.publisher if asset else (product.original_publisher if product else None),
     )
 
     creator_credits = []
@@ -798,6 +809,22 @@ def build_product_detail(
                 "height": p.height,
                 "is_primary": p.is_primary,
             })
+    if show_previews and asset is None and group is not None and group.group_kind == "sequence" and members_out:
+        center = (len(members_out) - 1) / 2
+        for index in sorted(range(len(members_out)), key=lambda i: abs(i - center)):
+            member_id = members_out[index]["asset_id"]
+            frame = visible_asset(db, member_id, user.id, Operation.PREVIEW) if member_id else None
+            if frame is None or frame.availability_status != "available":
+                continue
+            cover = next((p for p in frame.previews if p.media_type == "image" and p.cached_filename
+                          and preview_allowed(db, p, frame, user.id)), None)
+            if cover is not None:
+                gallery.append({
+                    "id": cover.id, "media_type": cover.media_type, "origin": cover.origin,
+                    "mime_type": cover.mime_type, "url": f"/api/media/thumbnails/{cover.id}",
+                    "width": cover.width, "height": cover.height, "is_primary": True,
+                })
+                break
 
     # Delivery blockers / options
     delivery_blockers: list[str] = []
@@ -851,8 +878,8 @@ def build_product_detail(
                 "group_kind": group.group_kind,
                 "boundary_key": group.boundary_key if show_path else group.boundary_key.rsplit("/", 1)[-1],
                 "group_revision": group.group_revision,
-                "decision": current_group_dec.action if current_group_dec else "automatic",
-                "decision_id": current_group_dec.id if current_group_dec else None,
+                "decision": effective_group_action(current_group_dec),
+                "decision_id": current_group_dec.id if current_group_dec and current_group_dec.action != "undo" else None,
             }
             if group
             else None
@@ -1232,6 +1259,50 @@ def sync_zip_member_items(
     db.flush()
 
 
+
+def _reconcile_local_product_fields(
+    db: Session, item: CatalogItem, asset: Asset, evidence: dict[str, Any],
+) -> None:
+    src_key = f"local:{item.id}"
+    overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
+    existing = {
+        row.field_name: row for row in db.scalars(select(CatalogProductField).where(
+            CatalogProductField.item_id == item.id,
+            CatalogProductField.source_id == src_key,
+            CatalogProductField.status == "active",
+        ))
+    }
+    observed = {name: evidence.get(name) for name in ("description", "publisher", "license", "local_product_id")}
+    reindex = False
+    for name, value in observed.items():
+        current = existing.get(name)
+        previous_value = json.loads(current.value_json) if current else None
+        if current is not None and previous_value != value:
+            current.status = "stale"
+        if value and previous_value != value:
+            revision = hashlib.sha256(json.dumps(value).encode("utf-8")).hexdigest()[:24]
+            record_product_field(
+                db, item.id, source_id=src_key, field_name=name, value=value, revision=revision,
+                provenance="local_fact", evidence=str(evidence.get("manifest_file") or "local_documentation"),
+            )
+        if name in ("description", "publisher") and name not in overrides:
+            old = getattr(asset, name)
+            replacement = value or ("" if name == "description" else None)
+            if (value or old == previous_value) and old != replacement:
+                setattr(asset, name, replacement)
+                reindex = True
+    tech = json.loads(asset.technical_metadata_json or "{}")
+    if tech.get("local_product_evidence") != evidence:
+        tech["local_product_evidence"] = evidence
+        asset.technical_metadata_json = json.dumps(tech)
+        reindex = True
+    if reindex:
+        db.flush()
+        from app.services.search import sync_asset_fts
+
+        sync_asset_fts(db, asset.id)
+
+
 def sync_discovered_groups(
     db: Session,
     library: Library,
@@ -1357,36 +1428,18 @@ def sync_discovered_groups(
             title_override=obs.title if obs.parent_relative_path is None else None,
         )
 
-        # Record local product evidence fields without overwriting manual edits
-        local_ev = (obs.metadata or {}).get("local_product_evidence")
-        if isinstance(local_ev, dict) and local_ev:
-            src_key = f"local:{parent_item.id}"
-            for field_name, meta_key in (
-                ("description", "description"),
-                ("publisher", "publisher"),
-                ("license", "license"),
-                ("local_product_id", "local_product_id"),
-            ):
-                val = local_ev.get(meta_key)
-                if val:
-                    record_product_field(
-                        db,
-                        parent_item.id,
-                        source_id=src_key,
-                        field_name=field_name,
-                        value=val,
-                        provenance="local_fact",
-                        evidence=str(local_ev.get("manifest_file") or "local_documentation"),
-                    )
-
+        local_ev = (obs.metadata or {}).get("local_product_evidence") or {}
+        if coverage.can_reconcile and isinstance(local_ev, dict) and obs.parent_relative_path:
+            _reconcile_local_product_fields(db, parent_item, assets_by_rel[obs.parent_relative_path], local_ev)
         db.flush()
 
         # Respect durable human grouping decision (show_separately / ignore suppress active memberships)
         cur_dec = get_current_decision(db, "grouping", f"group:{parent_item.id}")
         suppressed_state = None
-        if cur_dec is not None and cur_dec.action == "show_separately":
+        action = effective_group_action(cur_dec)
+        if action == "show_separately":
             suppressed_state = "split"
-        elif cur_dec is not None and cur_dec.action == "ignore":
+        elif action == "ignore":
             suppressed_state = "ignored"
 
         existing_mems = {

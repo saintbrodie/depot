@@ -52,7 +52,7 @@ export const AssetDetailPage: React.FC = () => {
   const [memberRoleFilter, setMemberRoleFilter] = useState('');
   const [deliveryPlan, setDeliveryPlan] = useState<DeliveryPlan | null>(null);
   const [deliveryBusy, setDeliveryBusy] = useState(false);
-  const [lastDecisionId, setLastDecisionId] = useState<string | null>(null);
+  const lastDecisionId = productDetail?.grouping?.decision_id;
 
   const [manifest, setManifest] = useState<any | null>(null);
   const [manifestLoading, setManifestLoading] = useState(false);
@@ -176,11 +176,10 @@ export const AssetDetailPage: React.FC = () => {
   const handleGroupDecision = async (action: 'keep_together' | 'show_separately' | 'ignore') => {
     if (!productDetail) return;
     try {
-      const res = await api<{ decision_id: string }>(`/api/items/${productDetail.item_id}/decisions`, {
+      await api<{ decision_id: string }>(`/api/items/${productDetail.item_id}/decisions`, {
         method: 'POST',
         body: JSON.stringify({ action, reason: `User selected ${action}` }),
       });
-      setLastDecisionId(res.decision_id);
       notify(`Updated grouping decision: ${action.replace(/_/g, ' ')}`, 'success');
       loadAsset();
     } catch (err: any) {
@@ -192,11 +191,26 @@ export const AssetDetailPage: React.FC = () => {
     if (!productDetail || !lastDecisionId) return;
     try {
       await api(`/api/items/${productDetail.item_id}/decisions/${lastDecisionId}/undo`, { method: 'POST' });
-      setLastDecisionId(null);
       notify('Reverted grouping decision', 'info');
       loadAsset();
     } catch (err: any) {
       notify(err.message || 'Could not undo decision', 'error');
+    }
+  };
+
+  const addToCol = async () => {
+    const targetId = asset?.id ?? productDetail?.item_id;
+    if (!selectedCol || !targetId) return;
+    try {
+      await api(`/api/collections/${selectedCol}/assets`, {
+        method: 'POST',
+        body: JSON.stringify({ asset_id: targetId }),
+      });
+      notify('Added to collection', 'success');
+      setSelectedCol('');
+      loadAsset();
+    } catch (err: any) {
+      notify(err.message || 'Failed to add to collection', 'error');
     }
   };
 
@@ -280,6 +294,23 @@ export const AssetDetailPage: React.FC = () => {
               )}
             </div>
           </div>
+
+          {productDetail.gallery[0] && (
+            <img src={productDetail.gallery[0].url} alt={productDetail.title}
+              style={{ maxHeight: 460, objectFit: 'contain', background: 'var(--bg-input)' }} />
+          )}
+          {!isGuest && collections.length > 0 && (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <select aria-label="Select collection" className="form-select"
+                value={selectedCol} onChange={(event) => setSelectedCol(event.target.value)}>
+                <option value="">Select collection</option>
+                {collections.map((collection) => <option key={collection.id} value={collection.id}>{collection.name}</option>)}
+              </select>
+              <button className="btn" type="button" disabled={!selectedCol} onClick={addToCol}>
+                Add to collection
+              </button>
+            </div>
+          )}
 
           {productDetail.description && (
             <p style={{ margin: 0, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>{productDetail.description}</p>
@@ -439,21 +470,6 @@ export const AssetDetailPage: React.FC = () => {
       setAsset({ ...asset, tags: asset.tags.filter((t) => t.id !== tagId) });
     } catch (err: any) {
       notify(err.message || 'Failed to remove tag', 'error');
-    }
-  };
-
-  const addToCol = async () => {
-    if (!selectedCol) return;
-    try {
-      await api(`/api/collections/${selectedCol}/assets`, {
-        method: 'POST',
-        body: JSON.stringify({ asset_id: asset.id }),
-      });
-      notify('Added to collection', 'success');
-      setSelectedCol('');
-      loadAsset();
-    } catch (err: any) {
-      notify(err.message || 'Failed to add to collection', 'error');
     }
   };
 
@@ -742,7 +758,7 @@ export const AssetDetailPage: React.FC = () => {
               >
                 Description &amp; Specs
               </button>
-              {productDetail && (productDetail.contents.total_authorized_members > 0 || productDetail.contents.nested_children.length > 0) && (
+              {productDetail && (productDetail.grouping || productDetail.contents.total_authorized_members > 0 || productDetail.contents.nested_children.length > 0) && (
                 <button
                   type="button"
                   role="tab"

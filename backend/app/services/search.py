@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections import defaultdict
 import json
 import os
 import re
@@ -371,6 +372,7 @@ def sync_asset_fts(
         str(media.get("map_role") or ""),
         str(media.get("title") or ""),
         str(media.get("text_excerpt") or "")[:1000],
+        str((tech.get("local_product_evidence") or {}).get("local_product_id") or ""),
     ]
 
     use_rowid = False
@@ -862,8 +864,15 @@ def search_assets(
                     fallback_reason = "embedding_provider_unavailable"
         stmt = stmt.where(Asset.id.in_(rank_map))
 
-    if membership is not None:
-        items, group_ids, matches, total = _grouped_page(db, stmt, membership, sort, rank_map, page, page_size)
+    has_pack_graph = db.scalar(
+        select(CatalogMembership.parent_item_id)
+        .join(CatalogItem, CatalogItem.id == CatalogMembership.parent_item_id)
+        .where(CatalogMembership.state == "active", CatalogItem.asset_id.is_not(None))
+        .limit(1)
+    ) is not None
+    needs_mode_projection = has_pack_graph or requested_result_mode in ("packs", "files")
+    if membership is not None and not needs_mode_projection:
+        items, group_ids, matches, total = _grouped_page(db, stmt, membership, sort, rank_map, effective_offset, page_size)
         return {
             "items": items, "photo_group_ids": group_ids, "photo_group_matches": matches,
             "total": total, "page": page, "page_size": page_size,
@@ -876,21 +885,15 @@ def search_assets(
             "requested_result_mode": requested_result_mode,
             "intent_reason": intent_reason,
             "catalog_generation": generation,
-            "next_cursor": None,
+            "next_cursor": encode_search_cursor(
+                offset=effective_offset + len(items), filters_hash=filters_hash,
+                principal_id=viewer_id or "", policy_hash=policy_hash, result_mode=requested_result_mode,
+                sort=sort, generation=generation, last_id=items[-1].id,
+            ) if items and effective_offset + len(items) < total else None,
             "result_meta": {},
         }
 
     # Phase 4A: Product/pack collapse, sidecar filtering, and result_mode (combined | packs | files).
-    has_pack_graph = (
-        db.scalar(
-            select(CatalogMembership.parent_item_id)
-            .where(CatalogMembership.state == "active")
-            .limit(1)
-        )
-        is not None
-    )
-    needs_mode_projection = has_pack_graph or requested_result_mode in ("packs", "files")
-
     eager = _asset_summary_eager_options()
     if needs_mode_projection:
         return _execute_product_aware_search(
@@ -906,6 +909,7 @@ def search_assets(
             include_facets=include_facets,
             viewer_id=viewer_id,
             group_photos=group_photos,
+            photo_membership_cte=membership if requested_result_mode == "combined" else None,
             library_id=library_id,
             package_format=package_format,
             kind=kind,
@@ -1013,6 +1017,7 @@ def _execute_product_aware_search(
     include_facets: bool,
     viewer_id: str | None,
     group_photos: bool,
+    photo_membership_cte,
     library_id: str | None,
     package_format: str | None,
     kind: str | None,
@@ -1110,6 +1115,8 @@ def _execute_product_aware_search(
         _, _, pkind = item_info_by_asset.get(asset.id, (asset.id, "unknown", "standalone"))
         if asset.id in parent_to_children:
             return True
+        if "lead" in child_roles.get(asset.id, ()):
+            return False
         if pkind in _PACK_PRODUCT_KINDS:
             return True
         if asset.library and asset.library.library_type == "unreal":
@@ -1222,6 +1229,30 @@ def _execute_product_aware_search(
         return (-ts, (a.title or "").casefold(), a.id)
 
     ordered = sorted(emitted_assets.values(), key=_sort_key)
+    photo_ids: dict[str, str] = {}
+    photo_matches: dict[str, list[str]] = {}
+    if photo_membership_cte is not None and emitted_assets:
+        membership_rows = db.execute(
+            select(photo_membership_cte.c.asset_id, photo_membership_cte.c.group_id)
+            .where(photo_membership_cte.c.asset_id.in_(emitted_assets))
+            .distinct()
+        )
+        by_asset: dict[str, set[str]] = defaultdict(set)
+        for aid, gid in membership_rows:
+            by_asset[aid].add(gid)
+        seen_groups: set[str] = set()
+        visible = []
+        for asset in ordered:
+            groups = by_asset.get(asset.id, set())
+            if len(groups) == 1:
+                gid = next(iter(groups))
+                photo_matches.setdefault(gid, []).append(asset.id)
+                if gid in seen_groups:
+                    continue
+                seen_groups.add(gid)
+                photo_ids[asset.id] = gid
+            visible.append(asset)
+        ordered = visible
     total = len(ordered)
     page_items = ordered[effective_offset : effective_offset + page_size]
 
@@ -1296,8 +1327,8 @@ def _execute_product_aware_search(
 
     return {
         "items": page_items,
-        "photo_group_ids": {},
-        "photo_group_matches": {},
+        "photo_group_ids": photo_ids,
+        "photo_group_matches": photo_matches,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -1315,7 +1346,7 @@ def _execute_product_aware_search(
     }
 
 
-def _grouped_page(db, stmt, membership, sort, rank_map, page, page_size):
+def _grouped_page(db, stmt, membership, sort, rank_map, offset, page_size):
     # An ambiguous file cannot collapse results across multiple groups.
     eligible_members = select(
         membership.c.asset_id, func.min(membership.c.group_id).label("group_id"),
@@ -1349,7 +1380,7 @@ def _grouped_page(db, stmt, membership, sort, rank_map, page, page_size):
     total = db.scalar(select(func.count()).select_from(winning.subquery())) or 0
     order = [desc(ranked.c[f"sort_{idx}"]) if reverse else asc(ranked.c[f"sort_{idx}"])
              for idx, (_, reverse) in enumerate(keys)]
-    rows = db.execute(winning.order_by(*order).offset((page - 1) * page_size).limit(page_size)).all()
+    rows = db.execute(winning.order_by(*order).offset(offset).limit(page_size)).all()
     page_ids = [row.asset_id for row in rows]
     assets = (
         {

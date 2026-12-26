@@ -822,6 +822,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
             availability: availability || null,
             has_preview: hasPreview === 'true' ? true : hasPreview === 'false' ? false : null,
             mode: searchMode,
+            result_mode: resultMode,
             sort,
           },
         }),

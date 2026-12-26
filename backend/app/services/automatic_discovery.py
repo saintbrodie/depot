@@ -811,6 +811,9 @@ class AutomaticDiscoveryHandler(AssetHandler):
         start = "" if target is not None else request.subtree
         scoped_reader = ReadOnlyLibrary(reader.library_id, root)
         pending = [start]
+        delegated_roots: set[str] = set()
+        delegated_inputs: set[str] = set()
+        delegated_packs: set[str] = set()
         raw_conc = self.config.get("scan_concurrency")
         try:
             concurrency = max(1, min(16, int(raw_conc if raw_conc is not None else get_settings().scan_concurrency)))
@@ -874,6 +877,49 @@ class AutomaticDiscoveryHandler(AssetHandler):
             traversal.note_dir(relative)
             directory = scoped_reader.resolve_path(relative)
             dirs, files = _scan_dir_children(directory, config)
+
+            covered = relative in delegated_packs
+            if covered:
+                return
+            already_delegated = any(
+                prefix == "" or relative == prefix or relative.startswith(prefix + "/")
+                for prefix in delegated_roots
+            )
+            if (
+                not already_delegated
+                and not self.options.has_excluded_descendant(relative)
+                and is_unreal_library_container(directory, relative, dirs, files) is not None
+            ):
+                remaining = None if self.max_items is None else max(0, self.max_items - len(assets))
+                result = delegate_unreal_subtree(root, relative, request, config, max_items=remaining)
+                delegated_roots.add(relative)
+                for observation in result.assets:
+                    if target is None or observation.relative_path == target:
+                        append(observation)
+                    if any(version.relative_path == observation.relative_path
+                           and version.package_format in ("extracted_folder", "uproject", "uplugin", "vaultcache")
+                           for version in observation.versions):
+                        delegated_packs.add(observation.relative_path)
+                    elif (root / observation.relative_path).is_dir():
+                        delegated_packs.add(observation.relative_path)
+                    else:
+                        delegated_inputs.add(observation.relative_path)
+                    delegated_inputs.update(
+                        path for version in observation.versions for path in version.part_paths
+                    )
+                    delegated_inputs.update(
+                        link.source_file for link in observation.links if link.source_file
+                    )
+                warnings.extend(result.warnings)
+                for gap in result.coverage.gaps:
+                    traversal.gap(root / gap.relative_path, gap.reason)
+                for exclusion in result.coverage.exclusions:
+                    traversal.exclude(root / exclusion.relative_path, exclusion.reason)
+                if result.coverage.status == ScanStatus.CANCELLED:
+                    raise TraversalStopped(ScanStatus.CANCELLED)
+
+            # Continue the Automatic inventory for inputs the specialist did not claim.
+            files = [entry for entry in files if Path(entry.path).relative_to(root).as_posix() not in delegated_inputs]
             if relative and not self.options.has_excluded_descendant(relative):
                 descriptor = None
                 for entry in files:
@@ -901,29 +947,6 @@ class AutomaticDiscoveryHandler(AssetHandler):
 
                 dir_names_lower = {d.name.casefold() for d in dirs}
                 file_names_lower = {f.name.casefold() for f in files}
-
-                # First-class Unreal library subtree delegation (e.g. `Unreal/` or category-tree folder inside an Automatic library).
-                unreal_delegation = is_unreal_library_container(directory, relative, dirs, files)
-                if unreal_delegation is not None:
-                    remaining_budget = None if self.max_items is None else max(0, self.max_items - len(assets))
-                    sub_res = delegate_unreal_subtree(
-                        root,
-                        relative,
-                        request,
-                        config,
-                        max_items=remaining_budget,
-                        target=target,
-                    )
-                    for sub_asset in sub_res.assets:
-                        append(sub_asset)
-                    for gap in sub_res.coverage.gaps:
-                        traversal.gap(root / gap.relative_path if gap.relative_path else root, gap.reason)
-                    for excl in sub_res.coverage.exclusions:
-                        traversal.exclude(root / excl.relative_path if excl.relative_path else root, excl.reason)
-                    if sub_res.coverage.status in {ScanStatus.CANCELLED, ScanStatus.PARTIAL}:
-                        if sub_res.coverage.status == ScanStatus.CANCELLED:
-                            raise TraversalStopped(ScanStatus.CANCELLED)
-                    return
 
                 # Pluggable non-Unreal platform bundle adapters (Apple iWork/macOS, Unity, Godot, Motion/AE, Webfont, 3D Pack, PBR Material, Manifest Pack).
                 bundle_asset = match_platform_bundle(root, directory, relative, dirs, files, config)

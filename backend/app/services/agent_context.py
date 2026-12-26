@@ -401,6 +401,7 @@ def build_agent_context(
             include_facets=False,
             viewer_id=user.id,
             previews_allowed=(Operation.PREVIEW in allowed_ops),
+            group_photos=True,
             mode=requested_mode,
             result_mode=requested_result_mode,
             cursor=bound_cursor,

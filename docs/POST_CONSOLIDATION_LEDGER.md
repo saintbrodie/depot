@@ -19,19 +19,21 @@ The frozen Pass 1 tree passed all 173 Windows backend tests in 302.21 seconds. T
 
 | Finding | Reproduction to retain | Planned acceptance | Status |
 |---|---|---|---|
-| F7 | Grow and split Glow, save it and upgrade a colliding middle frame. | Preserve the mapped historical anchor and leaf, find the virtual item by search, save it in a collection and show an authorized cover. | Open |
-| F8 | Scan the reference Unreal root both ways and check the unrelated Extras files. | Equivalent corroborated package boundaries, dedicated parity, and explained disposition for each useful file. | Open |
-| F9 | Save a human edit over a local manifest value, rescan and remove the original field. | One authoritatively resolved value across details, cards, search and agents. Retain historical evidence. | Open |
-| F10 | Add a photo library, repeat Packs search and reopen its saved view. | Applying photo grouping preserves product modes and parent context. Saved queries retain scope and mode. | Open |
+| F7 | Grow and split Glow, save it and upgrade a colliding middle frame. | Virtual sequence stars, collections and authorized cover pass the new rescan test. Main search and a separate legacy middle-frame identity still need implementation. | Partial |
+| F8 | Scan the reference Unreal root both ways and check the unrelated Extras files. | Automatic and dedicated both yield 9 assets, 11 versions and 6 links on the reference root. The Automatic reader also keeps unclaimed files in delegated trees. Main search for embedded ZIP members remains open. | Partial |
+| F9 | Save a human edit over a local manifest value, rescan and remove the original field. | A human edit wins on both detail paths and in physical projections. A withdrawn manifest publisher is marked stale and leaves search. The local product ID is searchable. Active versus historical shortcut removal and a general clear action remain open. | Partial |
+| F10 | Add a photo library, repeat Packs search and reopen its saved view. | Photo collapse runs within the result projection. Lead project files no longer duplicate their parent in Packs. The saved mode, lower-level photo coverage, and exact parent lookup passed. Facets still need an emitted-result review. | Partial |
 | F11 | Embed a record, edit the prepared input and repeat semantic search. | Exclude old prepared revisions until replacement and fall back to keyword. | Open |
 | F12 | Change read access between context pages and use a long UTF-8 RPC identifier under a small budget. | Revalidate paging against current ordering and rights, and measure complete serialized success and failure responses. | Open |
 | F13 | Exercise 5,000 mixed records with three concurrent readers during repeated scans. | Meet approved p95 budgets and verify source I/O savings without weakening permissions, detection or freshness. | Open |
 | F14 | Relocate a catalog copy and match paths on a substituted source root. | Reject unexplained changes, rehearse upgrade, restart, rollback and recovery on the intended host. | Open |
-| F15 | Split a product and refresh. | Locate and reverse the current decision from the refreshed product page. | Open |
+| F15 | Split a product and refresh. | The server returns the current reversible decision ID. Contents stays accessible after a split, and undo is constrained to the current decision on that product. Rescan and stale undo tests passed. Browser refresh verification remains open. | Implemented |
 | F16 | Browse and retrieve in desktop and 390-pixel views. | Gallery-first navigation, less control density and verified browser work with before-and-after screenshots. | Open |
 | F17 | Compare Unreal badges to available releases, and media facts to agent context. | Show the evidence and limits of compatibility and use shared metadata for duration and version selection. | Open |
 | F18 | Compare displayed Enrich and Schedule controls with actual runtime behavior. | Describe supported operations accurately and keep one up-to-date verification table. | Open |
 | F19 | Trace the old sequence preview and pruner helpers against live hooks. | Remove demonstrably unused helpers after callers migrate. Preserve legacy readers that still have callers. | Deferred |
+
+Pass 2 targeted Windows verification passed 29 tests and the production frontend build. The frozen Pass 2 tree passed all 177 Windows backend tests in 307.94 seconds.
 
 ## External verification
 

@@ -243,7 +243,7 @@ def is_unreal_library_container(
     files: list[os.DirEntry],
 ) -> SubtreeDelegation | None:
     """Detect an embedded Unreal Engine asset repository/category tree to delegate to discover_unreal()."""
-    if not relative or not dirs:
+    if not dirs:
         return None
     name_low = directory.name.casefold().strip()
     dir_names_lower = {d.name.casefold() for d in dirs}
@@ -318,7 +318,9 @@ def delegate_unreal_subtree(
     sub_root = root / prefix
     sub_target: str | None = None
     if target is not None:
-        if target == prefix:
+        if not prefix:
+            sub_target = target
+        elif target == prefix:
             sub_target = None
         elif target.startswith(prefix + "/"):
             sub_target = target[len(prefix) + 1 :]
@@ -329,7 +331,7 @@ def delegate_unreal_subtree(
 
     def _rebase(rel: str) -> str:
         clean = rel.strip("/")
-        return f"{prefix}/{clean}" if clean else prefix
+        return "/".join(part for part in (prefix, clean) if part)
 
     def _rebased_progress(details: dict[str, Any]) -> None:
         if request.on_progress is None:
