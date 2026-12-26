@@ -9,10 +9,11 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.core.token_activity import record_token_activity
 from app.models.user import ApiToken, AuditLog, User, UserSession
 
 PBKDF2_ITERATIONS = 600_000
@@ -130,22 +131,24 @@ def resolve_api_token(db: Session, raw_token: str) -> tuple[User, ApiToken] | No
     if not raw_token:
         return None
     th = hash_token(raw_token)
-    token_obj = db.scalar(
-        select(ApiToken).where(ApiToken.token_hash == th, ApiToken.is_active.is_(True))
-    )
-    if token_obj is None:
+    match = db.execute(
+        select(ApiToken, User)
+        .join(User, User.id == ApiToken.user_id)
+        .where(ApiToken.token_hash == th, ApiToken.is_active.is_(True), User.is_active.is_(True))
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if match is None:
         return None
+    token_obj, user = match
+    now = _utcnow()
     if token_obj.expires_at is not None:
         exp = token_obj.expires_at
         if exp.tzinfo is None:
             exp = exp.replace(tzinfo=timezone.utc)
-        if exp < _utcnow():
+        if exp < now:
             return None
-    user = db.get(User, token_obj.user_id)
-    if user is None or not user.is_active:
-        return None
-    token_obj.last_used_at = _utcnow()
-    db.commit()
+    bind = db.get_bind()
+    record_token_activity(bind if isinstance(bind, Engine) else bind.engine, token_obj, now)
     return user, token_obj
 
 

@@ -1,22 +1,63 @@
 """Source contexts remain independent when content or occurrences are shared."""
 
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select, update
 
 from app.config import get_settings
-from app.core.security import create_api_token
+from app.core.security import create_api_token, resolve_api_token
+from app.core.token_activity import flush_token_activity
 from app.mcp_server.server import McpAuthError, invoke_tool
 from app.models.asset import Asset, AssetPreview, AssetVersion
 from app.models.catalog import CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
 from app.models.job import AppSetting, BackgroundJob
 from app.models.library import Library
 from app.models.taxonomy import AssetTag, Collection, CollectionAsset, Tag
-from app.models.user import User
+from app.models.user import ApiToken, User
 from app.services.catalog import sync_physical_item
 from app.services.catalog_access import Operation, relationship_access
 from app.services.search import sync_asset_fts
+
+
+def test_token_reads_remain_read_only_and_revocation_is_live(app_client):
+    _, factory, _ = app_client
+    with factory() as db:
+        user = db.scalar(select(User).where(User.username == "artist"))
+        raw, token = create_api_token(db, user, "activity", ["search"])
+        token_id, user_id = token.id, user.id
+        engine = db.get_bind()
+    statements = []
+
+    def capture(_conn, _cursor, statement, _params, _ctx, _many):
+        statements.append(statement)
+
+    with engine.connect() as writer:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            with factory() as db:
+                assert resolve_api_token(db, raw)[1].last_used_at is None
+                assert resolve_api_token(db, raw)[0].id == user_id
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+            writer.rollback()
+    assert len(statements) == 2
+    assert all(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+    flush_token_activity(engine)
+
+    with factory() as db:
+        assert db.get(ApiToken, token_id).last_used_at is not None
+        assert resolve_api_token(db, raw) is not None
+        with engine.begin() as connection:
+            connection.execute(update(ApiToken).where(ApiToken.id == token_id).values(
+                expires_at=datetime.now(timezone.utc) - timedelta(days=1),
+            ))
+        assert resolve_api_token(db, raw) is None
+        with engine.begin() as connection:
+            connection.execute(update(ApiToken).where(ApiToken.id == token_id).values(expires_at=None, is_active=False))
+        assert resolve_api_token(db, raw) is None
 
 
 def test_duplicate_bytes_and_shared_occurrence_keep_source_permissions(app_client, tmp_path: Path):

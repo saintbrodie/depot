@@ -818,14 +818,24 @@ def _fit_context_wire_envelope(
 
 def run_stdio_server() -> None:
     """Minimal JSON-RPC 2.0 MCP stdio server (supports local DB or remote HTTP bridge mode)."""
+    mode = os.environ.get("DEPOT_MCP_MODE", "local").strip().lower()
+    if mode in ("http", "remote"):
+        _run_stdio_requests(use_remote=True)
+    else:
+        from app.core.token_activity import token_activity_writer
+        from app.database import get_engine
+
+        with token_activity_writer(get_engine()):
+            _run_stdio_requests(use_remote=False)
+
+
+def _run_stdio_requests(*, use_remote: bool) -> None:
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     token = os.environ.get("DEPOT_API_TOKEN")
     base_url = os.environ.get("DEPOT_BASE_URL", "http://127.0.0.1:8000")
-    mode = os.environ.get("DEPOT_MCP_MODE", "local").strip().lower()
-    use_remote = mode in ("http", "remote")
 
     factory = None
     if not use_remote:

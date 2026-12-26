@@ -15,6 +15,7 @@ from PIL import Image
 from app.api import admin, ai, assets, auth, downloads, exports, libraries, media, organization, photos
 from app.config import PROJECT_ROOT, get_settings
 from app.core.logging import setup_logging
+from app.core.token_activity import token_activity_writer
 from app.database import get_engine, get_session_factory
 from app.services.jobs import job_worker
 from app.services.schema import catalog_lock, catalog_path
@@ -34,11 +35,12 @@ async def lifespan(_app: FastAPI):
         factory = get_session_factory()
         with factory() as db:
             seed_defaults(db)
-        await job_worker.start()
-        try:
-            yield
-        finally:
-            await job_worker.stop()
+        with token_activity_writer(engine):
+            await job_worker.start()
+            try:
+                yield
+            finally:
+                await job_worker.stop()
 
 
 def create_app() -> FastAPI:
