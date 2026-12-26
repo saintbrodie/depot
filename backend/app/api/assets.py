@@ -55,7 +55,7 @@ from app.services.folder_context import build_folder_browser
 from app.services.folder_delivery import BundleError, resolve_folder_plan
 from app.services.jobs import enqueue_job
 from app.services.photo_groups import photo_membership
-from app.services.search import CursorMismatchError, search_assets, search_components, sync_asset_fts
+from app.services.search import CursorMismatchError, bump_catalog_generation, search_assets, search_components, sync_asset_fts
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 search_router = APIRouter(prefix="/api/search", tags=["search"])
@@ -129,6 +129,9 @@ def search_context_endpoint(
         raise HTTPException(status_code=422, detail=msg) from exc
 
 
+MetadataField = Literal["title", "description", "publisher", "category_slug", "subcategory", "ue_versions"]
+
+
 class AssetUpdateRequest(BaseModel):
     title: str | None = None
     description: str | None = None
@@ -136,6 +139,7 @@ class AssetUpdateRequest(BaseModel):
     category_slug: str | None = None
     subcategory: str | None = None
     ue_versions: list[str] | None = None
+    clear_overrides: list[MetadataField] = Field(default_factory=list, max_length=6)
 
 
 class BulkActionRequest(BaseModel):
@@ -337,14 +341,31 @@ def list_assets(
         "catalog_generation": result.get("catalog_generation", 1),
         "next_cursor": result.get("next_cursor"),
     }
-    if include_components:
+    if include_components or (result_mode == "files" and q and q.strip()):
+        container_filters = []
+        if category:
+            container_filters.append(Asset.category_id.in_(select(Category.id).where(Category.slug == category)))
+        if subcategory:
+            container_filters.append(Asset.subcategory == subcategory)
+        if publisher:
+            container_filters.append(Asset.publisher == publisher)
+        if ue_version:
+            container_filters.append(Asset.ue_versions_json.like(f'%"{ue_version}"%'))
+        if availability:
+            container_filters.append(Asset.availability_status == availability)
+        if favorites_only or collection_id or tag_slugs or has_preview is True or has_link is True:
+            # Archive members have no independent curation, preview or listing in this release.
+            container_filters.append(False)
         comp_result = search_components(
             db, q=q, library_id=library_id, folder=folder, kind=kind,
             package_format=package_format, application=application,
             page=page, page_size=page_size, viewer_id=user.id,
+            folder_recursive=folder_recursive, container_filters=tuple(container_filters),
+            min_size=min_size, max_size=max_size,
         )
         payload["components"] = _serialize_components(db, comp_result["rows"], user, request)
         payload["component_total"] = comp_result["total"]
+        payload["component_total_pages"] = comp_result["total_pages"]
     return payload
 
 
@@ -546,31 +567,49 @@ def update_asset(
     asset = require_asset(db, asset_id, admin)
 
     overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
-    if body.title is not None:
-        asset.title = body.title.strip()
-        asset.slug = slugify(asset.title)
-        overrides.add("title")
-    if body.description is not None:
-        asset.description = body.description
-        overrides.add("description")
-    if body.publisher is not None:
-        asset.publisher = body.publisher.strip() or None
-        overrides.add("publisher")
+    tech = json.loads(asset.technical_metadata_json or "{}")
+    baseline = tech.get("manual_override_baseline") or {}
+    updates = body.model_dump(exclude={"clear_overrides"}, exclude_none=True)
+    if set(body.clear_overrides).intersection(updates):
+        raise HTTPException(status_code=422, detail="A field cannot be edited and reset in the same request")
     if body.category_slug is not None:
         cat = db.scalar(select(Category).where(Category.slug == body.category_slug))
         if cat is None:
             raise HTTPException(status_code=400, detail="Unknown category")
-        asset.category_id = cat.id
-        overrides.add("category_id")
-    if body.subcategory is not None:
-        asset.subcategory = body.subcategory.strip() or None
-        overrides.add("subcategory")
+        updates["category_slug"] = cat.id
+    for name in ("title", "publisher", "subcategory"):
+        if name in updates:
+            updates[name] = updates[name].strip() or ("" if name == "title" else None)
     if body.ue_versions is not None:
-        asset.ue_versions_json = json.dumps(sorted(set(body.ue_versions)))
-        overrides.add("ue_versions")
+        updates["ue_versions"] = json.dumps(sorted(set(body.ue_versions)))
 
+    for field in body.clear_overrides:
+        key = "category_id" if field == "category_slug" else field
+        attr = "ue_versions_json" if field == "ue_versions" else key
+        if key not in overrides:
+            continue
+        if key not in baseline:
+            raise HTTPException(status_code=409, detail=f"Scan the library to recover the catalog value for {field}")
+        setattr(asset, attr, baseline.pop(key))
+        overrides.remove(key)
+    for field, value in updates.items():
+        key = "category_id" if field == "category_slug" else field
+        attr = "ue_versions_json" if field == "ue_versions" else key
+        if key not in overrides:
+            baseline[key] = getattr(asset, attr)
+        setattr(asset, attr, value)
+        overrides.add(key)
+    if "title" in updates or "title" in body.clear_overrides:
+        asset.slug = slugify(asset.title)
+
+    if baseline:
+        tech["manual_override_baseline"] = baseline
+    else:
+        tech.pop("manual_override_baseline", None)
+    asset.technical_metadata_json = json.dumps(tech)
     asset.manual_override_fields_json = json.dumps(sorted(overrides))
     sync_asset_fts(db, asset.id)
+    bump_catalog_generation(db)
     db.commit()
     db.refresh(asset)
     log_audit(db, "asset_edit", "asset", asset.id, user=admin, ip_address=get_client_ip(request))

@@ -21,7 +21,7 @@ from app.services.descriptors import DescriptorInfo, clean_asset_title, is_epic_
 from app.services.discovery import (
     DEFAULT_DISCOVERY_CONFIG, DEFAULT_RUNTIME_EXCLUDE_NAMES, DESCRIPTOR_EXTENSIONS, ordered_archive_parts,
     UE_CONTENT_SUBDIRS, DiscoveryTraversal,
-    DiscoveredAsset, DiscoveredPreview, DiscoveredVersion, TraversalStopped, _build_asset_from_archive_group,
+    DiscoveredAsset, DiscoveredVersion, TraversalStopped, _build_asset_from_archive_group,
     _build_asset_from_directory, _collect_local_previews, _compute_fingerprint, _fast_scandir_size,
     _group_files_and_archives, _scan_dir_children, _unsafe_source_entry, merge_discovery_config,
 )
@@ -30,7 +30,7 @@ from app.services.handler_contracts import (
     AssetHandler, DiscoveryRequest, DiscoveryResult, GroupMemberObservation, GroupObservation,
     GroupResult, ReadOnlyLibrary, RelationshipObservation, ScanStatus,
 )
-from app.services.photography import PHOTO_FORMATS, PhotographyHandler, _photo_item
+from app.services.photography import PhotographyHandler, _photo_item
 from app.services.platform_adapters import (
     NEVER_COLLAPSE_CONTAINER_NAMES,
     delegate_unreal_subtree,
@@ -497,137 +497,6 @@ def _classify_loose(
                                     info.st_size, info.st_mtime, True)],
         kind=result.kind, handler_id="automatic", applications=result.applications,
     )
-
-
-def _extract_image_sequences(
-    root: Path,
-    directory: Path,
-    loose: list[os.DirEntry],
-) -> tuple[list[DiscoveredAsset], list[os.DirEntry]]:
-    """Collapse contiguous numbered render/VFX frame sequences (>= 8 frames) into one asset card."""
-    if len(loose) < _MIN_SEQUENCE_FRAMES:
-        return [], loose
-
-    buckets: dict[tuple[str, str], list[tuple[int, str, os.DirEntry]]] = defaultdict(list)
-    non_candidates: list[os.DirEntry] = []
-
-    for entry in loose:
-        ext = file_extension(entry.name)
-        if ext not in _SEQUENCE_EXTS:
-            non_candidates.append(entry)
-            continue
-        stem = os.path.splitext(entry.name)[0]
-        match = _SEQUENCE_FRAME_RE.match(stem)
-        if not match:
-            non_candidates.append(entry)
-            continue
-        raw_prefix = match.group("prefix").strip(" _.-")
-        num_str = match.group("num")
-        if not raw_prefix or raw_prefix.casefold() in _CAMERA_ROLL_PREFIXES:
-            non_candidates.append(entry)
-            continue
-        buckets[(raw_prefix.casefold(), ext)].append((int(num_str), raw_prefix, entry))
-
-    sequences: list[DiscoveredAsset] = []
-    remaining: list[os.DirEntry] = list(non_candidates)
-
-    for (_prefix_key, ext), items in sorted(buckets.items()):
-        if len(items) < _MIN_SEQUENCE_FRAMES:
-            remaining.extend(entry for _, _, entry in items)
-            continue
-        items.sort(key=lambda t: (t[0], t[2].name.casefold()))
-        frame_nums = [t[0] for t in items]
-        span = frame_nums[-1] - frame_nums[0]
-        # Require dense/contiguous frame numbering (not random unrelated IDs)
-        if len(set(frame_nums)) < _MIN_SEQUENCE_FRAMES or span > len(items) * 3:
-            remaining.extend(entry for _, _, entry in items)
-            continue
-
-        total_bytes = 0
-        latest_mtime: float | None = None
-        valid_entries: list[tuple[int, str, os.DirEntry]] = []
-        for frame_num, raw_prefix, entry in items:
-            try:
-                st = entry.stat(follow_symlinks=False)
-                total_bytes += st.st_size
-                if latest_mtime is None or st.st_mtime > latest_mtime:
-                    latest_mtime = st.st_mtime
-                valid_entries.append((frame_num, raw_prefix, entry))
-            except OSError:
-                continue
-        if len(valid_entries) < _MIN_SEQUENCE_FRAMES:
-            remaining.extend(entry for _, _, entry in items)
-            continue
-
-        # Pick the middle frame for representative thumbnail (avoids black fade-in on frame 0000/0001).
-        first_entry = valid_entries[0][2]
-        last_entry = valid_entries[-1][2]
-        mid_entry = valid_entries[len(valid_entries) // 2][2]
-        mid_rel = (directory / mid_entry.name).relative_to(root).as_posix()
-        display_prefix = clean_asset_title(valid_entries[0][1]) or valid_entries[0][1]
-        count = len(valid_entries)
-        frame_range = f"{valid_entries[0][0]}-{valid_entries[-1][0]}"
-        title = f"{display_prefix} ({count:,} frames)"
-        fingerprint = _compute_fingerprint(
-            mid_rel,
-            latest_mtime,
-            total_bytes,
-            f"image_sequence:1:{count}:{first_entry.name}:{last_entry.name}",
-        )
-        previews = [DiscoveredPreview("image", mid_rel, True)] if ext in PHOTO_FORMATS else []
-        cat_slug, subcat = infer_creative_category(mid_rel, "image_sequence", ext)
-        sequences.append(
-            DiscoveredAsset(
-                relative_path=mid_rel,
-                title=title,
-                original_name=f"{display_prefix} [{frame_range}].{ext}",
-                slug=slugify(display_prefix),
-                category_slug=cat_slug,
-                subcategory=subcat,
-                package_format=ext,
-                total_size_bytes=total_bytes,
-                file_count=count,
-                source_mtime=latest_mtime,
-                content_fingerprint=fingerprint,
-                technical_metadata={
-                    "discovery_reason": "image_sequence",
-                    "creative": {
-                        "kind": "image_sequence",
-                        "format": ext,
-                        "applications": (),
-                        "confidence": "high",
-                        "extension": ext,
-                        "revision": "1",
-                    },
-                    "sequence": {
-                        "frame_count": count,
-                        "first_frame": first_entry.name,
-                        "last_frame": last_entry.name,
-                        "middle_frame": mid_entry.name,
-                        "frame_range": frame_range,
-                    },
-                },
-                versions=[
-                    DiscoveredVersion(
-                        f"{ext.upper()} Sequence ({count:,} frames)",
-                        None,
-                        ext,
-                        mid_rel,
-                        [mid_rel],
-                        total_bytes,
-                        latest_mtime,
-                        True,
-                    )
-                ],
-                previews=previews,
-                kind="image_sequence",
-                handler_id="automatic",
-                applications=(),
-            )
-        )
-
-    remaining.sort(key=lambda e: e.name.lower())
-    return sequences, remaining
 
 
 def _build_creative_bundle_asset(

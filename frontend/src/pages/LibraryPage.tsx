@@ -6,6 +6,7 @@ import {
   Copy,
   CornerLeftUp,
   Filter,
+  FileArchive,
   Folder,
   FolderPlus,
   FolderTree as FolderTreeIcon,
@@ -39,6 +40,14 @@ import {
 
 interface Props {
   searchQuery: string;
+}
+
+interface ArchiveMemberResult {
+  id: string;
+  member_key: string;
+  container_asset_id: string;
+  container_title: string;
+  size_bytes: number | null;
 }
 
 type Shelf = 'all' | 'recent' | 'viewed' | 'downloaded' | 'favorites';
@@ -162,6 +171,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const photoSelectionGroups = useRef(new Map<string, string>());
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(0);
+  const [archiveMembers, setArchiveMembers] = useState<ArchiveMemberResult[]>([]);
+  const [archiveTotal, setArchiveTotal] = useState(0);
   const [loading, setLoading] = useState(true);
 
   const [sidebarOpen, setSidebarOpen] = useState(() => {
@@ -450,6 +461,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           downloaded: shelves.frequently_downloaded,
         };
         setItems(map[shelf]);
+        setArchiveMembers([]);
+        setArchiveTotal(0);
         setTotal(map[shelf].length);
         setTotalPages(1);
         if (!facetsLoadedRef.current) {
@@ -496,6 +509,9 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         search_mode_actual?: string;
         fallback_reason?: string | null;
         intent_reason?: string | null;
+        components?: ArchiveMemberResult[];
+        component_total?: number;
+        component_total_pages?: number;
       }>(`/api/assets?${params.toString()}`, { signal: controller.signal });
       if (reqId !== searchReqIdRef.current) return;
 
@@ -504,8 +520,10 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         else photoSelectionGroups.current.delete(asset.id);
       }
       setItems(res.items);
+      setArchiveMembers(res.components || []);
+      setArchiveTotal(res.component_total || 0);
       setTotal(res.total);
-      setTotalPages(res.total_pages);
+      setTotalPages(Math.max(res.total_pages, res.component_total_pages || 0));
       if (needFacets) {
         setFacets(res.facets);
         facetsLoadedRef.current = true;
@@ -1385,6 +1403,9 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
 
                 </span>
               )}
+              {archiveTotal > 0 && (
+                <span> · {archiveTotal.toLocaleString()} archive {archiveTotal === 1 ? 'member' : 'members'}</span>
+              )}
             </div>
           </div>
 
@@ -1679,6 +1700,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           }
 
           if (items.length === 0 && currentSubfolders.length === 0) {
+            if (archiveMembers.length > 0) return null;
             return (
               <div className="empty-state">
                 <h3>No assets found</h3>
@@ -1923,6 +1945,21 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
           );
         })()}
 
+        {!loading && archiveMembers.length > 0 && (
+          <section aria-label="Archive members">
+            <h2 className="folder-section-heading"><FileArchive size={15} /> Archive members</h2>
+            <ul className="zip-component-list">
+              {archiveMembers.map((member) => (
+                <li key={member.id}>
+                  <Link to={`/assets/${member.container_asset_id}?zip=${encodeURIComponent(member.member_key)}`}>
+                    {member.member_key}
+                  </Link>
+                  <small>{member.container_title}{member.size_bytes === null ? '' : ` · ${formatBytes(member.size_bytes)}`}</small>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
         {shelf === 'all' && totalPages > 1 && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, marginTop: 28 }}>
             <button

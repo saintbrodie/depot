@@ -51,7 +51,9 @@ def test_f9_edit_wins_and_removed_manifest_value_retires(app_client, tmp_path):
     login(client)
     pack = ids["Alpine Collection"]
     assert client.get("/api/assets", params={"library_id": lib, "q": "alpine-01"}).json()["total"] == 1
-    assert client.patch(f"/api/assets/{pack}", json={"description": "Human editorial choice"}).status_code == 200
+    assert client.patch(f"/api/assets/{pack}", json={
+        "description": "Human editorial choice", "title": "Editorial title", "ue_versions": ["5.4"],
+    }).status_code == 200
     manifest.write_text(json.dumps({
         "product_id": "alpine-01", "description": "Local replacement description",
     }), encoding="utf-8")
@@ -60,8 +62,24 @@ def test_f9_edit_wins_and_removed_manifest_value_retires(app_client, tmp_path):
     assert detail["description"] == "Human editorial choice"
     assert detail["provenance"]["description"]["provenance"] == "manual"
     assert detail["original_publisher"] is None
-    assert client.get(f"/api/assets/{pack}").json()["description"] == detail["description"]
+    asset = client.get(f"/api/assets/{pack}").json()
+    assert asset["description"] == detail["description"]
+    assert asset["title"] == detail["title"] == "Editorial title"
+    assert asset["slug"] == "editorial-title"
+    assert asset["ue_versions"] == ["5.4"]
     assert client.get("/api/assets", params={"library_id": lib, "q": "PeakCinema"}).json()["total"] == 0
+    assert client.patch(f"/api/assets/{pack}", json={
+        "description": "Conflicting edit", "clear_overrides": ["description"],
+    }).status_code == 422
+    restored = client.patch(f"/api/assets/{pack}", json={"clear_overrides": ["description"]})
+    assert restored.status_code == 200
+    assert restored.json()["description"] == "Local replacement description"
+    assert restored.json()["title"] == "Editorial title"
+    assert "description" not in restored.json()["manual_override_fields"]
+    again = client.get(f"/api/items/{pack}").json()
+    assert again["description"] == restored.json()["description"]
+    assert again["provenance"]["description"]["provenance"] == "local_fact"
+    assert client.get("/api/assets", params={"library_id": lib, "q": "replacement"}).json()["total"] == 1
 
 
 def test_f10_packs_and_saved_mode_survive_unrelated_photo_group(app_client, tmp_path):
@@ -78,7 +96,10 @@ def test_f10_packs_and_saved_mode_survive_unrelated_photo_group(app_client, tmp_
     write_jpeg(photo_root / "Pair.JPG")
     write_bayer_dng(photo_root / "Pair.DNG")
     scan_fixture(factory, photo_root, "photography")
-    assert [x["id"] for x in client.get("/api/assets", params=params).json()["items"]] == [pack]
+    result = client.get("/api/assets", params=params).json()
+    assert [x["id"] for x in result["items"]] == [pack]
+    assert next(x["count"] for x in result["facets"]["libraries"] if x["id"] == lib) == 1
+    assert result["facets"]["formats"] == [{"value": result["items"][0]["package_format"], "count": 1}]
     saved = client.post("/api/smart-collections", json={
         "name": "Footage packs", "scope": "personal",
         "definition": {"library_id": lib, "q": "Peak.mov", "result_mode": "packs"},

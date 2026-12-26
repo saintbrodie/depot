@@ -495,7 +495,7 @@ export const StorageLibrariesPage: React.FC = () => {
                           disabled={isScanning}
                           title={
                             hasBeenScanned
-                              ? 'Incremental rescan — only reads new or modified files'
+                              ? 'Scan for additions, changes and missing files'
                               : 'Scan library to discover and index assets'
                           }
                         >
@@ -509,7 +509,7 @@ export const StorageLibrariesPage: React.FC = () => {
                       className="btn btn-sm"
                       onClick={() => triggerEnrich(lib, true)}
                       disabled={isEnriching}
-                      title="Fetch missing previews, descriptions, publishers, and tags for un-enriched assets"
+                      title="Recheck catalog metadata and managed previews"
                     >
                       {isEnriching ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
                       {isEnriching ? 'Refreshing…' : 'Refresh metadata'}
@@ -1061,7 +1061,11 @@ export const StorageLibrariesPage: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!relocPreview?.accessible}
+              disabled={
+                !relocPreview?.accessible ||
+                relocPreview.new_root_path !== relocPath.trim() ||
+                Boolean(relocPreview.unknown_count || relocPreview.changed_samples?.length)
+              }
               onClick={applyRelocate}
             >
               Apply Relocation
@@ -1080,7 +1084,10 @@ export const StorageLibrariesPage: React.FC = () => {
             </div>
             <div className="field">
               <label htmlFor="reloc-new-root">New Root Path</label>
-              <input id="reloc-new-root" className="input mono" value={relocPath} onChange={(e) => setRelocPath(e.target.value)} />
+              <input id="reloc-new-root" className="input mono" value={relocPath} onChange={(e) => {
+                setRelocPath(e.target.value);
+                setRelocPreview(null);
+              }} />
             </div>
             <div className="field">
               <label htmlFor="reloc-new-unc">New UNC Path (optional)</label>
@@ -1098,7 +1105,7 @@ export const StorageLibrariesPage: React.FC = () => {
                   <>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
                       <div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>Matched</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>Matching paths</div>
                         <div className="mono" style={{ fontSize: 22, fontWeight: 700, color: '#6ee7b7' }}>{relocPreview.matched_count}</div>
                       </div>
                       <div>
@@ -1111,6 +1118,21 @@ export const StorageLibrariesPage: React.FC = () => {
                       </div>
                     </div>
 
+                    {relocPreview.changed_samples?.length > 0 ? (
+                      <div role="alert">
+                        <strong>Changed files blocked this relocation</strong>
+                        <ul>{relocPreview.changed_samples.map((path: string) => <li key={path}>{path}</li>)}</ul>
+                      </div>
+                    ) : (
+                      <div className="text-muted">
+                        {relocPreview.compared_files > 0
+                          ? `${relocPreview.compared_files} sampled files matched by content.`
+                          : 'No files could be compared by content. Check the new root before applying.'}
+                      </div>
+                    )}
+                    {relocPreview.unknown_count > 0 && (
+                      <div role="alert">Some paths could not be verified. Check access to the new root.</div>
+                    )}
                     {Array.isArray(relocPreview.missing_samples) && relocPreview.missing_samples.length > 0 && (
                       <div>
                         <div style={{ fontSize: 12, fontWeight: 600, color: '#fda4af', marginBottom: 4 }}>

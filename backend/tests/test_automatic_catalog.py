@@ -699,6 +699,11 @@ def test_m55_contextual_facets_denied_subtree_and_zip_component_search(app_clien
     combined = client.get("/api/assets", params={"q": "OakAlbedo", "library_id": library_id, "include_components": "true"}).json()
     assert combined["component_total"] == 2
     assert {c["id"] for c in combined["components"]} == {by_container[kit_a_id]["id"], by_container[kit_b_id]["id"]}
+    main_files = {"q": "KitA.zip/maps/OakAlbedo.png", "library_id": library_id, "result_mode": "files"}
+    exact = client.get("/api/assets", params=main_files).json()
+    assert exact["component_total"] == 1
+    assert exact["components"][0]["id"] == by_container[kit_a_id]["id"]
+    assert client.get("/api/assets", params={**main_files, "folder": "Graphics"}).json()["component_total"] == 0
     assert client.get("/api/assets/components", params={"q": "Plan"}).json()["total"] == 0
 
     # Grant known license & export scope on KitA.zip, export using component ID.
@@ -738,6 +743,7 @@ def test_m55_contextual_facets_denied_subtree_and_zip_component_search(app_clien
         db.commit()
     after = client.get("/api/assets/components", params={"q": "OakAlbedo", "library_id": library_id}).json()
     assert [item["container_asset_id"] for item in after["items"]] == [kit_b_id]
+    assert client.get("/api/assets", params=main_files).json()["components"] == []
     assert client.post(
         f"/api/assets/{kit_a_id}/exports", json={"member_ids": [by_container[kit_a_id]["id"]]}, headers=auth,
     ).status_code == 404

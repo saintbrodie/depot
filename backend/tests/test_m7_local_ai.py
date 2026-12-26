@@ -373,6 +373,21 @@ def test_m73_rrf_ranking_hybrid_image_query_similarity_and_access_isolation(app_
     ).json()
     assert all(i["id"] != secret_b for i in img_q["items"])
     assert any(i["id"] == red_a for i in img_q["items"])
+    with factory() as db:
+        stale = db.scalar(select(CatalogVector).where(
+            CatalogVector.asset_id == red_a, CatalogVector.modality == "text", CatalogVector.is_active.is_(True),
+        ))
+        stale.input_revision = "obsolete-prepared-input"
+        db.get(CatalogOccurrence, red_a).allowed_operations_json = '["search","preview"]'
+        db.commit()
+    denied = client.get(f"/api/assets/{red_a}/similar", params={"modality": "image"}).json()
+    assert denied["items"] == [] and denied["unavailable_reason"] == "source_vector_unavailable"
+    with factory() as db:
+        db.get(CatalogOccurrence, red_a).allowed_operations_json = '["search","preview","analyze"]'
+        db.commit()
+    semantic = client.get("/api/assets", params={"q": "red", "mode": "semantic", "library_id": lib_a}).json()
+    assert semantic["search_mode_actual"] == "semantic"
+    assert [item["id"] for item in semantic["items"]] == [blue_a]
 
 
 def test_m74_outbound_payload_privacy_photo_isolation_and_review_protection(app_client, tmp_path):

@@ -1281,6 +1281,9 @@ def _reconcile_local_product_fields(
     }
     observed = {name: evidence.get(name) for name in ("description", "publisher", "license", "local_product_id")}
     reindex = False
+    tech = json.loads(asset.technical_metadata_json or "{}")
+    original_baseline = tech.get("manual_override_baseline") or {}
+    baseline = original_baseline.copy()
     for name, value in observed.items():
         current = existing.get(name)
         previous_value = json.loads(current.value_json) if current else None
@@ -1292,13 +1295,17 @@ def _reconcile_local_product_fields(
                 db, item.id, source_id=src_key, field_name=name, value=value, revision=revision,
                 provenance="local_fact", evidence=str(evidence.get("manifest_file") or "local_documentation"),
             )
-        if name in ("description", "publisher") and name not in overrides:
+        if name in ("description", "publisher"):
             old = getattr(asset, name)
             replacement = value or ("" if name == "description" else None)
-            if (value or old == previous_value) and old != replacement:
+            if name in overrides and (value or current is not None):
+                baseline[name] = replacement
+            elif name not in overrides and (value or old == previous_value) and old != replacement:
                 setattr(asset, name, replacement)
                 reindex = True
-    tech = json.loads(asset.technical_metadata_json or "{}")
+    if baseline != original_baseline:
+        tech["manual_override_baseline"] = baseline
+        asset.technical_metadata_json = json.dumps(tech)
     if tech.get("local_product_evidence") != evidence:
         tech["local_product_evidence"] = evidence
         asset.technical_metadata_json = json.dumps(tech)

@@ -68,6 +68,10 @@ Admin endpoints enforce `role == "admin"`. Bearer calls also require the `admin`
 
 Set delivery through `POST /api/items/{item_id}/deliver` requires the selection revision from `delivery-plan`. Send the same scope, version, occurrence and selected ZIP members. A changed directory inventory or selection revision requires a fresh plan. The legacy directory download also validates the current inventory before serving bytes.
 
+Text queries in Files mode include authorized ZIP member matches in `components`. Use `component_total` and `component_total_pages` for that result list. To retrieve a member, use its container's selected export operation with the member ID.
+
+An administrator can restore catalog metadata with `PATCH /api/assets/{id}` and a `clear_overrides` list of field names. The names are `title`, `description`, `publisher`, `category_slug`, `subcategory` and `ue_versions`. A scan can recover a missing baseline for an older override. An individual request may edit and restore different fields.
+
 An administrator may register an affirmative decision for local analysis of an individual source with `PUT /api/ai/assets/{asset_id}/analysis-permission` and `{"allow": true}`. Use this only after reviewing the source rights. Approval grants analysis for that occurrence and leaves export rights unchanged. Send `{"allow": false}` to withdraw approval. The processing mode must also be enabled for the library and the operation approved for the selected host.
 
 ## Photography

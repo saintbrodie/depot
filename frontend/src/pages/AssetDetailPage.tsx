@@ -14,7 +14,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   api,
   cleanDisplayText,
@@ -39,6 +39,8 @@ type GalleryBackdrop = 'dark' | 'mid' | 'checker';
 
 export const AssetDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
+  const zipMember = searchParams.get('zip') || '';
   const { user, isGuest, notify } = useAuth();
   const [asset, setAsset] = useState<AssetDetail | null>(null);
   const [productDetail, setProductDetail] = useState<ProductDetail | null>(null);
@@ -73,6 +75,7 @@ export const AssetDetailPage: React.FC = () => {
   const [editDesc, setEditDesc] = useState('');
   const [editPublisher, setEditPublisher] = useState('');
   const [editCat, setEditCat] = useState('');
+  const [resetMetadataFields, setResetMetadataFields] = useState<string[]>([]);
   const [categories, setCategories] = useState<{ slug: string; name: string }[]>([]);
 
   const loadAsset = useCallback(async () => {
@@ -109,9 +112,9 @@ export const AssetDetailPage: React.FC = () => {
   useEffect(() => {
     setManifest(null);
     setManifestFilter('');
-    setTab('overview');
+    setTab(zipMember ? 'components' : 'overview');
     setManageOpen(false);
-  }, [id]);
+  }, [id, zipMember]);
 
   useEffect(() => {
     loadAsset();
@@ -508,28 +511,43 @@ export const AssetDetailPage: React.FC = () => {
     setEditDesc(asset.description);
     setEditPublisher(asset.publisher || '');
     setEditCat(asset.category?.slug || 'miscellaneous');
+    setResetMetadataFields([]);
     setEditOpen(true);
   };
 
   const saveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const updates = {
+      title: editTitle !== asset.title ? editTitle : undefined,
+      description: editDesc !== asset.description ? editDesc : undefined,
+      publisher: editPublisher !== (asset.publisher || '') ? editPublisher : undefined,
+      category_slug: editCat !== (asset.category?.slug || 'miscellaneous') ? editCat : undefined,
+    };
     try {
       const updated = await api<AssetDetail>(`/api/assets/${asset.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
-          title: editTitle,
-          description: editDesc,
-          publisher: editPublisher,
-          category_slug: editCat,
+          ...updates,
+          ...Object.fromEntries(resetMetadataFields.map((field) => [field, undefined])),
+          clear_overrides: resetMetadataFields,
         }),
       });
       setAsset({ ...asset, ...updated });
       setEditOpen(false);
-      notify('Metadata updated (protected from auto-overwrite)', 'success');
+      notify('Metadata saved', 'success');
     } catch (err: any) {
       notify(err.message || 'Failed to save metadata', 'error');
     }
   };
+
+  const editableMetadata = [
+    { field: 'title', override: 'title', label: 'Title' },
+    { field: 'category_slug', override: 'category_id', label: 'Category' },
+    { field: 'publisher', override: 'publisher', label: 'Publisher' },
+    { field: 'description', override: 'description', label: 'Description' },
+    { field: 'subcategory', override: 'subcategory', label: 'Subcategory' },
+    { field: 'ue_versions', override: 'ue_versions', label: 'Unreal versions' },
+  ].filter(({ override }) => asset.manual_override_fields.includes(override));
 
   const triggerReindex = async () => {
     setManageOpen(false);
@@ -1080,7 +1098,9 @@ export const AssetDetailPage: React.FC = () => {
               </div>
             )}
 
-            {tab === 'components' && <ZipExportPanel key={asset.id} assetId={asset.id} />}
+            {tab === 'components' && asset.zip_member_selection && (
+              <ZipExportPanel key={`${asset.id}:${zipMember}`} assetId={asset.id} initialQuery={zipMember} />
+            )}
 
             {tab === 'notes' && (
               <div className="panel">
@@ -1489,6 +1509,22 @@ export const AssetDetailPage: React.FC = () => {
             <label htmlFor="edit-desc">Description</label>
             <textarea id="edit-desc" className="textarea" rows={5} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
           </div>
+          {editableMetadata.length > 0 && (
+            <fieldset className="field">
+              <legend>Restore catalog values</legend>
+              {editableMetadata.map(({ field, label }) => (
+                <label key={field}>
+                  <input
+                    type="checkbox"
+                    checked={resetMetadataFields.includes(field)}
+                    onChange={(event) => setResetMetadataFields((current) => event.target.checked
+                      ? [...current, field]
+                      : current.filter((value) => value !== field))}
+                  /> {label}
+                </label>
+              ))}
+            </fieldset>
+          )}
         </form>
       </Modal>
 

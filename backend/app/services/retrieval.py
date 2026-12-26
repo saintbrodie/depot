@@ -99,7 +99,7 @@ def search_compatible_vectors(
         return []
     dims = len(query_vector)
     rows = db.execute(
-        select(CatalogVector.asset_id, CatalogVector.vector_json)
+        select(CatalogVector, Asset, AiLibraryPolicy)
         .join(Asset, Asset.id == CatalogVector.asset_id)
         .join(AiLibraryPolicy, AiLibraryPolicy.library_id == Asset.library_id)
         .where(
@@ -112,21 +112,46 @@ def search_compatible_vectors(
             source_analysis_access(),
             CatalogVector.asset_id.in_(eligible_ids),
             AiLibraryPolicy.allow_inference.is_(True),
+            AiLibraryPolicy.processing_mode.in_(("manual", "automatic")),
+            Asset.availability_status == "available",
         )
     ).all()
     best: dict[str, float] = {}
-    for asset_id, vec_json in rows:
+    current_revisions: dict[tuple[str, str, str | None], str | None] = {}
+    for vector, asset, policy in rows:
+        key = (asset.id, vector.preprocessing_revision, vector.host_id if modality == "image" else None)
+        if key not in current_revisions:
+            current_revisions[key] = _current_vector_revision(db, vector, asset, policy)
+        if current_revisions[key] != vector.input_revision:
+            continue
         try:
-            vec = json.loads(vec_json)
+            vec = json.loads(vector.vector_json)
         except ValueError:
             continue
         score = cosine_similarity(query_vector, vec)
         if score is None:
             continue
-        if asset_id not in best or score > best[asset_id]:
-            best[asset_id] = score
+        if asset.id not in best or score > best[asset.id]:
+            best[asset.id] = score
     ranked = sorted(best.items(), key=lambda pair: (-pair[1], pair[0]))
     return ranked[:limit]
+
+
+def _current_vector_revision(
+    db: Session, vector: CatalogVector, asset: Asset, policy: AiLibraryPolicy,
+) -> str | None:
+    from app.services.inference import (
+        PREPROCESSING_REVISION, build_safe_image_input, build_safe_text_input, get_library_ai_policy_record,
+    )
+
+    if vector.preprocessing_revision != PREPROCESSING_REVISION:
+        return None
+    scope = get_library_ai_policy_record(db, policy.library_id)["input_scope"]
+    if vector.modality == "text":
+        return build_safe_text_input(db, asset, input_scope=scope)[1]
+    host = db.get(InferenceHost, vector.host_id) if vector.host_id else None
+    prepared = build_safe_image_input(db, asset, host, input_scope=scope) if host is not None else None
+    return prepared[1] if prepared is not None else None
 
 
 def search_unreviewed_observations(
@@ -185,17 +210,26 @@ def find_similar_assets(
     if source is None:
         return {"items": [], "unavailable_reason": "asset_not_found"}
 
-    chosen = db.scalar(
-        select(CatalogVector)
+    selected = db.execute(
+        select(CatalogVector, AiLibraryPolicy)
+        .join(Asset, Asset.id == CatalogVector.asset_id)
+        .join(AiLibraryPolicy, AiLibraryPolicy.library_id == Asset.library_id)
         .where(
             CatalogVector.asset_id == source_asset_id,
             CatalogVector.modality == modality,
             CatalogVector.is_active.is_(True),
+            source_analysis_access(),
+            AiLibraryPolicy.allow_inference.is_(True),
+            AiLibraryPolicy.processing_mode.in_(("manual", "automatic")),
+            Asset.availability_status == "available",
         )
         .order_by(CatalogVector.created_at.desc())
         .limit(1)
-    )
-    if chosen is None:
+    ).first()
+    if selected is None:
+        return {"items": [], "modality": modality, "unavailable_reason": "source_vector_unavailable"}
+    chosen, policy = selected
+    if _current_vector_revision(db, chosen, source, policy) != chosen.input_revision:
         return {"items": [], "modality": modality, "unavailable_reason": "source_vector_unavailable"}
 
     try:

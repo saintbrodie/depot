@@ -31,10 +31,10 @@ const labels: Record<ExportJob['status'], string> = {
 const listPageSize = 100;
 const maximumSelection = 64;
 
-export default function ZipExportPanel({ assetId }: { assetId: string }) {
+export default function ZipExportPanel({ assetId, initialQuery = '' }: { assetId: string; initialQuery?: string }) {
   const [inventory, setInventory] = useState<Inventory>();
   const [selected, setSelected] = useState<string[]>([]);
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
   const [limit, setLimit] = useState(listPageSize);
   const [job, setJob] = useState<ExportJob>();
   const [error, setError] = useState('');

@@ -241,20 +241,15 @@ def _ensure_quick_local_preview(
     )
 
 
-def _prune_superseded_assets(db: Session, asset_ids: list[str]) -> int:
-    """Disabled in Phase 1A: normal scans must never hard-delete catalog history or curation."""
-    if asset_ids:
-        logger.warning(
-            "Suppressed destructive pruning of %d superseded asset(s); review boundary changes instead.",
-            len(asset_ids),
-        )
-    return 0
-
-
-def _is_legacy_sequence_anchor(db: Session, asset: Asset) -> bool:
+def _is_legacy_sequence_anchor(
+    db: Session, asset: Asset, sequence_assets: set[str] | None = None,
+) -> bool:
     """Return True if an existing Asset row is a pre-existing legacy image_sequence anchor."""
-    item = db.get(CatalogItem, asset.id)
-    if item is not None and item.kind == "image_sequence":
+    if sequence_assets is None:
+        sequence_assets = set(db.scalars(select(CatalogItem.asset_id).where(
+            CatalogItem.asset_id == asset.id, CatalogItem.kind == "image_sequence",
+        )))
+    if asset.id in sequence_assets:
         return True
     try:
         tech = json.loads(asset.technical_metadata_json or "{}")
@@ -281,6 +276,7 @@ def _upsert_discovered_asset(
     reconcile_versions: bool = True,
     warnings: list[str] | None = None,
     scan_assets: dict[str, Asset] | None = None,
+    sequence_assets: set[str] | None = None,
 ) -> str:
     """Upsert a discovered asset incrementally. Returns 'added' | 'updated' | 'skipped'."""
     existing = scan_assets.get(disc.relative_path) if scan_assets is not None else db.scalar(
@@ -295,7 +291,7 @@ def _upsert_discovered_asset(
     if existing is not None:
         # Phase 1A: Preserve pre-existing legacy image_sequence anchors occupying a frame's path;
         # skip conflicting frame overwrites with a review warning instead of destroying history.
-        if _is_legacy_sequence_anchor(db, existing) and disc.kind != "image_sequence":
+        if disc.kind != "image_sequence" and _is_legacy_sequence_anchor(db, existing, sequence_assets):
             existing.availability_status = "available"
             msg = (
                 f"Preserved legacy image_sequence anchor at {existing.relative_path}; "
@@ -306,6 +302,23 @@ def _upsert_discovered_asset(
             logger.warning(msg)
             return "skipped"
         photo_status_changed = False
+        overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
+        if overrides:
+            tech = json.loads(existing.technical_metadata_json or "{}")
+            old_baseline = tech.get("manual_override_baseline") or {}
+            resolved = cat_map.get(disc.category_slug) or cat_map.get("miscellaneous")
+            observed = {
+                "title": disc.title, "description": disc.description, "publisher": disc.publisher,
+                "category_id": resolved.id if resolved else None, "subcategory": disc.subcategory,
+                "ue_versions": json.dumps(disc.ue_versions),
+            }
+            baseline = {**old_baseline, **{
+                name: value for name, value in observed.items()
+                if name in overrides and (name not in {"description", "publisher"} or value or name not in old_baseline)
+            }}
+            if baseline != old_baseline:
+                tech["manual_override_baseline"] = baseline
+                existing.technical_metadata_json = json.dumps(tech)
         if disc.handler_id == "photography":
             prev_photo = json.loads(existing.technical_metadata_json or "{}").get("photography", {})
             next_photo = disc.technical_metadata.get("photography", {})
@@ -321,7 +334,6 @@ def _upsert_discovered_asset(
             and (coverage is None or coverage.covers(disc.relative_path))
         )
         if unchanged:
-            overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
             cat_updated = False
             resolved_cat = None
             if "category_id" not in overrides:
@@ -356,7 +368,6 @@ def _upsert_discovered_asset(
                 return "updated"
             return "skipped"
 
-        overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
         if "title" not in overrides:
             existing.title = disc.title
         if "description" not in overrides and disc.description and not existing.description:
@@ -373,13 +384,15 @@ def _upsert_discovered_asset(
             existing.subcategory = disc.subcategory
 
         existing.original_name = disc.original_name
-        existing.slug = disc.slug
+        if "title" not in overrides:
+            existing.slug = disc.slug
         existing.package_format = disc.package_format
         existing.total_size_bytes = disc.total_size_bytes
         existing.file_count = disc.file_count
         existing.source_mtime = disc.source_mtime
         existing.content_fingerprint = disc.content_fingerprint
-        existing.ue_versions_json = json.dumps(disc.ue_versions)
+        if "ue_versions" not in overrides:
+            existing.ue_versions_json = json.dumps(disc.ue_versions)
         # Preserve enriched technical metadata keys
         merged_meta = json.loads(existing.technical_metadata_json or "{}")
         merged_meta.update(disc.technical_metadata)
@@ -771,6 +784,11 @@ def scan_library(
         select(Asset).where(Asset.library_id == library.id)
         .options(selectinload(Asset.versions), selectinload(Asset.previews))
     )}
+    sequence_assets = set(db.scalars(select(CatalogItem.asset_id).where(
+        CatalogItem.library_id == library.id,
+        CatalogItem.kind == "image_sequence",
+        CatalogItem.asset_id.is_not(None),
+    )))
 
     # Commit positive observations first. No version reconciliation runs during this pass.
     if coverage.status == ScanStatus.CANCELLED:
@@ -782,7 +800,7 @@ def scan_library(
         seen_rel_paths.add(disc.relative_path)
         res = _upsert_discovered_asset(
             db, library, cat_map, disc, force=force, coverage=coverage,
-            reconcile_versions=False, warnings=warnings, scan_assets=scan_assets,
+            reconcile_versions=False, warnings=warnings, scan_assets=scan_assets, sequence_assets=sequence_assets,
         )
         if res == "added":
             added += 1
@@ -919,7 +937,7 @@ def scan_library(
                 a.availability_status = "missing"
                 marked_missing += 1
             _reconcile_versions(a, set(), coverage)
-        elif a.relative_path in seen_rel_paths and not _is_legacy_sequence_anchor(db, a):
+        elif a.relative_path in seen_rel_paths and not _is_legacy_sequence_anchor(db, a, sequence_assets):
             _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
     pruned_superseded = 0
 
