@@ -43,6 +43,8 @@ The sequence and context follow-up passed 17 focused catalog and delivery tests 
 
 The full integration run exposed a missing default on the new shortcut-retirement argument. Restoring the existing call contract passed all 17 focused identity, shortcut, migration and recovery tests. The original test expectations were retained. PowerShell checks, Bash syntax checks and the Compose configuration parse passed.
 
+The resumed correction checkpoint `e62dee2` passed all 185 Windows backend tests in 304.85 seconds. The production frontend build, PowerShell syntax, Bash syntax and Compose configuration checks passed. The browser replay checked the detected Unity version, its `ProjectVersion.txt` evidence and the unknown-dependencies label on desktop and at 390 × 844. Windows, Linux and Docker CI passed. GitHub cancelled the first macOS job before assigning a runner. The job was retried. [Checkpoint CI](https://github.com/saintbrodie/depot/actions/runs/51991168701)
+
 ### Concurrent scan regression
 
 The local Windows replays used 5,000 synthetic records, three readers and 102 successful timed responses per endpoint during repeated scanning. Each unchanged scan skipped all 5,000 records and still logged 4,999 source file-open events and 89 directory enumerations. The latest process working-set increase was 156.89 MiB. File-open counts are event counts. A separately instrumented 36-response replay on the earlier corrective tree measured 346 ms median in facets across 11 SQL calls. The sustained numbers below use the original, uninstrumented protocol.
