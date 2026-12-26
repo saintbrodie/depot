@@ -14,7 +14,7 @@ Use disposable databases and generated fixtures throughout development. Producti
 - `0011_delivery_snapshots`: Binds `asset_previews` to items/occurrences and adds `delivery_manifests`, `delivery_members`, and `download_history` delivery snapshot bindings.
 - `0012_item_search`: Adds item-keyed `items_fts` FTS5 index, `catalog_search_meta` generation counters for keyset cursor binding, and `catalog_folder_index` for maintained folder navigation.
 
-All backup and restore operations (`scripts/backup.ps1`, `scripts/restore.ps1`, `scripts/backup.sh`, `scripts/restore.sh`) use SQLite's online `.backup()` API (WAL-safe), verify `PRAGMA integrity_check` and `PRAGMA foreign_key_check`, refuse to restore while Depot holds `.depot-lock`, and remove stale `-wal`/`-shm` sidecars before restoring.
+The backup and restore scripts use SQLite's WAL-safe `.backup()` API and verify integrity and foreign keys. Restore also validates the registered Depot schema, holds `.depot-lock` through publication and requires an empty stopped destination without SQLite sidecars.
 
 ## Why the first migration needs care
 

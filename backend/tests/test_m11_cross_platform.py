@@ -373,6 +373,8 @@ def test_m11_remote_lan_inference_and_offline_resilience(app_client, tmp_path: P
         assert scan_library(db, lib_id, compute_dir_sizes=False)["status"] == "completed"
         asset_id = db.scalar(select(Asset.id).where(Asset.library_id == lib_id))
 
+    assert client.put(f"/api/ai/assets/{asset_id}/analysis-permission", json={"allow": True}).status_code == 200
+
     # Host 1: simulated macOS Apple Silicon Ollama host for embeddings.
     mac_host = client.post(
         "/api/ai/hosts",

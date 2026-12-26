@@ -34,7 +34,9 @@ from app.models.asset import Asset, AssetPreview
 from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence
 from app.models.library import Library
 from app.models.taxonomy import AssetNote, AssetTag, Category, Tag
-from app.services.catalog_access import Operation, asset_access, occurrence_access
+from app.services.catalog_access import (
+    Operation, asset_access, occurrence_access, preview_source, source_analysis_access,
+)
 from app.services.descriptors import slugify
 from app.services.folder_delivery import readonly_source_opener, regular_file_revision
 from app.services.handlers import library_reader
@@ -297,21 +299,10 @@ def _host_per_op_limits(host: InferenceHost) -> dict[str, int]:
 def _asset_inference_allowed(db: Session, asset: Asset) -> bool:
     if asset.availability_status != "available":
         return False
-    item = db.get(CatalogItem, asset.id)
+    item = db.scalar(select(CatalogItem).where(CatalogItem.asset_id == asset.id))
     if item is not None and item.kind == "software":
         return False
-    occ = db.get(CatalogOccurrence, asset.id)
-    if occ is not None:
-        if occ.allowed_operations_json is not None:
-            allowed = db.scalar(
-                select(CatalogOccurrence.id).where(
-                    CatalogOccurrence.id == asset.id,
-                    occurrence_access(CatalogOccurrence, Operation.SEARCH),
-                )
-            )
-            if allowed is None:
-                return False
-    return True
+    return db.scalar(select(Asset.id).where(Asset.id == asset.id, source_analysis_access())) is not None
 
 
 def build_safe_text_input(
@@ -444,6 +435,26 @@ def build_safe_image_input(
         return None
     cached_path = None
     for prev in previews:
+        if prev.state in ("stale", "revoked"):
+            continue
+        source, occurrence_id = preview_source(db, prev, asset)
+        if source is None or not _asset_inference_allowed(db, source):
+            continue
+        if source.id == asset.id and prev.source_relative_path not in (None, asset.relative_path) and (
+            not occurrence_id or db.scalar(select(CatalogOccurrence.id).where(
+                CatalogOccurrence.id == occurrence_id,
+                CatalogOccurrence.member_key != "",
+                occurrence_access(CatalogOccurrence, Operation.ANALYZE),
+                occurrence_access(CatalogOccurrence, Operation.PREVIEW),
+            )) is None
+        ):
+            continue
+        if db.scalar(select(CatalogOccurrence.id).where(
+            CatalogOccurrence.container_asset_id == source.id,
+            CatalogOccurrence.member_key == "",
+            occurrence_access(CatalogOccurrence, Operation.PREVIEW),
+        )) is None:
+            continue
         try:
             candidate = safe_resolve_under_root(str(settings.thumbnails_dir), prev.cached_filename)
             if candidate.is_file():

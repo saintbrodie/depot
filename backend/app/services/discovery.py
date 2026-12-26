@@ -37,7 +37,25 @@ DESCRIPTOR_EXTENSIONS = {".uproject", ".uplugin"}
 MULTIPART_FIRST_RE = re.compile(r"^(?P<base>.+?\.(?:7z|zip|rar))\.(?P<part>001)$", re.IGNORECASE)
 MULTIPART_CONT_RE = re.compile(r"^(?P<base>.+?\.(?:7z|zip|rar))\.(?P<part>\d{3})$", re.IGNORECASE)
 RAR_PART_FIRST_RE = re.compile(r"^(?P<base>.+?)\.part0*1\.rar$", re.IGNORECASE)
-RAR_PART_CONT_RE = re.compile(r"^(?P<base>.+?)\.part0*\d+\.rar$", re.IGNORECASE)
+RAR_PART_CONT_RE = re.compile(r"^(?P<base>.+?)\.part(?P<part>\d+)\.rar$", re.IGNORECASE)
+
+
+def ordered_archive_parts(paths: list[str]) -> list[str]:
+    """Return one contiguous series starting at part 1, or an empty list."""
+    numbered: list[tuple[int, str]] = []
+    series: set[tuple[str, str, bool]] = set()
+    for path in paths:
+        parent, _, name = path.rpartition("/")
+        rar = RAR_PART_CONT_RE.fullmatch(name)
+        match = rar or MULTIPART_CONT_RE.fullmatch(name)
+        if match is None:
+            return []
+        series.add((parent, match["base"].casefold(), rar is not None))
+        numbered.append((int(match["part"]), path))
+    numbered.sort()
+    if len(series) != 1 or [part for part, _ in numbered] != list(range(1, len(paths) + 1)):
+        return []
+    return [path for _, path in numbered]
 
 UE_CONTENT_SUBDIRS = {
     "content",

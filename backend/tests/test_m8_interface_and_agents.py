@@ -714,6 +714,9 @@ def test_m86_compact_agent_context_budgets_and_isolation(app_client, tmp_path: P
     fx = _seed_m8_fixture(factory, tmp_path)
 
     with factory() as db:
+        # The seeded observation represents evidence collected with source-level approval.
+        db.get(CatalogOccurrence, fx["footage_id"]).allowed_operations_json = '["search","preview","download","analyze"]'
+        db.commit()
         artist = db.get(User, fx["artist_id"])
         tok_search, _ = create_api_token(db, artist, name="ctx-search", scopes=["search"])
         tok_preview, _ = create_api_token(db, artist, name="ctx-preview", scopes=["search", "preview"])

@@ -364,7 +364,11 @@ def test_directory_delivery_same_size_preserved_mtime_edit_and_cancellation(app_
         asset_id = asset.id
 
     # First delivery gets AAAA
-    r1 = client.post(f"/api/items/{asset_id}/deliver", json={"scope": "directory_release"}, headers=headers)
+    route = f"/api/items/{asset_id}"
+    scope = {"scope": "directory_release"}
+    initial_plan = client.post(f"{route}/delivery-plan", json=scope, headers=headers)
+    old_selection = {**scope, "selection_revision": initial_plan.json()["selection_revision"]}
+    r1 = client.post(f"{route}/deliver", json=old_selection, headers=headers)
     assert r1.status_code == 200
     with zipfile.ZipFile(io.BytesIO(r1.content), "r") as zf:
         assert zf.read("UE_Box/Content/box.uasset") == b"\xc1\x83\x2a\x9eAAAA"
@@ -374,7 +378,10 @@ def test_directory_delivery_same_size_preserved_mtime_edit_and_cancellation(app_
     os.utime(target, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
 
     # Next delivery MUST NOT return stale cached AAAA bytes — must return fresh BBBB!
-    r2 = client.post(f"/api/items/{asset_id}/deliver", json={"scope": "directory_release"}, headers=headers)
+    assert client.post(f"{route}/deliver", json=old_selection, headers=headers).status_code == 409
+    current_plan = client.post(f"{route}/delivery-plan", json=scope, headers=headers)
+    selection = {**scope, "selection_revision": current_plan.json()["selection_revision"]}
+    r2 = client.post(f"{route}/deliver", json=selection, headers=headers)
     assert r2.status_code == 200
     with zipfile.ZipFile(io.BytesIO(r2.content), "r") as zf:
         assert zf.read("UE_Box/Content/box.uasset") == b"\xc1\x83\x2a\x9eBBBB"

@@ -19,7 +19,7 @@ from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.services.creative_formats import classify_file, file_extension, infer_creative_category, software_extension
 from app.services.descriptors import DescriptorInfo, clean_asset_title, is_epic_vault_manifest, parse_ue_descriptor, slugify
 from app.services.discovery import (
-    DEFAULT_DISCOVERY_CONFIG, DEFAULT_RUNTIME_EXCLUDE_NAMES, DESCRIPTOR_EXTENSIONS, MULTIPART_CONT_RE, RAR_PART_CONT_RE,
+    DEFAULT_DISCOVERY_CONFIG, DEFAULT_RUNTIME_EXCLUDE_NAMES, DESCRIPTOR_EXTENSIONS, ordered_archive_parts,
     UE_CONTENT_SUBDIRS, DiscoveryTraversal,
     DiscoveredAsset, DiscoveredPreview, DiscoveredVersion, TraversalStopped, _build_asset_from_archive_group,
     _build_asset_from_directory, _collect_local_previews, _compute_fingerprint, _fast_scandir_size,
@@ -388,16 +388,8 @@ def _recognize_unreal_zip(path: Path) -> bool:
 
 
 def _contiguous_parts(paths: list[os.DirEntry]) -> list[os.DirEntry]:
-    numbered = []
-    for entry in paths:
-        part = MULTIPART_CONT_RE.match(entry.name) or RAR_PART_CONT_RE.match(entry.name)
-        if part is None:
-            return []
-        numbered.append((int(part.group("part")), entry))
-    numbered.sort(key=lambda item: item[0])
-    if [number for number, _ in numbered] != list(range(1, len(numbered) + 1)):
-        return []
-    return [entry for _, entry in numbered]
+    by_name = {entry.name: entry for entry in paths}
+    return [by_name[name] for name in ordered_archive_parts(list(by_name))]
 
 
 def _dir_contains_unreal_payload(

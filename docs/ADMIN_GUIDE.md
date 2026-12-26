@@ -23,7 +23,7 @@ Run **More → Dry-Run Discovery** before scanning a newly connected library. It
 - Active job progress is shown inline on the Storage page and in the global job banner elsewhere.
 
 ### Backup & Restore
-Use `scripts/backup.ps1` / `scripts/restore.ps1` (Windows) or `scripts/backup.sh` / `scripts/restore.sh` (Linux/macOS). Backups use SQLite's WAL-safe online `.backup()` API and verify `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. Restores refuse to overwrite a database while Depot holds `.depot-lock` and clean stale `-wal`/`-shm` sidecars before writing.
+Use `scripts/backup.ps1` / `scripts/restore.ps1` (Windows) or `scripts/backup.sh` / `scripts/restore.sh` (Linux/macOS). Backups use SQLite's WAL-safe online `.backup()` API and verify `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. Restore to a new stopped destination on local storage. The command holds the catalog lock through publication and refuses existing databases or sidecars. Keep the previous catalog and its WAL together until the replacement is verified.
 
 ### Relocating a Library (Drive Letter or Server Change)
 When moving shares or switching from a mapped drive letter to a UNC path:

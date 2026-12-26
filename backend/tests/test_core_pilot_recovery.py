@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 import zipfile
 from contextlib import closing
@@ -192,6 +193,29 @@ def test_core_pilot_wal_backup_restore_lock_refusal_relocation_and_empty_mount(t
     assert ok_restore.returncode == 0, ok_restore.stderr + ok_restore.stdout
     assert restore_ms < 15_000.0
     assert _catalog_digest(db_b) == expected_digest
+
+    # F6: a stopped catalog can still have a committed transaction in a WAL.
+    populated = state_b / "populated.db"
+    shutil.copyfile(backup_file, populated)
+    subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+connection.execute("PRAGMA journal_mode=WAL")
+connection.execute("PRAGMA wal_autocheckpoint=0")
+connection.execute("UPDATE asset_notes SET content='Latest committed curation'")
+connection.commit()
+os._exit(0)
+""", str(populated)], check=True)
+    wal = populated.with_name(populated.name + "-wal")
+    assert wal.is_file()
+    saved = (populated.read_bytes(), wal.read_bytes())
+    populated_env = {**restore_env, "DEPOT_DATABASE_URL": f"sqlite:///{populated.as_posix()}"}
+    refusal = subprocess.run(restore_cmd, env=populated_env, capture_output=True, text=True, check=False)
+    assert refusal.returncode != 0
+    assert "empty destination" in refusal.stderr
+    assert saved == (populated.read_bytes(), wal.read_bytes())
+    with closing(sqlite3.connect(populated.as_uri() + "?mode=ro", uri=True)) as current:
+        assert current.execute("SELECT content FROM asset_notes").fetchone() == ("Latest committed curation",)
 
     # 4. Boot Depot against restored DB completely offline (all external providers off) and verify API + wrong/empty mount + relocation
     for k, v in env_b.items():

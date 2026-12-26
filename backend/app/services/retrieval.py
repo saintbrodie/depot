@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ai import AiLibraryPolicy, AiObservation, CatalogVector, InferenceHost
 from app.models.asset import Asset
-from app.services.catalog_access import Operation, asset_access, visible_asset
+from app.services.catalog_access import Operation, asset_access, source_analysis_access, visible_asset
 from app.services.inference_adapters import (
     InferencePolicyError,
     InferenceUnavailableError,
@@ -109,6 +109,7 @@ def search_compatible_vectors(
             CatalogVector.model_revision == model_revision,
             CatalogVector.dimensions == dims,
             CatalogVector.is_active.is_(True),
+            source_analysis_access(),
             CatalogVector.asset_id.in_(eligible_ids),
             AiLibraryPolicy.allow_inference.is_(True),
         )
@@ -145,6 +146,7 @@ def search_unreviewed_observations(
         .join(AiLibraryPolicy, AiLibraryPolicy.library_id == Asset.library_id)
         .where(
             AiObservation.status == "active",
+            source_analysis_access(),
             AiObservation.asset_id.in_(eligible_ids),
             AiLibraryPolicy.allow_inference.is_(True),
             AiLibraryPolicy.allow_unreviewed_retrieval.is_(True),

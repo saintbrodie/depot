@@ -189,7 +189,7 @@ Pass `--expose-lan` or `--port <port>` to `./scripts/start.sh` as needed.
 
 ```bash
 ./scripts/backup.sh                  # Consistent SQLite .backup() (WAL-safe)
-./scripts/restore.sh backups/depot_YYYYMMDD_HHMMSS.db   # Verifies integrity & FKs first
+DEPOT_DATABASE_URL=sqlite:////var/lib/depot-restore/depot.db ./scripts/restore.sh backups/depot_YYYYMMDD_HHMMSS.db
 ./scripts/update.sh                  # Backup-first deps + frontend rebuild + Alembic upgrade
 ```
 
@@ -242,4 +242,4 @@ Depot automatically detects Homebrew tools in `/opt/homebrew/bin` (`ffmpeg`, `ff
   docker compose -f docker/docker-compose.yml pull   # or --build
   docker compose -f docker/docker-compose.yml up -d
   ```
-- **Rollback:** Stop the container, restore `pre_upgrade.db` (removing any `-wal`/`-shm` sidecars), pin `DEPOT_IMAGE=ghcr.io/<owner>/<repo>:<previous-version>`, and run `docker compose -f docker/docker-compose.yml up -d`.
+- **Rollback** — stop the container and restore `pre_upgrade.db` into a new empty local data directory. Keep the current database and its sidecars together. Set Compose to the restored data directory and the matching pinned image, then start the container and verify the restored catalog.

@@ -613,7 +613,7 @@ def build_product_detail(
     show_path: bool = False,
 ) -> dict[str, Any] | None:
     """Authorized ProductDetail v1 projection usable for both physical and virtual items offline."""
-    from app.services.catalog_access import Operation, check_download_eligibility, visible_asset
+    from app.services.catalog_access import Operation, check_download_eligibility, preview_allowed, visible_asset
 
     item, asset, root_occ = resolve_catalog_item(db, item_id)
     if item is None:
@@ -786,7 +786,7 @@ def build_product_detail(
     gallery: list[dict[str, Any]] = []
     if show_previews and asset is not None and visible_asset(db, asset.id, user.id, Operation.PREVIEW) is not None:
         for p in sorted(asset.previews, key=lambda x: (not x.is_primary, x.media_type != "image", x.sort_order)):
-            if not p.cached_filename and not p.source_relative_path:
+            if not (p.cached_filename or p.source_relative_path) or not preview_allowed(db, p, asset, user.id):
                 continue
             gallery.append({
                 "id": p.id,

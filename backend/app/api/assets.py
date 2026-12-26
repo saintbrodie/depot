@@ -47,7 +47,7 @@ from app.services.catalog import (
 )
 from app.services.catalog_access import (
     Operation, asset_access, check_download_eligibility, intact_container_allowed,
-    occurrence_access, relationship_access, token_operations, visible_asset,
+    occurrence_access, preview_allowed, relationship_access, token_operations, visible_asset,
 )
 from app.services.descriptors import slugify
 from app.services.folder_context import build_folder_browser
@@ -668,7 +668,7 @@ def get_asset_previews(
                 "url": f"/api/media/thumbnails/{p.id}",
                 "is_primary": p.is_primary,
             }
-            for p in asset.previews
+            for p in asset.previews if preview_allowed(db, p, asset, user.id)
         ],
     }
 
@@ -1376,6 +1376,7 @@ def create_item_delivery_plan(
     """Side-effect-free delivery preview returning exact scope, entries, size, selection_revision, and any blocker."""
     from app.services.delivery import DeliveryError, plan_item_delivery
 
+    token = request_token(request)
     try:
         plan = plan_item_delivery(
             db,
@@ -1386,6 +1387,7 @@ def create_item_delivery_plan(
             selected_member_ids=body.selected_member_ids,
             occurrence_id=body.occurrence_id,
             token_scopes=_caller_token_scopes(request),
+            token_id=token.id if token else None,
         )
     except DeliveryError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -1401,9 +1403,8 @@ def execute_item_delivery(
     db: Session = Depends(get_db),
 ):
     """Execute a verified delivery plan (bound to selection_revision if provided) and stream exact bytes."""
-    from fastapi.responses import StreamingResponse
-    from app.api.downloads import BundleResponse, STREAM_CHUNK, _stream_file_range, _stream_handle_range, attachment_header
-    from app.services.delivery import DeliveryError, execute_delivery_plan
+    from app.api.downloads import BundleResponse, FileTransferResponse, _stream_handle_range, attachment_header
+    from app.services.delivery import DeliveryError, execute_delivery_plan, record_direct_transfer
 
     tok = request_token(request)
     try:
@@ -1414,7 +1415,9 @@ def execute_item_delivery(
             scope=body.scope,
             version_id=body.version_id,
             selected_member_ids=body.selected_member_ids,
+            occurrence_id=body.occurrence_id,
             expected_selection_revision=body.selection_revision,
+            require_selection_revision=True,
             token_scopes=_caller_token_scopes(request),
             token_id=tok.id if tok else None,
             ip_address=get_client_ip(request),
@@ -1457,7 +1460,16 @@ def execute_item_delivery(
         resp.close = handle.close
         return resp
 
-    assert delivered.file_path is not None
+    handle = delivered.file_handle
+    assert handle is not None
+    user_id, ip = user.id, get_client_ip(request)
+
+    def record(sent: int, complete: bool) -> None:
+        record_direct_transfer(
+            asset_id=delivered.plan.asset_id, item_id=delivered.plan.item_id,
+            version_id=delivered.plan.version_id, user_id=user_id, filename=delivered.output_filename,
+            ip_address=ip, sent_bytes=sent, completed=complete, manifest_id=delivered.manifest_id,
+        )
     # Support HTTP Range + If-Range on verified single-file delivery
     range_header = request.headers.get("range")
     if_range = request.headers.get("if-range")
@@ -1480,6 +1492,8 @@ def execute_item_delivery(
                     start = max(0, delivered.size_bytes - int(e_str))
                     end = delivered.size_bytes - 1
                 if start >= delivered.size_bytes or start > end:
+                    handle.close()
+                    record(0, False)
                     raise HTTPException(status_code=416, detail="Requested range not satisfiable")
                 end = min(end, delivered.size_bytes - 1)
                 status_code = 206
@@ -1488,12 +1502,15 @@ def execute_item_delivery(
             except ValueError:
                 start, end, status_code = 0, delivered.size_bytes - 1, 200
 
-    return StreamingResponse(
-        _stream_file_range(delivered.file_path, start, end),
+    response = FileTransferResponse(
+        _stream_handle_range(handle, start, end),
         status_code=status_code,
         media_type=delivered.content_type,
         headers=headers,
     )
+    response.close = handle.close
+    response.record_transfer = record
+    return response
 
 
 @items_router.get("/{item_id}/members")

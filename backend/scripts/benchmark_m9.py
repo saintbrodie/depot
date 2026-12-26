@@ -328,7 +328,7 @@ def run_m9_benchmark(*, workload_files: int = 120) -> dict[str, Any]:
                 db.flush()
                 occ = db.get(CatalogOccurrence, a.id)
                 occ.license_status = "known"
-                occ.allowed_operations_json = json.dumps(["search", "preview", "download"])
+                occ.allowed_operations_json = json.dumps(["search", "preview", "download", "analyze"])
                 if idx_note := (rel.startswith("brand/") or rel.startswith("random/")):
                     db.add(AssetNote(asset_id=a.id, user_id=admin_id, content="PRIVATE_ADMIN_NOTE_M95", visibility="admin"))
                 if fmt == "png":
@@ -608,6 +608,7 @@ def run_phase5_brief_benchmark() -> dict[str, Any]:
     from app.main import create_app
     from app.models.ai import AiObservation, InferenceHost
     from app.models.asset import Asset
+    from app.models.catalog import CatalogOccurrence
     from app.models.library import Library
     from app.models.user import User
     from app.services.indexer import scan_library
@@ -728,6 +729,11 @@ def run_phase5_brief_benchmark() -> dict[str, Any]:
             lib_id = lib.id
             user_id = user.id
             scan_library(db, lib_id, compute_dir_sizes=False)
+            for occurrence in db.scalars(
+                select(CatalogOccurrence).join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+                .where(Asset.library_id == lib_id, CatalogOccurrence.member_key == "")
+            ):
+                occurrence.allowed_operations_json = '["search","preview","download","analyze"]'
             asset_by_rel = {
                 a.relative_path: a.id
                 for a in db.scalars(select(Asset).where(Asset.library_id == lib_id)).all()

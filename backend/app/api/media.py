@@ -16,7 +16,7 @@ from app.models.asset import AssetPreview
 from app.models.catalog import CatalogItem
 from app.models.library import Library
 from app.models.user import User
-from app.services.catalog_access import Operation, visible_asset
+from app.services.catalog_access import Operation, preview_allowed, preview_source, visible_asset
 from app.services.folder_delivery import BundleError, regular_file_revision
 from app.services.handlers import library_reader
 from app.services.schema import CatalogSchemaError
@@ -41,7 +41,6 @@ def serve_preview(
             raise HTTPException(status_code=404, detail="Preview not found")
     elif preview.item_id is not None:
         from sqlalchemy import select
-        from app.models.catalog import CatalogOccurrence
         from app.services.catalog_access import library_access
 
         item = db.get(CatalogItem, preview.item_id)
@@ -49,11 +48,10 @@ def serve_preview(
             select(Library.id).where(Library.id == item.library_id, library_access(Library.id, user.id, Operation.PREVIEW))
         ) is None:
             raise HTTPException(status_code=404, detail="Preview not found")
-        if preview.input_occurrence_id is not None:
-            occ = db.get(CatalogOccurrence, preview.input_occurrence_id)
-            if occ is None or visible_asset(db, occ.container_asset_id, user.id, Operation.PREVIEW) is None:
-                raise HTTPException(status_code=404, detail="Preview not found")
     else:
+        raise HTTPException(status_code=404, detail="Preview not found")
+
+    if not preview_allowed(db, preview, asset, user.id):
         raise HTTPException(status_code=404, detail="Preview not found")
 
     settings = get_settings()
@@ -100,6 +98,9 @@ def serve_preview(
 
     # 2. Local preview image or video read directly from read-only library root
     if preview.source_relative_path:
+        source, _ = preview_source(db, preview, asset)
+        if source is None or visible_asset(db, source.id, user.id, Operation.DOWNLOAD) is None:
+            raise HTTPException(status_code=404, detail="Preview file unavailable")
         lib = db.get(Library, asset.library_id)
         if lib:
             try:

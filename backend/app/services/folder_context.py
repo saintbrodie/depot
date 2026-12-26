@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.path_guard import normalize_relative_path
 from app.models.asset import Asset, AssetPreview
 from app.models.taxonomy import Category
-from app.services.catalog_access import Operation, asset_access
+from app.services.catalog_access import Operation, asset_access, preview_allowed
 
 
 def _format_summary(asset_count: int, top_formats: list[dict[str, Any]], cat_name: str | None) -> str:
@@ -180,13 +180,15 @@ def build_folder_browser(
                 perm_list = list(permitted_ids)
                 for start in range(0, len(perm_list), 500):
                     chunk = perm_list[start : start + 500]
-                    for pid, aid, is_primary in db.execute(
-                        select(AssetPreview.id, AssetPreview.asset_id, AssetPreview.is_primary)
+                    for preview, asset in db.execute(
+                        select(AssetPreview, Asset).join(Asset, Asset.id == AssetPreview.asset_id)
                         .where(AssetPreview.asset_id.in_(chunk), AssetPreview.media_type == "image")
                         .order_by(AssetPreview.is_primary.desc(), AssetPreview.sort_order.asc())
                     ).all():
-                        if aid not in preview_by_asset or is_primary:
-                            preview_by_asset[aid] = f"/api/media/thumbnails/{pid}"
+                        if asset.id not in preview_by_asset and (
+                            viewer_id is None or preview_allowed(db, preview, asset, viewer_id)
+                        ):
+                            preview_by_asset[asset.id] = f"/api/media/thumbnails/{preview.id}"
 
     subfolders: list[dict[str, Any]] = []
     for entry in sorted(sub_stats.values(), key=lambda e: e["name"].casefold()):

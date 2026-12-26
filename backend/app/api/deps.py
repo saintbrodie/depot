@@ -19,13 +19,13 @@ from app.core.security import (
     resolve_session_token,
 )
 from app.database import get_db
-from app.models.asset import Asset
+from app.models.asset import Asset, AssetPreview
 from app.models.job import AppSetting
 from app.models.library import Library
 from app.models.taxonomy import Favorite
 from app.models.user import ApiToken, User
 from app.services.catalog_access import (
-    Operation, asset_access, check_download_eligibility, token_operations, visible_asset,
+    Operation, asset_access, check_download_eligibility, preview_allowed, token_operations, visible_asset,
 )
 
 
@@ -235,12 +235,14 @@ def serialize_asset_summary(
     favorite_ids: set[str] | None = None,
     show_previews: bool = True,
     show_path: bool = True,
+    permitted_previews: list[AssetPreview] | None = None,
 ) -> dict[str, Any]:
+    previews = asset.previews if permitted_previews is None else permitted_previews
     primary_img = next(
-        (p for p in asset.previews if p.media_type == "image" and p.is_primary),
-        next((p for p in asset.previews if p.media_type == "image"), None),
+        (p for p in previews if p.media_type == "image" and p.is_primary),
+        next((p for p in previews if p.media_type == "image"), None),
     )
-    has_video = any(p.media_type == "video" for p in asset.previews)
+    has_video = any(p.media_type == "video" for p in previews)
     cat = asset.category
     lib = asset.library
     return {
@@ -316,8 +318,10 @@ def serialize_asset_detail(
     fav = db.scalar(
         select(Favorite.id).where(Favorite.user_id == user.id, Favorite.asset_id == asset.id)
     )
+    previews = [p for p in asset.previews if preview_allowed(db, p, asset, user.id)] if show_previews else []
     summary = serialize_asset_summary(
         asset, favorite_ids={asset.id} if fav else set(), show_previews=show_previews, show_path=show_path,
+        permitted_previews=previews,
     )
     lib = asset.library
 
@@ -400,7 +404,7 @@ def serialize_asset_detail(
                     "height": p.height,
                     "is_primary": p.is_primary,
                 }
-                for p in sorted(asset.previews, key=lambda x: (not x.is_primary, x.media_type != "image", x.sort_order))
+                for p in sorted(previews, key=lambda x: (not x.is_primary, x.media_type != "image", x.sort_order))
             ] if show_previews else [],
             "collections": collections,
             "notes": visible_notes,
@@ -429,6 +433,8 @@ def serialize_visible_assets(
     return [
         serialize_asset_summary(
             asset, favorite_ids=favorite_ids, show_previews=asset.id in previews, show_path=asset.id in paths,
+            permitted_previews=[p for p in asset.previews if preview_allowed(db, p, asset, user.id)]
+            if asset.id in previews else [],
         )
         for asset in assets
     ]

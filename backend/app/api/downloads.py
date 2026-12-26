@@ -15,14 +15,16 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from anyio import CancelScope
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
-from starlette.types import Receive, Scope, Send
+from starlette.concurrency import run_in_threadpool
+from starlette.types import Message, Receive, Scope, Send
 
 from app.api.deps import (
     get_client_ip, get_current_user, get_optional_user, require_admin, require_asset,
-    require_download, require_operation,
+    require_download, require_operation, request_token,
 )
 from app.core.path_guard import PathSecurityError
 from app.core.security import log_audit
@@ -31,10 +33,11 @@ from app.models.asset import Asset, AssetVersion
 from app.models.job import DownloadHistory
 from app.models.library import Library
 from app.models.user import User
-from app.services.archives import get_compression_semaphore, stage_verified_directory_zip
+from app.services.archives import get_compression_semaphore
 from app.services.catalog_access import Operation, asset_access, check_download_eligibility, intact_container_allowed
+from app.services.delivery import execute_delivery_plan, open_checked_file, record_direct_transfer
 from app.services.folder_delivery import (
-    MAX_MEMBERS, BundleError, approve_folder_manifest, readonly_source_opener, regular_file_revision,
+    MAX_MEMBERS, BundleError, approve_folder_manifest, regular_file_revision,
     resolve_folder_plan, stage_folder_bundle,
 )
 from app.services.handlers import library_reader
@@ -61,22 +64,35 @@ class BundleResponse(StreamingResponse):
             self.close()
 
 
+class FileTransferResponse(BundleResponse):
+    """Finalize history only after the response body has been sent."""
+
+    record_transfer: Callable[[int, bool], None]
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        sent = 0
+        complete = False
+
+        async def count_bytes(message: Message) -> None:
+            nonlocal sent, complete
+            await send(message)
+            if message["type"] == "http.response.body":
+                sent += len(message.get("body", b""))
+                complete = not message.get("more_body", False)
+
+        try:
+            await super().__call__(scope, receive, count_bytes)
+        finally:
+            with CancelScope(shield=True):
+                await run_in_threadpool(
+                    self.record_transfer, sent, complete and sent == int(self.headers["content-length"]),
+                )
+
+
 def attachment_header(filename: str) -> str:
     if all(32 <= ord(char) < 127 and char not in '"\\' for char in filename):
         return f'attachment; filename="{filename}"'
     return f"attachment; filename*=utf-8''{quote(filename, safe='')}"
-
-
-def _stream_file_range(file_path: Path, start: int, end: int):
-    with open(file_path, "rb", opener=readonly_source_opener) as f:
-        f.seek(start)
-        remaining = end - start + 1
-        while remaining > 0:
-            chunk = f.read(min(STREAM_CHUNK, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
-            yield chunk
 
 
 def _stream_handle_range(handle, start: int, end: int):
@@ -203,11 +219,17 @@ async def download_asset(
     delivery_mode = "direct"
     staged_handle = None
     if stat.S_ISDIR(source_mode):
-        # Build a freshly verified ZIP in Depot's private scratch (never reuses weak parent-mtime cache!)
+        token = request_token(request)
         sem = get_compression_semaphore()
         try:
             async with sem:
-                staged_handle = await asyncio.to_thread(stage_verified_directory_zip, source_path, asset, version)
+                result = await asyncio.to_thread(
+                    execute_delivery_plan, db, asset.id, user, scope="directory_release",
+                    version_id=version.id if version else None, token_id=token.id if token else None,
+                    ip_address=get_client_ip(request),
+                )
+            staged_handle = result.staged_handle
+            assert staged_handle is not None
         except BundleError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
         except (PathSecurityError, CatalogSchemaError) as exc:
@@ -275,26 +297,7 @@ async def download_asset(
     headers["Content-Length"] = str(sent_length)
     headers["Cache-Control"] = "private, no-store"
 
-    # Record download history only on full start (start == 0)
     if start == 0:
-        from app.services.catalog import resolve_item_id_for_asset
-
-        resolved_item_id = resolve_item_id_for_asset(db, asset.id) or asset.id
-        asset.download_count = (asset.download_count or 0) + 1
-        db.add(
-            DownloadHistory(
-                asset_id=asset.id,
-                item_id=resolved_item_id,
-                version_id=version.id if version else None,
-                user_id=user.id,
-                filename=download_name,
-                bytes_sent=file_size,
-                delivery_mode=delivery_mode,
-                completion_status="completed",
-                ip_address=get_client_ip(request),
-            )
-        )
-        db.commit()
         log_audit(
             db,
             "asset_download",
@@ -315,12 +318,30 @@ async def download_asset(
         response.close = staged_handle.close
         return response
 
-    return StreamingResponse(
-        _stream_file_range(source_path, start, end),
+    from app.services.catalog import resolve_item_id_for_asset
+
+    asset_id_for_history = asset.id
+    item_id = resolve_item_id_for_asset(db, asset.id) or asset.id
+    version_id_for_history = version.id if version else None
+    user_id, ip = user.id, get_client_ip(request)
+    try:
+        handle = open_checked_file(source_path, frev)
+    except BundleError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage") from exc
+    response = FileTransferResponse(
+        _stream_handle_range(handle, start, end),
         status_code=status_code,
         media_type=content_type,
         headers=headers,
     )
+    response.close = handle.close
+    response.record_transfer = lambda sent, completed: record_direct_transfer(
+        asset_id=asset_id_for_history, item_id=item_id, version_id=version_id_for_history, user_id=user_id,
+        filename=download_name, ip_address=ip, sent_bytes=sent, completed=completed,
+    )
+    return response
 
 
 @router.get("/history")

@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, check_library_accessibility, safe_resolve_under_root
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
-from app.models.catalog import CatalogItem, CatalogScanCoverage
+from app.models.catalog import CatalogProduct, CatalogItem, CatalogScanCoverage
 from app.models.library import Library, LibraryRelocationLog
 from app.models.taxonomy import Category
 from app.services.catalog import (
@@ -334,7 +334,10 @@ def _upsert_discovered_asset(
             if disc.handler_id == "photography":
                 _refresh_photo_preview(db, library, existing, disc)
             else:
-                _ensure_quick_local_preview(db, library, existing, disc, is_new=False)
+                if disc.previews or any(p.origin == "local" for p in existing.previews):
+                    _refresh_discovered_previews(db, library, existing, disc)
+                if not disc.previews:
+                    _ensure_quick_local_preview(db, library, existing, disc, is_new=False)
             if library.library_type == "automatic" and disc.handler_id == "automatic" and disc.package_format == "zip":
                 cfg = json.loads(library.discovery_config_json or "{}")
                 sync_zip_member_items(
@@ -431,7 +434,10 @@ def _upsert_discovered_asset(
             ev.label = dv.label
             ev.ue_version = dv.ue_version
             ev.package_format = dv.package_format
-            ev.part_paths_json = json.dumps(dv.part_paths)
+            previous_parts = json.loads(ev.part_paths_json or "[]")
+            # A rescan cannot establish that a previously observed part is optional.
+            ev.part_paths_json = json.dumps(list(dict.fromkeys([*dv.part_paths, *previous_parts]))
+                                           if len(previous_parts) > 1 else dv.part_paths)
             ev.size_bytes = dv.size_bytes
             ev.source_mtime = dv.source_mtime
             ev.is_primary = dv.is_primary
@@ -488,59 +494,8 @@ def _upsert_discovered_asset(
         )
         return outcome
 
-    if disc.previews:
-        existing_previews = (
-            {}
-            if is_new
-            else {p.source_relative_path: p for p in asset.previews if p.source_relative_path}
-        )
-        has_primary_img = (
-            False
-            if is_new
-            else any(p.is_primary and p.media_type == "image" for p in asset.previews)
-        )
-        resolved_item, _, resolved_occ = resolve_catalog_item(db, asset.id)
-        item_id_val = resolved_item.id if resolved_item is not None else None
-        occ_id_val = resolved_occ.id if resolved_occ is not None else None
-        for idx, dp in enumerate(disc.previews):
-            if dp.relative_path in existing_previews:
-                continue
-            preview = AssetPreview(
-                asset_id=asset.id,
-                item_id=item_id_val,
-                input_occurrence_id=occ_id_val,
-                media_type=dp.media_type,
-                origin="local",
-                source_relative_path=dp.relative_path,
-                mime_type="video/mp4" if dp.media_type == "video" else "image/webp",
-                is_primary=(dp.is_primary and not has_primary_img),
-                sort_order=idx,
-                source_revision=asset.content_fingerprint or "",
-                profile="local_thumb",
-                state="ready",
-            )
-            db.add(preview)
-            db.flush()
-            if dp.media_type == "image":
-                try:
-                    abs_img = safe_resolve_under_root(library.root_path, dp.relative_path)
-                    if abs_img.is_file():
-                        cached_rel, w, h = _generate_local_thumbnail(abs_img, asset.id, preview.id)
-                        if cached_rel:
-                            preview.cached_filename = cached_rel
-                            preview.width = w
-                            preview.height = h
-                            if preview.is_primary:
-                                has_primary_img = True
-                                if item_id_val:
-                                    from app.models.catalog import CatalogProduct
-
-                                    prod = db.get(CatalogProduct, item_id_val)
-                                    if prod is not None and not prod.cover_preview_id:
-                                        prod.cover_preview_id = preview.id
-                except Exception:
-                    pass
-
+    if disc.previews or any(p.origin == "local" for p in asset.previews):
+        _refresh_discovered_previews(db, library, asset, disc)
     if not disc.previews:
         _ensure_quick_local_preview(db, library, asset, disc, is_new=is_new)
 
@@ -548,6 +503,59 @@ def _upsert_discovered_asset(
         db, asset.id, is_new=is_new, asset=asset, cat_name=cat_name, version_paths=version_paths,
     )
     return outcome
+
+
+def _refresh_discovered_previews(
+    db: Session, library: Library, asset: Asset, disc: DiscoveredAsset,
+) -> None:
+    from app.services.folder_delivery import BundleError, regular_file_revision
+
+    existing = {p.source_relative_path: p for p in asset.previews if p.origin == "local"}
+    item, _, occurrence = resolve_catalog_item(db, asset.id)
+    for index, candidate in enumerate(disc.previews):
+        saved = existing.pop(candidate.relative_path, None)
+        try:
+            path = library_reader(library.id, library.root_path).resolve_path(candidate.relative_path)
+            revision = f"local-file:{regular_file_revision(path)}"
+        except (OSError, BundleError, PathSecurityError):
+            if saved is not None:
+                saved.state = "stale"
+            continue
+        if saved and saved.state == "ready" and saved.source_revision == revision:
+            if candidate.media_type != "image" or (
+                saved.cached_filename and (get_settings().thumbnails_dir / saved.cached_filename).is_file()
+            ):
+                continue
+        preview = saved or AssetPreview(
+            asset_id=asset.id,
+            item_id=item.id if item else None,
+            input_occurrence_id=occurrence.id if occurrence else None,
+            media_type=candidate.media_type,
+            origin="local",
+            source_relative_path=candidate.relative_path,
+            mime_type="video/mp4" if candidate.media_type == "video" else "image/webp",
+            is_primary=candidate.is_primary and not any(p.is_primary for p in asset.previews),
+            sort_order=index,
+            profile="local_thumb",
+        )
+        if saved is None:
+            db.add(preview)
+            db.flush()
+        preview.source_revision = revision
+        preview.state = "ready"
+        if preview.media_type == "image":
+            cached, width, height = _generate_local_thumbnail(path, asset.id, preview.id)
+            preview.cached_filename = cached
+            preview.width = width
+            preview.height = height
+            if not cached:
+                preview.state = "stale"
+            elif item and preview.is_primary:
+                product = db.get(CatalogProduct, item.id)
+                if product is not None:
+                    product.cover_preview_id = preview.id
+    for removed in existing.values():
+        removed.state = "stale"
 
 
 def _sync_item_observation(

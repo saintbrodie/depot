@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import os
 from enum import StrEnum
+from pathlib import PurePosixPath
 
 from sqlalchemy import and_, case, exists, func, literal, or_, select
 from sqlalchemy.orm import Session, aliased
 
-from app.models.asset import Asset, AssetVersion
+from app.models.asset import Asset, AssetPreview, AssetVersion
 from app.models.catalog import CatalogGroup, CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
 from app.models.library import Library
+from app.services.discovery import MULTIPART_CONT_RE, RAR_PART_CONT_RE
 
 
 class Operation(StrEnum):
@@ -20,6 +22,7 @@ class Operation(StrEnum):
     DOWNLOAD = "download"
     EXPORT = "export"
     ADMIN = "admin"
+    ANALYZE = "analyze"
 
 
 def token_operations(raw: str | None) -> frozenset[str]:
@@ -29,7 +32,7 @@ def token_operations(raw: str | None) -> frozenset[str]:
         return frozenset()
     if not isinstance(scopes, list) or any(not isinstance(scope, str) for scope in scopes):
         return frozenset()
-    valid = set(scopes) & set(Operation)
+    valid = (set(scopes) & set(Operation)) - {Operation.ANALYZE}
     if "read" in scopes:
         valid.update((Operation.SEARCH, Operation.PREVIEW))
     return frozenset(valid)
@@ -58,6 +61,8 @@ def occurrence_access(occurrence, operation: Operation):
     allowed = _operation_in_json(occurrence.allowed_operations_json, operation)
     if operation == Operation.EXPORT:
         return and_(occurrence.license_status == "known", allowed)
+    if operation == Operation.ANALYZE:
+        return and_(occurrence.license_status != "restricted", allowed)
     legacy = occurrence.allowed_operations_json.is_(None)
     if operation == Operation.DOWNLOAD:
         legacy = and_(legacy, occurrence.license_status != "restricted")
@@ -298,6 +303,48 @@ def visible_asset(db: Session, asset_id: str, user_id: str, operation: Operation
     return db.scalar(select(Asset).where(Asset.id == asset_id, asset_access(user_id, operation)))
 
 
+def preview_source(db: Session, preview: AssetPreview, parent: Asset | None) -> tuple[Asset | None, str | None]:
+    """Resolve a companion against the live catalog, including older parent-bound preview rows."""
+    occurrence = db.get(CatalogOccurrence, preview.input_occurrence_id) if preview.input_occurrence_id else None
+    if parent is not None and preview.source_relative_path and preview.source_relative_path != parent.relative_path:
+        source = db.scalar(select(Asset).where(
+            Asset.library_id == parent.library_id, Asset.relative_path == preview.source_relative_path,
+        ))
+        if source is not None:
+            return source, None  # The exact physical source takes precedence over a legacy parent binding.
+    if occurrence is not None:
+        return db.get(Asset, occurrence.container_asset_id), occurrence.id
+    return parent, None
+
+
+def preview_allowed(db: Session, preview: AssetPreview, parent: Asset | None, user_id: str) -> bool:
+    if preview.state in ("stale", "revoked"):
+        return False
+    # Direct derivatives have already passed the parent's PREVIEW check in the calling projection.
+    if parent is not None and not preview.input_occurrence_id and not preview.source_relative_path:
+        return True
+    source, occurrence_id = preview_source(db, preview, parent)
+    if source is None:
+        return not preview.input_occurrence_id
+    if parent is None or source.id != parent.id:
+        if visible_asset(db, source.id, user_id, Operation.PREVIEW) is None:
+            return False
+    if occurrence_id:
+        return db.scalar(select(CatalogOccurrence.id).where(
+            CatalogOccurrence.id == occurrence_id, occurrence_access(CatalogOccurrence, Operation.PREVIEW),
+        )) is not None
+    return True
+
+
+def source_analysis_access():
+    """Library consent never substitutes for affirmative consent on the physical source."""
+    return exists(select(1).where(
+        CatalogOccurrence.container_asset_id == Asset.id,
+        CatalogOccurrence.member_key == "",
+        occurrence_access(CatalogOccurrence, Operation.ANALYZE),
+    ))
+
+
 def intact_container_allowed(db: Session, asset_id: str, operation: Operation) -> bool:
     """Whole-container reads cannot bypass explicitly restricted embedded occurrences."""
     return db.scalar(select(CatalogOccurrence.id).where(
@@ -360,7 +407,9 @@ def check_download_eligibility(
         or asset.package_format
         or ""
     ).casefold()
-    if len(part_paths) > 1 or effective_format.startswith("multipart_"):
+    filename = PurePosixPath(effective_version.relative_path if effective_version else asset.relative_path).name
+    if (len(part_paths) > 1 or effective_format.startswith("multipart_")
+            or MULTIPART_CONT_RE.fullmatch(filename) or RAR_PART_CONT_RE.fullmatch(filename)):
         return (
             False,
             "Multipart archive set delivery is unavailable; returning only part 1 for a multi-part set is disabled.",

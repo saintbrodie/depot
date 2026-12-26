@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -49,6 +50,64 @@ def _create_lib(client, root: Path, kind: str = "automatic", *, allow_inference:
     return lib_id
 
 
+def _permit_fixture_analysis(db, library_id):
+    for occurrence in db.scalars(
+        select(CatalogOccurrence).join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+        .where(Asset.library_id == library_id, CatalogOccurrence.member_key == "")
+    ):
+        occurrence.allowed_operations_json = '["search","preview","download","analyze"]'
+    db.commit()
+
+
+def test_f5_search_permission_never_authorizes_automatic_inference(app_client, tmp_path):
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "Explicit analysis"
+    root.mkdir()
+    for name in ("Approved.png", "SearchOnly.png", "Unreviewed.png"):
+        Image.new("RGB", (16, 16), "steelblue").save(root / name)
+    library_id = _create_lib(client, root, allow_inference=False)
+    with factory() as db:
+        scan_library(db, library_id, compute_dir_sizes=False)
+        by_name = dict(db.execute(select(Asset.original_name, Asset.id).where(Asset.library_id == library_id)).all())
+        denied = db.get(CatalogOccurrence, by_name["SearchOnly.png"])
+        denied.license_status = "restricted"
+        denied.allowed_operations_json = '["search"]'
+        db.commit()
+
+    approved = f"/api/ai/assets/{by_name['Approved.png']}/analysis-permission"
+    denied = f"/api/ai/assets/{by_name['SearchOnly.png']}/analysis-permission"
+    assert client.put(denied, json={"allow": True}).status_code == 409
+    assert client.put(approved, json={"allow": True}).status_code == 200
+    sent = []
+
+    def record(request):
+        sent.append(json.loads(json.loads(request.content)["input"])["filename"])
+        return httpx.Response(200, json={"embeddings": [[1.0, 0.0]]})
+
+    set_inference_transport_for_tests(_make_mock_transport(record))
+    host = _create_host(client, max_active_jobs=1)
+    with factory() as db:
+        assert enqueue_inference_for_library(db, library_id, host_id=host["id"])["enqueued"] == 0
+    assert sent == []
+    route = f"/api/ai/libraries/{library_id}/policy"
+    assert client.patch(route, json={"processing_mode": "automatic"}).status_code == 200
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with factory() as db:
+            job = db.scalar(select(InferenceJob).where(
+                InferenceJob.asset_id == by_name["Approved.png"], InferenceJob.status == "completed",
+            ))
+            if job is not None:
+                assert list(db.scalars(select(InferenceJob.asset_id))) == [by_name["Approved.png"]]
+                break
+        time.sleep(0.1)
+    assert sent == ["Approved.png"]
+    assert client.put(approved, json={"allow": False}).status_code == 200
+    with factory() as db:
+        assert enqueue_inference_for_library(db, library_id, host_id=host["id"])["enqueued"] == 0
+
+
 def _make_mock_transport(handler):
     return lambda: httpx.MockTransport(handler)
 
@@ -88,6 +147,7 @@ def test_m71_independent_hosts_windows_capacity_pause_and_destination_policy(app
     lib_id = _create_lib(client, root)
     with factory() as db:
         assert scan_library(db, lib_id, compute_dir_sizes=False)["status"] == "completed"
+        _permit_fixture_analysis(db, lib_id)
 
     # Public hosts and credentialed URLs must be rejected by policy.
     for bad in (
@@ -167,6 +227,7 @@ def test_m72_incremental_embeddings_title_edit_revisions_outage_and_keyword_fall
     lib_id = _create_lib(client, root)
     with factory() as db:
         assert scan_library(db, lib_id, compute_dir_sizes=False)["status"] == "completed"
+        _permit_fixture_analysis(db, lib_id)
         apple_id = db.scalar(select(Asset.id).where(Asset.original_name == "Apple.png"))
 
     host = _create_host(
@@ -253,7 +314,9 @@ def test_m73_rrf_ranking_hybrid_image_query_similarity_and_access_isolation(app_
     lib_b = _create_lib(client, root_b)
     with factory() as db:
         scan_library(db, lib_a, compute_dir_sizes=False)
+        _permit_fixture_analysis(db, lib_a)
         scan_library(db, lib_b, compute_dir_sizes=False)
+        _permit_fixture_analysis(db, lib_b)
         red_a = db.scalar(select(Asset.id).where(Asset.original_name == "RedBrick.png"))
         blue_a = db.scalar(select(Asset.id).where(Asset.original_name == "BlueTile.png"))
         secret_b = db.scalar(select(Asset.id).where(Asset.original_name == "SecretRed.png"))
@@ -319,6 +382,7 @@ def test_m74_outbound_payload_privacy_photo_isolation_and_review_protection(app_
     lib_id = _create_lib(client, root)
     with factory() as db:
         scan_library(db, lib_id, compute_dir_sizes=False)
+        _permit_fixture_analysis(db, lib_id)
         asset_id = db.scalar(select(Asset.id).where(Asset.original_name == "Portrait.png"))
         admin = db.scalar(select(User).where(User.username == "admin"))
         # Add private note & admin note & team note
@@ -430,6 +494,7 @@ def test_m76_messy_share_observations_injection_defense_and_opt_in_retrieval(app
     lib_id = _create_lib(client, root)
     with factory() as db:
         scan_library(db, lib_id, compute_dir_sizes=False)
+        _permit_fixture_analysis(db, lib_id)
         asset_id = db.scalar(select(Asset.id).where(Asset.original_name == "IMG_9842.png"))
 
     host = _create_host(
@@ -486,7 +551,9 @@ def test_m77_natural_language_similarity_and_exact_duplicate_hashing(app_client,
 
     with factory() as db:
         scan_library(db, lib_a, compute_dir_sizes=False)
+        _permit_fixture_analysis(db, lib_a)
         scan_library(db, lib_b, compute_dir_sizes=False)
+        _permit_fixture_analysis(db, lib_b)
         assert compute_library_hashes(db, lib_a)["hashed"] == 2
         assert compute_library_hashes(db, lib_b)["hashed"] == 2
         # Second hash pass skips unchanged files.
@@ -525,6 +592,7 @@ def test_phase5_automatic_refill_retry_backoff_stale_rejection_bad_output_and_re
 
     with factory() as db:
         assert scan_library(db, lib_id, compute_dir_sizes=False)["status"] == "completed"
+        _permit_fixture_analysis(db, lib_id)
         assets = list(db.scalars(
             select(Asset).where(Asset.library_id == lib_id).order_by(Asset.relative_path.asc())
         ).all())

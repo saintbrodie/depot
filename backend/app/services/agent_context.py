@@ -21,6 +21,7 @@ from app.services.catalog_access import (
     Operation,
     asset_access,
     check_download_eligibility,
+    preview_allowed,
     relationship_access,
     visible_asset,
 )
@@ -279,9 +280,10 @@ def _build_candidate(
         "detail_url": f"{prefix}/api/assets/{asset.id}",
     }
     if Operation.PREVIEW.value in effective_ops:
+        images = [p for p in asset.previews if p.media_type == "image" and preview_allowed(db, p, asset, user.id)]
         primary_img = next(
-            (p for p in asset.previews if p.media_type == "image" and p.is_primary),
-            next((p for p in asset.previews if p.media_type == "image"), None),
+            (p for p in images if p.is_primary),
+            images[0] if images else None,
         )
         if primary_img is not None:
             actions["preview_url"] = f"{prefix}/api/media/thumbnails/{primary_img.id}"

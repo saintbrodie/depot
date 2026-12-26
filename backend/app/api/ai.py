@@ -24,9 +24,10 @@ from app.models.ai import (
     InferenceJob,
 )
 from app.models.asset import Asset
+from app.models.catalog import CatalogOccurrence
 from app.models.library import Library
 from app.models.user import User
-from app.services.catalog_access import asset_access
+from app.services.catalog_access import Operation, asset_access, visible_asset
 from app.services.inference import (
     ReviewConflictError,
     build_payload_preview,
@@ -50,6 +51,52 @@ from app.services.inference_adapters import (
 from app.services.retrieval import search_by_image
 
 router = APIRouter(prefix="/api", tags=["local-ai"])
+
+
+class SourceAnalysisPermission(BaseModel):
+    allow: bool
+
+
+@router.put("/ai/assets/{asset_id}/analysis-permission")
+def set_source_analysis_permission(
+    asset_id: str,
+    body: SourceAnalysisPermission,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Record a manager's affirmative decision for analysis of one source."""
+    if visible_asset(db, asset_id, admin.id, Operation.SEARCH) is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    occurrence = db.scalar(select(CatalogOccurrence).where(
+        CatalogOccurrence.container_asset_id == asset_id, CatalogOccurrence.member_key == "",
+    ))
+    if occurrence is None:
+        raise HTTPException(status_code=404, detail="Source occurrence not found")
+    if body.allow and occurrence.license_status == "restricted":
+        raise HTTPException(status_code=409, detail="Source license does not permit analysis")
+    if occurrence.allowed_operations_json is None:
+        if not body.allow:
+            return {"allow": False}
+        # Preserve the previous legacy rights when materializing the explicit list.
+        previous = ["search", "preview", "download", "admin"]
+    else:
+        try:
+            previous = json.loads(occurrence.allowed_operations_json)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="Review the existing source rights first") from exc
+        if not isinstance(previous, list) or any(not isinstance(op, str) for op in previous):
+            raise HTTPException(status_code=409, detail="Review the existing source rights first")
+    operations = set(previous) - {Operation.ANALYZE}
+    if body.allow:
+        operations.add(Operation.ANALYZE)
+    if operations != set(previous):
+        occurrence.allowed_operations_json = json.dumps(sorted(operations))
+        occurrence.policy_revision = str(uuid4())
+        db.commit()
+        log_audit(db, "source_analysis_permission", "asset", asset_id, user=admin,
+                  details={"allow": body.allow}, ip_address=get_client_ip(request))
+    return {"allow": body.allow}
 
 
 def _iso_now() -> str:

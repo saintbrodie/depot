@@ -64,6 +64,12 @@ Admin endpoints enforce `role == "admin"`. Bearer calls also require the `admin`
 | Admin | `PATCH /api/admin/links/{link_id}`, `POST /api/admin/links/{link_id}/recheck` | Repair and re-check broken links |
 | Admin | `GET/PATCH /api/admin/network` | Detect LAN URLs and toggle `0.0.0.0` binding |
 
+## Delivery and local analysis permissions
+
+Set delivery through `POST /api/items/{item_id}/deliver` requires the selection revision from `delivery-plan`. Send the same scope, version, occurrence and selected ZIP members. A changed directory inventory or selection revision requires a fresh plan. The legacy directory download also validates the current inventory before serving bytes.
+
+An administrator may register an affirmative decision for local analysis of an individual source with `PUT /api/ai/assets/{asset_id}/analysis-permission` and `{"allow": true}`. Use this only after reviewing the source rights. Approval grants analysis for that occurrence and leaves export rights unchanged. Send `{"allow": false}` to withdraw approval. The processing mode must also be enabled for the library and the operation approved for the selected host.
+
 ## Photography
 
 `GET /api/assets?group_photos=true` returns original groups as single cards and finished edits as independent results. Matching members are filtered before counting and pagination. Use `package_format=raw` or `package_format=jpeg` to select a format family. The optional `photo_group` field includes the displayed member, matching member IDs, the selected downloadable member when authorized, and the shared organization.

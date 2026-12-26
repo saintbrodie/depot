@@ -318,6 +318,9 @@ def test_phase1c_zero_outbound_calls_when_disabled_and_approved_category_survive
         # Explicitly opt in -> run vision -> approve category & description -> must survive unchanged rescan AND reindex!
         assert client.patch(f"/api/ai/libraries/{lib_id}/policy", json={"allow_inference": True}).status_code == 200
         with factory() as db:
+            assert enqueue_inference_for_library(db, lib_id, host_id=host["id"])["enqueued"] == 0
+        assert client.put(f"/api/ai/assets/{icon_id}/analysis-permission", json={"allow": True}).status_code == 200
+        with factory() as db:
             enq_ok = enqueue_inference_for_library(db, lib_id, host_id=host["id"])
             assert enq_ok["enqueued"] == 1
             disp = dispatch_host_jobs(db, host["id"], manual=True)

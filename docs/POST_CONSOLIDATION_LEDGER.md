@@ -1,0 +1,38 @@
+# Post-consolidation corrective action ledger
+
+The approved scope and baseline reproductions are in the [Astra audit](POST_CONSOLIDATION_AUDIT.md). Corrective development starts at remote checkpoint 2a5d96e6. The shared checkout had local groundwork for 0014 provider controls. The corrective checkout keeps the 0013 baseline and leaves that groundwork separate from the approved passes.
+
+## Pass 1 · Critical corrections
+
+| Finding | Independent baseline reproduction on 2a5d96e6 | Correction | Regression and verification |
+|---|---|---|---|
+| F1 | The artist received both synthetic entries through item delivery. The second occurrence only permitted search. | Item delivery uses the legacy ZIP export resolver and staged writer, including member rights, attribution, current source and both required token operations. | `test_audit_delivery_guards.py::test_f1_zip_member_rules_match_legacy_export_and_recheck_revocation`. Authorized, denied, mixed and revoked selections. |
+| F2 | Dedicated Unreal packaged parts 001 and 003. Automatic accepted a two-part set after reindexing a previously observed three-part set with the last part missing. | Use the same numbering validator for Automatic discovery and delivery. Preserve previously observed parts across rescans. Describe contiguous observed parts without certifying the terminal part. Refuse single-file delivery of a split part. | `test_audit_delivery_guards.py::test_f2_multipart_requires_contiguous_parts_and_preserves_last_set` runs for both connection modes. |
+| F3 | Explicit file scope returned a directory ZIP, incompatible selectors were ignored, both download routes added files outside the product inventory, and an old plan accepted a same-size replacement with restored mtime. | Validate selectors, require a plan revision for sets on the item API, use the same directory validator and staging for legacy GET, compare observed folder bytes to inventory, and bind the revision to byte digests. Open direct streams from checked handles and finalize their history using the response byte count. | `test_audit_delivery_guards.py::test_f3_delivery_refuses_implicit_expansion_on_both_routes` and the revised same-size edit test in `test_delivery_contract.py`. The edit test retains its exact returned-byte check and adds rejection of the stale plan. |
+| F4 | A replaced texture retained the old cover bytes. After access revocation, leaf detail and parent download returned 404 while the cached cover returned 200. | Refresh observed local previews by their input revision. Resolve a companion against the current catalog before projecting or serving it. Apply the source check to gallery, cards, legacy preview listing, folder mosaics, compact context and model image selection. | `test_audit_delivery_guards.py::test_f4_replaced_cover_refreshes_and_denied_input_is_hidden_everywhere`. The original cover, replacement, denied listings and conditional cache request are checked. |
+| F5 | The real automatic worker sent metadata from a restricted occurrence with search-only rights to a recording HTTP double. | Require explicit analysis consent on the physical occurrence plus the existing library and host controls. Check approved preview input and suppress vectors or observations whose source permission was withdrawn. Add an authenticated admin decision endpoint for each source. | `test_m7_local_ai.py::test_f5_search_permission_never_authorizes_automatic_inference` exercises the worker. Existing synthetic intelligence fixtures explicitly approve their sources and still assert retries, review, cold completion and warm reuse. |
+| F6 | The stopped restore target had a 4,152-byte WAL with a committed edit. Restoring an older backup produced a safety copy missing that edit. | Both wrappers use the same verified staged restore. Hold the catalog lock through publication. Require an empty destination, including absent SQLite sidecars, and publish without replacing an existing file. Preserve a populated catalog and its WAL together. | The platform recovery test now verifies a successful empty restore, lock refusal and byte-for-byte preservation of the main file and WAL on populated-target refusal. |
+
+The frozen Pass 1 tree passed all 173 Windows backend tests in 302.21 seconds. The production frontend build, Compose parse and PowerShell script checks passed. GitHub Actions tracks the cross-platform run. Outbound marketplace retrieval and guest access retain their disabled defaults. Analysis requires both the library switch and an explicit source decision. The Mac Studio trial remains a separate release gate.
+
+## Remaining passes
+
+| Finding | Reproduction to retain | Planned acceptance | Status |
+|---|---|---|---|
+| F7 | Grow and split Glow, save it and upgrade a colliding middle frame. | Preserve the mapped historical anchor and leaf, find the virtual item by search, save it in a collection and show an authorized cover. | Open |
+| F8 | Scan the reference Unreal root both ways and check the unrelated Extras files. | Equivalent corroborated package boundaries, dedicated parity, and explained disposition for each useful file. | Open |
+| F9 | Save a human edit over a local manifest value, rescan and remove the original field. | One authoritatively resolved value across details, cards, search and agents. Retain historical evidence. | Open |
+| F10 | Add a photo library, repeat Packs search and reopen its saved view. | Applying photo grouping preserves product modes and parent context. Saved queries retain scope and mode. | Open |
+| F11 | Embed a record, edit the prepared input and repeat semantic search. | Exclude old prepared revisions until replacement and fall back to keyword. | Open |
+| F12 | Change read access between context pages and use a long UTF-8 RPC identifier under a small budget. | Revalidate paging against current ordering and rights, and measure complete serialized success and failure responses. | Open |
+| F13 | Exercise 5,000 mixed records with three concurrent readers during repeated scans. | Meet approved p95 budgets and verify source I/O savings without weakening permissions, detection or freshness. | Open |
+| F14 | Relocate a catalog copy and match paths on a substituted source root. | Reject unexplained changes, rehearse upgrade, restart, rollback and recovery on the intended host. | Open |
+| F15 | Split a product and refresh. | Locate and reverse the current decision from the refreshed product page. | Open |
+| F16 | Browse and retrieve in desktop and 390-pixel views. | Gallery-first navigation, less control density and verified browser work with before-and-after screenshots. | Open |
+| F17 | Compare Unreal badges to available releases, and media facts to agent context. | Show the evidence and limits of compatibility and use shared metadata for duration and version selection. | Open |
+| F18 | Compare displayed Enrich and Schedule controls with actual runtime behavior. | Describe supported operations accurately and keep one up-to-date verification table. | Open |
+| F19 | Trace the old sequence preview and pruner helpers against live hooks. | Remove demonstrably unused helpers after callers migrate. Preserve legacy readers that still have callers. | Deferred |
+
+## External verification
+
+The actual personal NAS, target Linux server and Mac Studio are separate verification environments. Native editor imports and MisoMaker require the corresponding clients and media. CI, generated assets and intercepted provider requests cannot certify those environments. The personal NAS pilot remains on hold until the applicable ledger items and target-host gates pass.
