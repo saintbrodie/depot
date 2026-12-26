@@ -41,6 +41,8 @@ The follow-up Windows run passed 37 focused tests across the catalog, Automatic 
 
 The sequence and context follow-up passed 17 focused catalog and delivery tests and 10 context and wire tests. The shortcut retirement and product detail follow-up passed 11 tests. The migration and delivery follow-up passed 10 focused tests, and both recovery tests passed. The production frontend build passed.
 
+The full integration run exposed a missing default on the new shortcut-retirement argument. Restoring the existing call contract passed all 17 focused identity, shortcut, migration and recovery tests. The original test expectations were retained. PowerShell checks, Bash syntax checks and the Compose configuration parse passed.
+
 ### Concurrent scan regression
 
 The local Windows replays used 5,000 synthetic records, three readers and 102 successful timed responses per endpoint during repeated scanning. Each unchanged scan skipped all 5,000 records and still logged 4,999 source file-open events and 89 directory enumerations. The latest process working-set increase was 156.89 MiB. File-open counts are event counts. A separately instrumented 36-response replay on the earlier corrective tree measured 346 ms median in facets across 11 SQL calls. The sustained numbers below use the original, uninstrumented protocol.

@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any
@@ -514,7 +514,7 @@ def undo_catalog_decision(
 
 
 def sync_product_sources_from_links(
-    db: Session, item_id: str, links: list[AssetLink], retired_ids: list[str],
+    db: Session, item_id: str, links: list[AssetLink], retired_ids: Sequence[str] = (),
 ) -> None:
     """Synchronize AssetLink rows into catalog_product_sources without altering AssetLink IDs."""
     from app.services.enrichment import identify
