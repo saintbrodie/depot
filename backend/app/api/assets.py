@@ -40,6 +40,7 @@ from app.models.user import User
 from app.services.agent_context import DEFAULT_LIMIT, DEFAULT_MAX_BYTES, MAX_LIMIT, MAX_MAX_BYTES, MIN_MAX_BYTES, build_agent_context
 from app.services.archives import get_or_build_manifest
 from app.services.catalog import (
+    LEGACY_SEQUENCE_FRAME_PREFIX,
     apply_group_decision,
     build_product_detail,
     get_current_decision,
@@ -1198,6 +1199,14 @@ def _require_visible_item(db: Session, item_id: str, user: User):
 
         if db.scalar(select(Library.id).where(Library.id == item.library_id, library_access(Library.id, user.id))) is None:
             raise HTTPException(status_code=404, detail="Item not found")
+        if occ is not None and occ.member_key.startswith(LEGACY_SEQUENCE_FRAME_PREFIX):
+            if (
+                visible_asset(db, occ.container_asset_id, user.id, Operation.SEARCH) is None
+                or db.scalar(select(CatalogOccurrence.id).where(
+                    CatalogOccurrence.id == occ.id, occurrence_access(CatalogOccurrence, Operation.SEARCH),
+                )) is None
+            ):
+                raise HTTPException(status_code=404, detail="Item not found")
     return item, asset, occ
 
 
@@ -1581,7 +1590,10 @@ def list_item_members(
     stmt = (
         select(CatalogMembership, CatalogOccurrence)
         .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
-        .where(CatalogMembership.parent_item_id == item.id, CatalogMembership.state == "active")
+        .where(
+            CatalogMembership.parent_item_id == item.id, CatalogMembership.state == "active",
+            occurrence_access(CatalogOccurrence, Operation.SEARCH),
+        )
         .order_by(CatalogMembership.sort_order.asc(), CatalogMembership.role.asc(), CatalogOccurrence.id.asc())
     )
     if role:

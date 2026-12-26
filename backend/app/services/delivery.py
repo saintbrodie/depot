@@ -48,6 +48,7 @@ from app.services.catalog_access import (
     check_download_eligibility,
     intact_container_allowed,
     library_access,
+    occurrence_access,
     visible_asset,
 )
 from app.services.folder_delivery import (
@@ -437,9 +438,14 @@ def plan_item_delivery(
 
         entries: list[DeliveryPlanEntry] = []
         seen_names: set[str] = set()
+        authorized_members = set(db.scalars(select(CatalogOccurrence.id).where(
+            CatalogOccurrence.id.in_([occ.id for _, occ in active_rows]),
+            CatalogOccurrence.state == "available",
+            occurrence_access(CatalogOccurrence, Operation.DOWNLOAD),
+        )))
         for idx, (mem, occ) in enumerate(active_rows):
             frame_asset = visible_asset(db, occ.container_asset_id, user.id, Operation.DOWNLOAD)
-            if frame_asset is None:
+            if frame_asset is None or occ.id not in authorized_members:
                 raise DeliveryError("Sequence cannot be delivered because an input is unavailable", 404)
             if frame_asset.availability_status != "available":
                 return _blocked_plan(

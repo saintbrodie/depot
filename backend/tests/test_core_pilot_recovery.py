@@ -278,5 +278,11 @@ def test_f14_relocation_refuses_replacement_with_same_path_and_size(app_client, 
         with raises(ValueError, match="changed files"):
             apply_library_relocation(db, lib.id, str(target))
         assert lib.root_path == str(original)
+        replacement = target / "Poster.txt"
+        replacement.unlink()
+        replacement.mkdir()
+        with raises(ValueError, match="changed files"):
+            apply_library_relocation(db, lib.id, str(target))
+        replacement.rmdir()
         (target / "Poster.txt").write_bytes(b"edition A")
         assert apply_library_relocation(db, lib.id, str(target))["status"] == "relocated"

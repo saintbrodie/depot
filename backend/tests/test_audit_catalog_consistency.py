@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from PIL import Image
 from sqlalchemy import select
 
@@ -83,10 +84,11 @@ def test_f9_edit_wins_and_removed_manifest_value_retires(app_client, tmp_path):
     assert client.get("/api/assets", params={"library_id": lib, "q": "replacement"}).json()["total"] == 1
 
 
-def test_f9_removed_local_shortcut_leaves_history_and_recovers_same_id(app_client):
+@pytest.mark.parametrize("library_type", ["unreal", "automatic"])
+def test_f9_removed_local_shortcut_leaves_history_and_recovers_same_id(app_client, library_type):
     client, factory, root = app_client
     login(client)
-    lib, ids = scan_fixture(factory, root, "unreal")
+    lib, ids = scan_fixture(factory, root, library_type)
     shortcut, = root.rglob("Dragon IK Plugin _ Fab.url")
     product_id = ids[shortcut.parent.relative_to(root).as_posix()]
     original = shortcut.read_bytes()
@@ -95,7 +97,7 @@ def test_f9_removed_local_shortcut_leaves_history_and_recovers_same_id(app_clien
     link, = client.get(asset_route).json()["links"]
     source, = client.get(item_route).json()["sources"]
     shortcut.unlink()
-    scan_fixture(factory, root, "unreal", library_id=lib)
+    scan_fixture(factory, root, library_type, library_id=lib)
     assert client.get(asset_route).json()["links"] == []
     historical, = client.get(item_route).json()["sources"]
     assert historical["source_id"] == source["source_id"]
@@ -103,7 +105,7 @@ def test_f9_removed_local_shortcut_leaves_history_and_recovers_same_id(app_clien
     linked = client.get("/api/assets", params={"library_id": lib, "has_link": True}).json()["items"]
     assert product_id not in {item["id"] for item in linked}
     shortcut.write_bytes(original)
-    scan_fixture(factory, root, "unreal", library_id=lib)
+    scan_fixture(factory, root, library_type, library_id=lib)
     restored, = client.get(asset_route).json()["links"]
     assert restored["id"] == link["id"]
     assert client.get(item_route).json()["sources"][0]["association_state"] == source["association_state"]

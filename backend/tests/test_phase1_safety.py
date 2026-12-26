@@ -15,7 +15,7 @@ from sqlalchemy import select
 from app.core.security import create_api_token
 from app.models import Asset, AssetLink, AssetNote, AssetPreview, AssetVersion, Category, Collection, CollectionAsset, Favorite, Library, User
 from app.models.ai import AiLibraryPolicy, AiSuggestion, InferenceHost
-from app.models.catalog import CatalogItem
+from app.models.catalog import CatalogGroup, CatalogItem, CatalogOccurrence
 from app.models.job import AppSetting
 from app.services.enrichment import enrich_asset_sync, enrich_vigilante_from_wikipedia
 from app.services.indexer import reindex_single_asset, scan_library
@@ -165,6 +165,14 @@ def test_phase1a_and_1b_legacy_sequence_anchor_preserved_and_download_refused(ap
         refreshed = db.get(Asset, anchor_id)
         assert refreshed.title == "Glow (8 frames)"
         assert db.get(CatalogItem, anchor_id).kind == "image_sequence"
+        frame = db.scalar(select(CatalogOccurrence).where(
+            CatalogOccurrence.container_asset_id == anchor_id, CatalogOccurrence.member_key != "",
+        ))
+        assert frame is not None and frame.item_id != anchor_id
+        frame_id = frame.item_id
+        sequence_id = db.scalar(select(CatalogGroup.item_id).where(CatalogGroup.library_id == lib_id))
+        assert scan_library(db, lib_id)["status"] == "completed"
+        assert db.get(CatalogOccurrence, frame.id).item_id == frame_id
 
     # Phase 1B: Attempting to download the legacy sequence fails closed (422) and hides download links
     assert client.get(f"/api/downloads/assets/{anchor_id}").status_code == 422
@@ -173,6 +181,32 @@ def test_phase1a_and_1b_legacy_sequence_anchor_preserved_and_download_refused(ap
     assert detail["download_url"] is None
     assert detail["download_blocked_reason"]
     assert all(v["download_url"] is None for v in detail["versions"])
+
+    frame_detail = client.get(f"/api/items/{frame_id}").json()
+    assert frame_detail["title"] == "Glow_0005.png"
+    assert frame_detail["occurrence_id"] == frame_id
+    group = client.get(f"/api/items/{sequence_id}").json()
+    assert len(group["contents"]["members"]) == 8
+    assert group["contents"]["members"][4]["item_id"] == frame_id
+    plan = client.post(f"/api/items/{sequence_id}/delivery-plan", json={"scope": "virtual_sequence"})
+    assert plan.status_code == 200 and plan.json()["eligible"]
+    response = client.post(f"/api/items/{sequence_id}/deliver", json={
+        "scope": "virtual_sequence", "selection_revision": plan.json()["selection_revision"],
+    })
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        names = [f"Glow_{number:04}.png" for number in range(1, 9)]
+        assert archive.namelist() == names
+        assert all(archive.read(name) == (renders / name).read_bytes() for name in names)
+    with factory() as db:
+        db.get(CatalogOccurrence, frame_id).allowed_operations_json = "[]"
+        db.commit()
+    assert client.get(f"/api/items/{frame_id}").status_code == 404
+    visible_members = client.get(f"/api/items/{sequence_id}/members").json()
+    assert all(member["item_id"] != frame_id for member in visible_members["items"])
+    assert visible_members["total"] == 7
+    withdrawn = client.post(f"/api/items/{sequence_id}/delivery-plan", json={"scope": "virtual_sequence"})
+    assert withdrawn.status_code == 404
 
     ctx = client.post("/api/search/context", json={"library_id": lib_id, "query": "Glow", "limit": 10}).json()
     anchor_cand = next((c for c in ctx["candidates"] if c["id"] == anchor_id), None)

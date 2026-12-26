@@ -30,6 +30,7 @@ from app.services.catalog import (
     resolve_item_id_for_asset,
     sync_catalog_relationships,
     sync_discovered_groups,
+    sync_legacy_sequence_frame,
     sync_physical_item,
     sync_product_sources_from_links,
     sync_zip_member_items,
@@ -293,9 +294,11 @@ def _upsert_discovered_asset(
         # skip conflicting frame overwrites with a review warning instead of destroying history.
         if disc.kind != "image_sequence" and _is_legacy_sequence_anchor(db, existing, sequence_assets):
             existing.availability_status = "available"
+            if disc.file_count == 1 and disc.package_format == existing.package_format:
+                sync_legacy_sequence_frame(db, existing, disc)
             msg = (
                 f"Preserved legacy image_sequence anchor at {existing.relative_path}; "
-                "skipped conflicting frame write (review required)."
+                "retained the original link for review."
             )
             if warnings is not None and msg not in warnings:
                 warnings.append(msg)
@@ -1156,12 +1159,21 @@ def _compare_relocation_samples(library: Library, new_reader, existing_assets, o
         if checked >= 24:
             break
         try:
-            old_path, new_path = old_reader.resolve_path(relative), new_reader.resolve_path(relative)
-            old_rev, new_rev = regular_file_revision(old_path), regular_file_revision(new_path)
+            old_path = old_reader.resolve_path(relative)
+            old_rev = regular_file_revision(old_path)
         except (FileNotFoundError, BundleError):
-            continue  # The coverage and version inventory already account for absent paths.
+            continue
         except (OSError, PathSecurityError):
             changed.append(relative)
+            continue
+        try:
+            new_path = new_reader.resolve_path(relative)
+            new_rev = regular_file_revision(new_path)
+        except FileNotFoundError:
+            continue  # The coverage and version inventory already account for absent paths.
+        except (OSError, BundleError, PathSecurityError):
+            changed.append(relative)
+            checked += 1
             continue
         if old_rev[2] != new_rev[2]:
             changed.append(relative)

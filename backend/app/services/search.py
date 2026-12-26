@@ -1577,6 +1577,7 @@ def search_components(
         .where(
             CatalogOccurrence.member_key != "",
             CatalogOccurrence.state == "available",
+            Asset.package_format == "zip",
             Asset.availability_status != "missing",
             *container_filters,
         )

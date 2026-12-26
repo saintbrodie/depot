@@ -44,6 +44,38 @@ _PROVENANCE_RANK = {
     "inferred": 4,
     "legacy_unknown": 5,
 }
+LEGACY_SEQUENCE_FRAME_PREFIX = "sequence-frame/"
+
+
+def sync_legacy_sequence_frame(db: Session, anchor: Asset, frame: Any) -> None:
+    """Keep the observed frame addressable under the retained compatibility anchor."""
+    anchor_item, _, anchor_occurrence = resolve_catalog_item(db, anchor.id)
+    if anchor_item is None:
+        return
+    member_key = LEGACY_SEQUENCE_FRAME_PREFIX + PurePosixPath(frame.relative_path).name
+    frame_id = str(uuid5(NAMESPACE_URL, f"depot:legacy-sequence-frame:{anchor_item.id}:{member_key}"))
+    item = db.get(CatalogItem, frame_id)
+    if item is None:
+        item = CatalogItem(
+            id=frame_id, library_id=anchor.library_id, asset_id=None,
+            kind=frame.kind or "image", format=frame.package_format, handler_id="automatic", handler_revision="1",
+        )
+        db.add(item)
+        db.flush()
+    occurrence = db.get(CatalogOccurrence, frame_id)
+    if occurrence is None:
+        occurrence = CatalogOccurrence(
+            id=frame_id, item_id=frame_id, container_asset_id=anchor.id, member_key=member_key,
+            source_revision=frame.content_fingerprint,
+        )
+        db.add(occurrence)
+    occurrence.parent_occurrence_id = anchor_occurrence.id if anchor_occurrence else None
+    occurrence.source_revision = frame.content_fingerprint
+    occurrence.observed_size_bytes = frame.total_size_bytes
+    occurrence.state = "available"
+    ensure_product_profile(
+        db, item, product_kind="standalone", title_override=frame.original_name, inventory_state="complete",
+    )
 
 
 def _iso_now() -> str:
@@ -638,11 +670,12 @@ def build_product_detail(
     show_path: bool = False,
 ) -> dict[str, Any] | None:
     """Authorized ProductDetail v1 projection usable for both physical and virtual items offline."""
-    from app.services.catalog_access import Operation, check_download_eligibility, preview_allowed, visible_asset
+    from app.services.catalog_access import Operation, check_download_eligibility, occurrence_access, preview_allowed, visible_asset
 
     item, asset, root_occ = resolve_catalog_item(db, item_id)
     if item is None:
         return None
+    legacy_frame_source = None
     if asset is not None:
         if visible_asset(db, asset.id, user.id, Operation.SEARCH) is None:
             return None
@@ -651,6 +684,15 @@ def build_product_detail(
 
         if db.scalar(select(Library.id).where(Library.id == item.library_id, library_access(Library.id, user.id))) is None:
             return None
+        if root_occ is not None and root_occ.member_key.startswith(LEGACY_SEQUENCE_FRAME_PREFIX):
+            legacy_frame_source = visible_asset(db, root_occ.container_asset_id, user.id, Operation.SEARCH)
+            if (
+                legacy_frame_source is None
+                or db.scalar(select(CatalogOccurrence.id).where(
+                    CatalogOccurrence.id == root_occ.id, occurrence_access(CatalogOccurrence, Operation.SEARCH),
+                )) is None
+            ):
+                return None
 
     lib = db.get(Library, item.library_id)
     product = db.get(CatalogProduct, item.id)
@@ -713,7 +755,10 @@ def build_product_detail(
     for mem, occ in db.execute(
         select(CatalogMembership, CatalogOccurrence)
         .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
-        .where(CatalogMembership.parent_item_id == item.id, CatalogMembership.state == "active")
+        .where(
+            CatalogMembership.parent_item_id == item.id, CatalogMembership.state == "active",
+            occurrence_access(CatalogOccurrence, Operation.SEARCH),
+        )
         .order_by(CatalogMembership.sort_order.asc(), CatalogMembership.role.asc(), CatalogOccurrence.id.asc())
     ).all():
         member_asset = visible_asset(db, occ.container_asset_id, user.id, Operation.SEARCH)
@@ -854,6 +899,8 @@ def build_product_detail(
         elig, reason, _ = check_download_eligibility(db, asset)
         if not elig and reason:
             delivery_blockers.append(reason)
+    elif legacy_frame_source is not None:
+        delivery_blockers.append("Individual frame retrieval requires review of the legacy locator.")
     elif product is not None and total_authorized_members == 0 and not nested_children:
         delivery_blockers.append("Virtual product has no authorized local files available for delivery.")
 
@@ -907,7 +954,10 @@ def build_product_detail(
             else None
         ),
         "delivery_blockers": delivery_blockers,
-        "availability_status": asset.availability_status if asset else ("available" if total_authorized_members > 0 or nested_children else "virtual"),
+        "availability_status": (
+            (asset or legacy_frame_source).availability_status if asset or legacy_frame_source
+            else ("available" if total_authorized_members > 0 or nested_children else "virtual")
+        ),
     }
 
 
@@ -1386,6 +1436,16 @@ def sync_discovered_groups(
         if asset_ids
         else {}
     )
+    sequence_frames = (
+        {
+            occurrence.container_asset_id: occurrence for occurrence in db.scalars(
+                select(CatalogOccurrence).where(
+                    CatalogOccurrence.container_asset_id.in_(asset_ids),
+                    CatalogOccurrence.member_key.startswith(LEGACY_SEQUENCE_FRAME_PREFIX),
+                )
+            )
+        } if coverage.can_reconcile and asset_ids and any(observation.group_kind == "sequence" for observation in groups) else {}
+    )
 
     groups_synced = 0
     members_synced = 0
@@ -1482,7 +1542,13 @@ def sync_discovered_groups(
             mem_asset = assets_by_rel.get(mem_obs.relative_path)
             if mem_asset is None:
                 continue
-            occ = occ_by_asset.get(mem_asset.id)
+            occ = sequence_frames.get(mem_asset.id) if mem_obs.role == "frame" else None
+            if occ is not None and (anchor_occ := occ_by_asset.get(mem_asset.id)) is not None:
+                replaced = existing_mems.pop((anchor_occ.id, mem_obs.role), None)
+                if replaced is not None:
+                    db.delete(replaced)
+            if occ is None:
+                occ = occ_by_asset.get(mem_asset.id)
             if occ is None:
                 continue
             key = (occ.id, mem_obs.role)
