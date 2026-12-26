@@ -57,7 +57,7 @@ from app.services.folder_context import build_folder_browser
 from app.services.folder_delivery import BundleError, resolve_folder_plan
 from app.services.jobs import enqueue_job
 from app.services.photo_groups import photo_membership
-from app.services.search import CursorMismatchError, bump_catalog_generation, search_assets, search_components, sync_asset_fts
+from app.services.search import CursorMismatchError, bump_catalog_generation, search_assets, search_components, sync_asset_fts, sync_item_fts
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 search_router = APIRouter(prefix="/api/search", tags=["search"])
@@ -124,6 +124,8 @@ def search_context_endpoint(
             max_bytes=body.max_bytes,
             cursor=body.cursor,
         )
+    except CursorMismatchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (PathSecurityError, ValueError) as exc:
         msg = str(exc)
         if msg.startswith("restart_required:"):
@@ -233,6 +235,7 @@ def list_assets(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=36, ge=1, le=120),
     include_facets: bool = Query(default=True),
+    facet_scope: Literal["results", "catalog"] | None = None,
     group_photos: bool = Query(default=False),
     include_components: bool = Query(default=False),
     mode: Literal["keyword", "semantic", "hybrid"] = Query(default="keyword"),
@@ -279,6 +282,7 @@ def list_assets(
             page=page,
             page_size=page_size,
             include_facets=include_facets,
+            catalog_facets=None if facet_scope is None else facet_scope == "catalog",
             viewer_id=user.id,
             previews_allowed=token_allows(request, Operation.PREVIEW),
             group_photos=group_photos,
@@ -365,10 +369,13 @@ def list_assets(
             page=page, page_size=page_size, viewer_id=user.id,
             folder_recursive=folder_recursive, container_filters=tuple(container_filters),
             min_size=min_size, max_size=max_size,
+            include_facets=include_facets and facet_scope != "catalog",
         )
         payload["components"] = _serialize_components(db, comp_result["rows"], user, request)
         payload["component_total"] = comp_result["total"]
         payload["component_total_pages"] = comp_result["total_pages"]
+        if comp_result["facets"]:
+            payload["component_facets"] = comp_result["facets"]
     return payload
 
 
@@ -1280,10 +1287,10 @@ def add_item_tag(
             added_by=user.id,
             provenance="item" if asset is None else "legacy",
         ))
+        db.flush()
+        sync_item_fts(db, item.id)
+        bump_catalog_generation(db)
         db.commit()
-        if asset is not None:
-            sync_asset_fts(db, asset.id)
-            db.commit()
     return {"id": tag.id, "name": tag.name, "slug": tag.slug, "color": tag.color}
 
 
@@ -1294,14 +1301,14 @@ def remove_item_tag(
     user: User = Depends(require_non_guest),
     db: Session = Depends(get_db),
 ):
-    item, asset, _ = _require_visible_item(db, item_id, user)
+    item, _, _ = _require_visible_item(db, item_id, user)
     existing = db.scalar(select(AssetTag).where(AssetTag.item_id == item.id, AssetTag.tag_id == tag_id))
     if existing is not None:
         db.delete(existing)
+        db.flush()
+        sync_item_fts(db, item.id)
+        bump_catalog_generation(db)
         db.commit()
-        if asset is not None:
-            sync_asset_fts(db, asset.id)
-            db.commit()
     return {"status": "removed"}
 
 
@@ -1323,11 +1330,12 @@ def create_item_note(
         visibility=body.visibility,
     )
     db.add(note)
+    if body.visibility == "team":
+        db.flush()
+        sync_item_fts(db, item.id)
+        bump_catalog_generation(db)
     db.commit()
     db.refresh(note)
-    if asset is not None:
-        sync_asset_fts(db, asset.id)
-        db.commit()
     return {
         "id": note.id,
         "item_id": item.id,

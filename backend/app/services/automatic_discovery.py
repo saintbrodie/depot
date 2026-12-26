@@ -431,11 +431,12 @@ def _classify_loose(
     *,
     verified_entry: os.DirEntry | None = None,
     verified_dir: Path | None = None,
+    observed_stat: os.stat_result | None = None,
 ) -> DiscoveredAsset:
     if verified_entry is not None and verified_dir is not None:
         # Parent directory was already resolved under root and entry was vetted by _scan_dir_children.
         path = verified_dir / verified_entry.name
-        info = path.lstat()
+        info = observed_stat if observed_stat is not None else path.lstat()
         if stat.S_ISLNK(info.st_mode) or (
             os.name == "nt" and getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
@@ -481,8 +482,8 @@ def _classify_loose(
                 )
 
     after = path.lstat()
-    if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
-        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+    if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
     ):
         raise OSError("Source changed during discovery")
     fingerprint = _compute_fingerprint(relative, info.st_mtime, info.st_size,
@@ -689,6 +690,8 @@ class AutomaticDiscoveryHandler(AssetHandler):
         except (TypeError, ValueError):
             concurrency = 1
         pool = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 and target is None and self.max_items is None else None
+        source_observations = request.source_observations
+        cache_scope = (reader.library_id, root, json.dumps(self.config, sort_keys=True), request.limits)
 
         def append(asset: DiscoveredAsset) -> None:
             if self.max_items is not None and len(assets) >= self.max_items:
@@ -705,13 +708,25 @@ class AutomaticDiscoveryHandler(AssetHandler):
             if software_extension(entry.name) and not self.options.allow_software:
                 return ("exclude", path, "software_disabled")
             try:
+                info = path.lstat() if source_observations and source_observations.mounts else None
+                revision = source_observations.revision(path, info) if source_observations and info else None
+                cache_key = ("loose", cache_scope, relative)
+                if source_observations:
+                    cached = source_observations.lookup(cache_key, revision)
+                    if isinstance(cached, DiscoveredAsset):
+                        return ("asset", path, cached)
                 item = _classify_loose(
                     scoped_reader, request, relative, verified_entry=entry, verified_dir=verified_dir,
+                    observed_stat=info,
                 )
                 if item.package_format == "zip" and path.suffix.casefold() == ".zip" and _recognize_unreal_zip(path):
                     item = replace(_build_asset_from_archive_group(root, entry.name, [entry], config),
                                    handler_id="unreal", applications=("unreal",))
                     item.technical_metadata["discovery_reason"] = "unreal_archive_structure"
+                if source_observations and revision is not None:
+                    if source_observations.revision(path, path.lstat()) != revision:
+                        raise OSError("Source changed during discovery")
+                    source_observations.remember(cache_key, revision, item)
                 return ("asset", path, item)
             except PathSecurityError:
                 return ("exclude", path, "linked_or_unsafe_source")

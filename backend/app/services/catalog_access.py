@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from enum import StrEnum
@@ -23,6 +24,37 @@ class Operation(StrEnum):
     EXPORT = "export"
     ADMIN = "admin"
     ANALYZE = "analyze"
+
+
+def permission_revision(
+    db: Session, user_id: str, library_id: str | None, operations: frozenset[str],
+) -> str:
+    """Bind a continuation to the live policy inputs for its scope."""
+    digest = hashlib.sha256(json.dumps([user_id, sorted(operations)]).encode("utf-8"))
+    grants = select(CatalogLibraryGrant.library_id, CatalogLibraryGrant.operation).where(
+        CatalogLibraryGrant.user_id == user_id,
+    ).order_by(CatalogLibraryGrant.library_id, CatalogLibraryGrant.operation)
+    policies = select(CatalogLibraryPolicy.library_id, CatalogLibraryPolicy.revision).order_by(
+        CatalogLibraryPolicy.library_id,
+    )
+    overrides = select(
+        CatalogOccurrence.id, CatalogOccurrence.allowed_operations_json,
+        CatalogOccurrence.license_status, CatalogOccurrence.policy_revision,
+    ).where(or_(
+        CatalogOccurrence.allowed_operations_json.is_not(None), CatalogOccurrence.license_status == "restricted",
+    )).order_by(CatalogOccurrence.id)
+    if library_id:
+        grants = grants.where(CatalogLibraryGrant.library_id == library_id)
+        policies = policies.where(CatalogLibraryPolicy.library_id == library_id)
+        overrides = overrides.join(Asset, Asset.id == CatalogOccurrence.container_asset_id).where(
+            Asset.library_id == library_id,
+        )
+    for query in (grants, policies, overrides):
+        for row in db.execute(query):
+            digest.update(json.dumps(tuple(row), separators=(",", ":")).encode("utf-8"))
+            digest.update(b"\0")
+        digest.update(b"\1")
+    return digest.hexdigest()[:16]
 
 
 def token_operations(raw: str | None) -> frozenset[str]:

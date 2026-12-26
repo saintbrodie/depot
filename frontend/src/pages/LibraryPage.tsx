@@ -480,6 +480,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       const params = new URLSearchParams();
       params.set('group_photos', 'true');
       if (!needFacets) params.set('include_facets', 'false');
+      else params.set('facet_scope', 'catalog');
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
       if (libraryId) params.set('library_id', libraryId);
       if (category) params.set('category', category);

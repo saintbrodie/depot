@@ -163,6 +163,16 @@ def test_core_pilot_wal_backup_restore_lock_refusal_relocation_and_empty_mount(t
     backup_files = sorted(backups_dir.glob("depot_*.db"))
     assert len(backup_files) == 1
     backup_file = backup_files[0]
+    assert list(backups_dir.glob("env_*.bak")) == []
+
+    source_target = ue_root / "unexpected-catalog.db"
+    blocked_source_restore = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "backend/scripts/restore_catalog.py"), str(backup_file), str(source_target)],
+        env=script_env, capture_output=True, text=True, check=False,
+    )
+    assert blocked_source_restore.returncode != 0
+    assert "overlaps a source library" in blocked_source_restore.stderr
+    assert not list(ue_root.glob("unexpected-catalog.db*"))
 
     # 2. Verify restore script REFUSES to overwrite while catalog lock is held
     db_b = state_b / "depot.db"
@@ -185,6 +195,7 @@ def test_core_pilot_wal_backup_restore_lock_refusal_relocation_and_empty_mount(t
     with schema.catalog_lock(db_b):
         blocked_restore = subprocess.run(restore_cmd, env=restore_env, capture_output=True, text=True, check=False)
         assert blocked_restore.returncode != 0
+        assert "holds the catalog lock" in blocked_restore.stderr
 
     # 3. Timed restore into empty stopped destination succeeds and produces identical digest!
     t0 = time.perf_counter()

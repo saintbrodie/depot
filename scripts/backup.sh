@@ -51,9 +51,4 @@ finally:
 print(f"[depot-backup] Verified consistent backup written to {dst_path}")
 PYEOF
 
-if [ -f "${ROOT_DIR}/.env" ]; then
-  cp "${ROOT_DIR}/.env" "${BACKUP_DIR}/env_${STAMP}.bak"
-  echo "[depot-backup] Saved .env copy to ${BACKUP_DIR}/env_${STAMP}.bak"
-fi
-
 echo "[depot-backup] Complete: ${DEST}"

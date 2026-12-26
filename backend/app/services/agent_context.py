@@ -9,21 +9,21 @@ import math
 import re
 import time
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.path_guard import normalize_relative_path
 from app.models.asset import Asset
-from app.models.catalog import (
-    CatalogApplication, CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship,
-)
+from app.models.catalog import CatalogApplication, CatalogItem, CatalogRelationship
 from app.models.user import User
 from app.services.catalog import build_product_detail
 from app.services.catalog_access import (
     Operation,
     asset_access,
     check_download_eligibility,
+    permission_revision,
     preview_allowed,
     relationship_access,
     visible_asset,
@@ -42,14 +42,34 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
 
 
-def encode_cursor(offset: int, *, gen: int | None = None, sig: str | None = None) -> str:
-    body: dict[str, Any] = {"v": CONTEXT_SCHEMA_VERSION, "offset": max(0, int(offset))}
-    if gen is not None:
-        body["g"] = int(gen)
-    if sig is not None:
-        body["s"] = str(sig)
-    payload = json.dumps(body, separators=(",", ":"))
-    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+def encode_cursor(offset: int, anchor: str, *, gen: int | None = None, sig: str | None = None) -> str:
+    anchor_bytes = anchor.encode("utf-8")
+    try:
+        uuid = UUID(anchor)
+    except ValueError:
+        uuid = None
+    if uuid is not None and str(uuid) == anchor:
+        anchor_bytes = b"~" + uuid.bytes
+    header = f"1a|{max(0, int(offset))}|{'' if gen is None else gen}|{sig or ''}|".encode("ascii")
+    return base64.urlsafe_b64encode(header + anchor_bytes).decode("ascii").rstrip("=")
+
+
+def read_context_cursor(cursor: str) -> tuple[int, str, int | None, str]:
+    raw = cursor.strip()
+    if len(raw) > 256:
+        raise ValueError("Invalid cursor")
+    try:
+        decoded = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        version, offset, generation, sig, anchor = decoded.split(b"|", 4)
+        if version != b"1a":
+            raise ValueError("Invalid cursor version")
+        item_id = str(UUID(bytes=anchor[1:])) if anchor.startswith(b"~") and len(anchor) == 17 else anchor.decode("utf-8")
+        page_offset = int(offset)
+        if not item_id or len(item_id) > 64 or page_offset < 0:
+            raise ValueError("Invalid cursor anchor or offset")
+        return page_offset, item_id, int(generation) if generation else None, sig.decode("ascii")
+    except (ValueError, UnicodeError, TypeError) as exc:
+        raise ValueError("restart_required: invalid context cursor or older format") from exc
 
 
 def decode_cursor(
@@ -57,31 +77,17 @@ def decode_cursor(
     *,
     expected_gen: int | None = None,
     expected_sig: str | None = None,
-) -> int:
+) -> tuple[int, str | None]:
     if cursor is None or not str(cursor).strip():
-        return 0
-    raw = str(cursor).strip()
-    if len(raw) > 256:
-        raise ValueError("Invalid cursor")
-    try:
-        padding = "=" * (-len(raw) % 4)
-        data = json.loads(base64.urlsafe_b64decode((raw + padding).encode("ascii")).decode("utf-8"))
-    except Exception as exc:
-        raise ValueError("Invalid cursor") from exc
-    if not isinstance(data, dict):
-        raise ValueError("Invalid cursor")
-    if data.get("v") != CONTEXT_SCHEMA_VERSION:
-        raise ValueError("restart_required: cursor was not issued for this context format")
-    offset = data.get("offset")
-    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-        raise ValueError("Invalid cursor")
-    if expected_sig is not None and ("s" not in data or "g" not in data):
+        return 0, None
+    offset, anchor, generation, sig = read_context_cursor(cursor)
+    if expected_sig is not None and (not sig or generation is None):
         raise ValueError("restart_required: cursor is missing its permission and generation binding")
-    if "g" in data and expected_gen is not None and int(data["g"]) != int(expected_gen):
+    if expected_gen is not None and generation != expected_gen:
         raise ValueError("restart_required: catalog generation changed since cursor was issued")
-    if "s" in data and expected_sig is not None and str(data["s"]) != str(expected_sig):
+    if expected_sig is not None and sig != expected_sig:
         raise ValueError("restart_required: query or filter parameters changed since cursor was issued")
-    return offset
+    return offset, anchor
 
 
 def _cursor_sig(
@@ -111,31 +117,6 @@ def _cursor_sig(
         ensure_ascii=False,
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
-
-
-def _context_rights_revision(
-    db: Session, user_id: str, library_id: str | None, operations: frozenset[str],
-) -> str:
-    digest = hashlib.sha256(json.dumps(sorted(operations)).encode("utf-8"))
-    grants = select(CatalogLibraryGrant.library_id, CatalogLibraryGrant.operation).where(
-        CatalogLibraryGrant.user_id == user_id,
-    ).order_by(CatalogLibraryGrant.library_id, CatalogLibraryGrant.operation)
-    policies = select(CatalogLibraryPolicy.library_id, CatalogLibraryPolicy.revision).order_by(CatalogLibraryPolicy.library_id)
-    overrides = select(
-        CatalogOccurrence.id, CatalogOccurrence.allowed_operations_json,
-        CatalogOccurrence.license_status, CatalogOccurrence.policy_revision,
-    ).join(Asset, Asset.id == CatalogOccurrence.container_asset_id).where(
-        or_(CatalogOccurrence.allowed_operations_json.is_not(None), CatalogOccurrence.license_status == "restricted"),
-    ).order_by(CatalogOccurrence.id)
-    if library_id:
-        grants = grants.where(CatalogLibraryGrant.library_id == library_id)
-        policies = policies.where(CatalogLibraryPolicy.library_id == library_id)
-        overrides = overrides.where(Asset.library_id == library_id)
-    for query in (grants, policies, overrides):
-        for row in db.execute(query):
-            digest.update(json.dumps(tuple(row), separators=(",", ":")).encode("utf-8"))
-            digest.update(b"\0")
-    return digest.hexdigest()[:16]
 
 
 def _clean_text(value: Any, max_len: int) -> str:
@@ -406,10 +387,10 @@ def build_agent_context(
         mode=requested_mode,
         include_unreviewed=include_unreviewed,
         result_mode=requested_result_mode,
-        rights=_context_rights_revision(db, user.id, library_id, allowed_ops),
+        rights=permission_revision(db, user.id, library_id, allowed_ops),
     )
 
-    offset = decode_cursor(cursor, expected_gen=current_gen, expected_sig=sig)
+    offset, anchor = decode_cursor(cursor, expected_gen=current_gen, expected_sig=sig)
     result = search_assets(
         db,
         q=effective_q,
@@ -433,6 +414,7 @@ def build_agent_context(
         include_sequences=True,
         result_mode=requested_result_mode,
         offset_override=offset,
+        anchor_override=anchor,
     )
 
     total_matches = int(result["total"])
@@ -554,7 +536,7 @@ def build_agent_context(
             "returned": len(accepted) + 1,
             "truncated": True,
             "truncation_reason": "byte_budget",
-            "next_cursor": encode_cursor(offset + len(accepted) + 1, gen=cursor_gen, sig=sig),
+            "next_cursor": encode_cursor(offset + len(accepted) + 1, cand["id"], gen=cursor_gen, sig=sig),
             "serialized_bytes": clamped_budget,
             "estimated_tokens": math.ceil(clamped_budget / 4),
             "latency_ms": 99999.9,
@@ -585,7 +567,7 @@ def build_agent_context(
             envelope["estimated_tokens"] = math.ceil(size / 4)
         return envelope
 
-    has_more = (offset + len(accepted)) < total_matches
+    has_more = bool(accepted) and (budget_truncated or bool(result["next_cursor"]))
     truncated = bool(budget_truncated or has_more)
     truncation_reason: str | None = None
     if budget_truncated:
@@ -597,7 +579,9 @@ def build_agent_context(
     envelope["returned"] = len(accepted)
     envelope["truncated"] = truncated
     envelope["truncation_reason"] = truncation_reason
-    envelope["next_cursor"] = encode_cursor(offset + len(accepted), gen=cursor_gen, sig=sig) if has_more else None
+    envelope["next_cursor"] = encode_cursor(
+        offset + len(accepted), accepted[-1]["id"], gen=cursor_gen, sig=sig,
+    ) if has_more else None
     envelope["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
     # When the first REST page is also the last, stdio may still need to trim it.
     # Other pages already carry their binding in the input or output cursor.

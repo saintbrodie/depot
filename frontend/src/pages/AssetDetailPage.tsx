@@ -936,23 +936,6 @@ export const AssetDetailPage: React.FC = () => {
                     </tbody>
                   </table>
                 </div>
-                {(productDetail.compatibility.detected_local.length > 0 || productDetail.compatibility.advertised.length > 0) && (
-                  <div>
-                    <h2 style={sectionHeadingStyle}>Compatibility Evidence</h2>
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      {productDetail.compatibility.detected_local.map((c, idx) => (
-                        <span key={`loc-${idx}`} className="badge badge-success" title={c.evidence}>
-                          Local: {c.application}{c.version ? ` ${c.version}` : ''}
-                        </span>
-                      ))}
-                      {productDetail.compatibility.advertised.map((c, idx) => (
-                        <span key={`adv-${idx}`} className="badge badge-neutral">
-                          Advertised: {c.label || c.application || ''}{c.version ? ` ${c.version}` : ''}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
             )}
 
@@ -964,6 +947,32 @@ export const AssetDetailPage: React.FC = () => {
                     {asset.description || (photo ? 'No description' : 'No description available yet. Administrators can edit metadata manually or enrich from the original store link.')}
                   </p>
                 </div>
+
+                {productDetail && (productDetail.compatibility.detected_local.length > 0 || Boolean(productDetail.compatibility.inferred_local?.length) || productDetail.compatibility.advertised.length > 0) && (
+                  <details>
+                    <summary style={sectionHeadingStyle}>Compatibility evidence</summary>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {productDetail.compatibility.detected_local.map((c, idx) => (
+                        <span key={`loc-${idx}`} className="badge badge-success" title={c.evidence}>
+                          Detected: {c.application}{c.version ? ` ${c.version}` : ''}
+                        </span>
+                      ))}
+                      {productDetail.compatibility.inferred_local?.map((c, idx) => (
+                        <span key={`inf-${idx}`} className="badge badge-neutral" title={c.evidence}>
+                          Inferred: {c.application}{c.version ? ` ${c.version}` : ''}
+                        </span>
+                      ))}
+                      {productDetail.compatibility.advertised.map((c, idx) => (
+                        <span key={`adv-${idx}`} className="badge badge-neutral">
+                          Advertised: {c.label || c.application || ''}{c.version ? ` ${c.version}` : ''}
+                        </span>
+                      ))}
+                    </div>
+                    {productDetail.compatibility.dependency_status === 'unknown' && (
+                      <p className="text-muted">Editor dependencies are unknown.</p>
+                    )}
+                  </details>
+                )}
 
                 <div>
                   <h2 style={sectionHeadingStyle}>Technical Specifications</h2>

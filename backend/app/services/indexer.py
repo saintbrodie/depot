@@ -15,13 +15,13 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from PIL import Image
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, event, func, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, check_library_accessibility, safe_resolve_under_root
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
-from app.models.catalog import CatalogProduct, CatalogItem, CatalogScanCoverage
+from app.models.catalog import CatalogApplication, CatalogLegacyMapping, CatalogOccurrence, CatalogProduct, CatalogItem, CatalogScanCoverage
 from app.models.library import Library, LibraryRelocationLog
 from app.models.taxonomy import Category
 from app.services.catalog import (
@@ -48,6 +48,7 @@ from app.services.media_inspectors import (
 from app.services.photo_groups import sync_photo_groups
 from app.services.photography import PhotographyHandler, render_photo_preview
 from app.services.search import sync_asset_fts
+from app.services.source_observations import SourceObservations
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +279,9 @@ def _upsert_discovered_asset(
     warnings: list[str] | None = None,
     scan_assets: dict[str, Asset] | None = None,
     sequence_assets: set[str] | None = None,
+    verified_items: dict | None = None,
+    known_applications: dict | None = None,
+    source_observations: SourceObservations | None = None,
 ) -> str:
     """Upsert a discovered asset incrementally. Returns 'added' | 'updated' | 'skipped'."""
     existing = scan_assets.get(disc.relative_path) if scan_assets is not None else db.scalar(
@@ -305,6 +309,7 @@ def _upsert_discovered_asset(
             logger.warning(msg)
             return "skipped"
         photo_status_changed = False
+        reference_metadata_changed = False
         overrides = set(json.loads(existing.manual_override_fields_json or "[]"))
         if overrides:
             tech = json.loads(existing.technical_metadata_json or "{}")
@@ -329,12 +334,20 @@ def _upsert_discovered_asset(
                 prev_photo.get("preview_status") != next_photo.get("preview_status")
                 or prev_photo.get("metadata_status") != next_photo.get("metadata_status")
             )
+        if disc.handler_id == "automatic" and disc.package_format in {"gltf", "mtl"}:
+            previous = json.loads(existing.technical_metadata_json or "{}").get("creative", {})
+            observed = disc.technical_metadata.get("creative", {})
+            reference_metadata_changed = previous.get("referenced_paths") != observed.get("referenced_paths")
+        available_versions = {version.relative_path for version in existing.versions
+                              if version.availability_status == "available"}
         unchanged = (
             not force
             and not photo_status_changed
+            and not reference_metadata_changed
             and existing.content_fingerprint == disc.content_fingerprint
             and existing.availability_status == "available"
             and (coverage is None or coverage.covers(disc.relative_path))
+            and all(version.relative_path in available_versions for version in disc.versions)
         )
         if unchanged:
             cat_updated = False
@@ -348,28 +361,33 @@ def _upsert_discovered_asset(
             if "subcategory" not in overrides and existing.subcategory != disc.subcategory:
                 existing.subcategory = disc.subcategory
                 cat_updated = True
-            _sync_item_observation(db, library, existing, disc)
+            item_changed = _sync_item_observation(
+                db, library, existing, disc, verified_items=verified_items, known_applications=known_applications,
+            )
             if disc.handler_id == "photography":
                 _refresh_photo_preview(db, library, existing, disc)
             else:
                 if disc.previews or any(p.origin == "local" for p in existing.previews):
-                    _refresh_discovered_previews(db, library, existing, disc)
+                    previews_changed = _refresh_discovered_previews(db, library, existing, disc)
+                    item_changed = item_changed or previews_changed
                 if not disc.previews:
                     _ensure_quick_local_preview(db, library, existing, disc, is_new=False)
             if library.library_type == "automatic" and disc.handler_id == "automatic" and disc.package_format == "zip":
                 cfg = json.loads(library.discovery_config_json or "{}")
-                sync_zip_member_items(
+                members_changed = sync_zip_member_items(
                     db, library, existing,
                     allow_software=bool(cfg.get("allow_software", False)),
                     coverage=coverage,
+                    source_observations=source_observations,
                 )
+                item_changed = item_changed or members_changed
             if cat_updated:
                 sync_asset_fts(
                     db, existing.id, is_new=False, asset=existing,
                     cat_name=resolved_cat.name if resolved_cat else "",
                 )
                 return "updated"
-            return "skipped"
+            return "updated" if item_changed else "skipped"
 
         if "title" not in overrides:
             existing.title = disc.title
@@ -443,6 +461,7 @@ def _upsert_discovered_asset(
             db, library, asset,
             allow_software=bool(cfg.get("allow_software", False)),
             coverage=coverage,
+            source_observations=source_observations,
         )
 
     # Sync versions (skip lazy SELECT on brand-new assets)
@@ -549,38 +568,45 @@ def _upsert_discovered_asset(
 
 def _refresh_discovered_previews(
     db: Session, library: Library, asset: Asset, disc: DiscoveredAsset,
-) -> None:
+) -> bool:
     from app.services.folder_delivery import BundleError, regular_file_revision
 
     existing = {p.source_relative_path: p for p in asset.previews if p.origin == "local"}
-    item, _, occurrence = resolve_catalog_item(db, asset.id)
+    identity = None
+    changed = False
     for index, candidate in enumerate(disc.previews):
         saved = existing.pop(candidate.relative_path, None)
         try:
             path = library_reader(library.id, library.root_path).resolve_path(candidate.relative_path)
             revision = f"local-file:{regular_file_revision(path)}"
         except (OSError, BundleError, PathSecurityError):
-            if saved is not None:
+            if saved is not None and saved.state != "stale":
                 saved.state = "stale"
+                changed = True
             continue
         if saved and saved.state == "ready" and saved.source_revision == revision:
             if candidate.media_type != "image" or (
                 saved.cached_filename and (get_settings().thumbnails_dir / saved.cached_filename).is_file()
             ):
                 continue
-        preview = saved or AssetPreview(
-            asset_id=asset.id,
-            item_id=item.id if item else None,
-            input_occurrence_id=occurrence.id if occurrence else None,
-            media_type=candidate.media_type,
-            origin="local",
-            source_relative_path=candidate.relative_path,
-            mime_type="video/mp4" if candidate.media_type == "video" else "image/webp",
-            is_primary=candidate.is_primary and not any(p.is_primary for p in asset.previews),
-            sort_order=index,
-            profile="local_thumb",
-        )
+        if identity is None:
+            identity = resolve_catalog_item(db, asset.id)
+        item, _, occurrence = identity
+        changed = True
+        preview = saved
         if saved is None:
+            preview = AssetPreview(
+                asset_id=asset.id,
+                item_id=item.id if item else None,
+                input_occurrence_id=occurrence.id if occurrence else None,
+                media_type=candidate.media_type,
+                origin="local",
+                source_relative_path=candidate.relative_path,
+                mime_type="video/mp4" if candidate.media_type == "video" else "image/webp",
+                is_primary=candidate.is_primary and not any(p.is_primary for p in asset.previews),
+                sort_order=index,
+                profile="local_thumb",
+            )
             db.add(preview)
             db.flush()
         preview.source_revision = revision
@@ -597,43 +623,63 @@ def _refresh_discovered_previews(
                 if product is not None:
                     product.cover_preview_id = preview.id
     for removed in existing.values():
-        removed.state = "stale"
+        if removed.state != "stale":
+            removed.state = "stale"
+            changed = True
+    return changed
 
 
 def _sync_item_observation(
     db: Session, library: Library, asset: Asset, disc: DiscoveredAsset, *, is_new: bool = False,
-) -> None:
+    verified_items: dict | None = None, known_applications: dict | None = None,
+) -> bool:
     applications = disc.applications if library.library_type == "automatic" else None
+    capabilities = None
     if disc.handler_id == "automatic":
-        sync_physical_item(db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
-                           applications=applications, is_new=is_new, capabilities={
-                               "cataloging": "available", "metadata": "unsupported",
-                               "preview": "unsupported", "native_export": "unsupported",
-                           })
-        return
-    if disc.handler_id != "photography":
-        sync_physical_item(
-            db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
-            applications=applications, is_new=is_new,
-        )
-        return
-    data = disc.technical_metadata["photography"]
-    sync_physical_item(
-        db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
-        applications=applications, is_new=is_new, capabilities={
+        capabilities = {
+            "cataloging": "available", "metadata": "unsupported",
+            "preview": "unsupported", "native_export": "unsupported",
+        }
+    elif disc.handler_id == "photography":
+        data = disc.technical_metadata["photography"]
+        capabilities = {
             "cataloging": "available",
             "metadata": "available" if data.get("provenance") else data.get("metadata_status", "unsupported"),
             "preview": data["preview_status"],
             "native_export": "unsupported",
-        },
+        }
+    if verified_items is not None and (record := verified_items.get(asset.id)) is not None:
+        handler = disc.handler_id or ("unreal" if library.library_type == "unreal" else "legacy")
+        expected = (
+            disc.kind, asset.package_format, handler, "1",
+            json.dumps(capabilities or {"cataloging": "available", "native_export": "unsupported"}),
+            asset.content_fingerprint or "", asset.availability_status or "available", asset.total_size_bytes,
+        )
+        observed_apps = (known_applications or {}).get(record.item_id, {})
+        if (
+            tuple(record)[2:] == expected
+            and (handler != "unreal" or "unreal" in observed_apps)
+            and (
+                applications is None or (
+                    set(applications) <= observed_apps.keys()
+                    and all(name in applications or evidence != "Automatic format classification"
+                            for name, evidence in observed_apps.items())
+                )
+            )
+        ):
+            return False
+    sync_physical_item(
+        db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
+        applications=applications, is_new=is_new, capabilities=capabilities,
     )
+    return True
 
 
 def _reconcile_versions(asset: Asset, seen: set[str], coverage: ScanCoverage | None) -> None:
     if coverage is None or not coverage.can_reconcile:
         return
     for version in asset.versions:
-        if version.relative_path in seen:
+        if version.relative_path in seen or version.availability_status == "missing":
             continue
         paths = [version.relative_path, *json.loads(version.part_paths_json or "[]")]
         if all(coverage.covers(path) for path in paths):
@@ -680,11 +726,11 @@ def scan_library(
     reader = library_reader(library.id, library.root_path)
     mount_sentinel = _read_mount_sentinel(library)
     access = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
-    library.last_health_check_at = _utcnow()
     if access.resolved_unc and not library.unc_path:
         library.unc_path = access.resolved_unc
 
     if not access.accessible:
+        library.last_health_check_at = _utcnow()
         # CRITICAL: Never delete catalog records when a network share goes offline!
         library.health_status = "offline"
         library.last_error = access.error
@@ -713,6 +759,7 @@ def scan_library(
             )
         ) or 0
         if active_count > 0:
+            library.last_health_check_at = _utcnow()
             # Classic unmounted Linux/Docker NAS mountpoint: directory exists locally but is empty.
             guard_msg = (
                 "Library root directory is empty while catalog contains active assets; "
@@ -743,7 +790,8 @@ def scan_library(
 
     library.health_status = access.status
     library.last_error = None
-    db.commit()
+    if db.is_modified(library):
+        db.commit()
 
     settings = get_settings()
     override = json.loads(library.discovery_config_json or "{}")
@@ -784,12 +832,14 @@ def scan_library(
                 stage = f"{stage} — {tail}"
             progress_cb(0, 0, stage)
 
+    source_observations = SourceObservations(reader.configured_root, reuse=not force)
     result = observe_library(
         library,
         DiscoveryRequest(
             limits=limits or ResourceLimits(),
             cancelled=cancelled,
             on_progress=_on_discovery_progress if (details_cb or progress_cb) else None,
+            source_observations=source_observations,
         ),
         options=override,
     )
@@ -813,6 +863,31 @@ def scan_library(
         CatalogItem.kind == "image_sequence",
         CatalogItem.asset_id.is_not(None),
     )))
+    verified_items = {
+        row.asset_id: row for row in db.execute(
+            select(
+                CatalogItem.asset_id, CatalogItem.id.label("item_id"), CatalogItem.kind, CatalogItem.format,
+                CatalogItem.handler_id, CatalogItem.handler_revision, CatalogItem.capability_json,
+                CatalogOccurrence.source_revision, CatalogOccurrence.state, CatalogOccurrence.observed_size_bytes,
+            )
+            .join(CatalogOccurrence, and_(
+                CatalogOccurrence.item_id == CatalogItem.id,
+                CatalogOccurrence.container_asset_id == CatalogItem.asset_id, CatalogOccurrence.member_key == "",
+            ))
+            .join(CatalogProduct, CatalogProduct.item_id == CatalogItem.id)
+            .join(CatalogLegacyMapping, and_(
+                CatalogLegacyMapping.legacy_kind == "asset", CatalogLegacyMapping.legacy_id == CatalogItem.asset_id,
+                CatalogLegacyMapping.item_id == CatalogItem.id, CatalogLegacyMapping.occurrence_id == CatalogOccurrence.id,
+            ))
+            .where(CatalogItem.library_id == library.id)
+        )
+    }
+    known_applications: dict[str, dict[str, str]] = {}
+    for item_id, name, evidence in db.execute(
+        select(CatalogApplication.item_id, CatalogApplication.application, CatalogApplication.evidence)
+        .join(CatalogItem).where(CatalogItem.library_id == library.id, CatalogApplication.version == "")
+    ):
+        known_applications.setdefault(item_id, {})[name] = evidence
 
     # Commit positive observations first. No version reconciliation runs during this pass.
     if coverage.status == ScanStatus.CANCELLED:
@@ -825,6 +900,8 @@ def scan_library(
         res = _upsert_discovered_asset(
             db, library, cat_map, disc, force=force, coverage=coverage,
             reconcile_versions=False, warnings=warnings, scan_assets=scan_assets, sequence_assets=sequence_assets,
+            verified_items=verified_items, known_applications=known_applications,
+            source_observations=source_observations,
         )
         if res == "added":
             added += 1
@@ -854,7 +931,8 @@ def scan_library(
                     "eta_seconds": eta,
                     "recent_items": list(reversed(recent_indexed)),
                 })
-            db.commit()
+            if db.new or db.deleted or any(db.is_modified(row) for row in db.dirty):
+                db.commit()
             if progress_cb:
                 progress_cb(idx, total, f"Indexing {idx:,}/{total:,} ({added:,} new, {updated:,} updated)")
 
@@ -866,7 +944,7 @@ def scan_library(
             coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(CoverageGap("", "root_changed_during_scan"),))
     # Only complete coverage can mark an unseen version or asset missing.
     marked_missing = 0
-    all_lib_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
+    all_lib_assets = scan_assets.values()
     if (total > 0 or all_lib_assets) and not cancelled():
         if details_cb:
             details_cb({
@@ -980,18 +1058,31 @@ def scan_library(
         if progress_cb:
             progress_cb(total, total, "Grouping related assets")
 
-    if coverage.can_reconcile and library.library_type == "automatic":
-        from app.services.automatic_discovery import AutomaticDiscoveryHandler
+    changed = bool(added or updated or marked_missing)
 
-        group = AutomaticDiscoveryHandler(override, None).group(tuple(discovered))
-        sync_photo_groups(db, library, group.relationships, coverage)
-        sync_catalog_relationships(db, library, group.relationships, coverage)
-        sync_discovered_groups(db, library, result.groups, coverage)
-    elif library.library_type == "automatic" and result.groups:
-        sync_discovered_groups(db, library, result.groups, coverage)
-    elif coverage.can_reconcile and library.library_type in {"photography", "mixed"}:
-        group = PhotographyHandler().group(tuple(discovered))
-        sync_photo_groups(db, library, group.relationships, coverage)
+    def detect_changes(session, _context, _instances) -> None:
+        nonlocal changed
+        changed = changed or bool(session.new or session.deleted or any(
+            not isinstance(row, Library) and session.is_modified(row) for row in session.dirty
+        ))
+
+    event.listen(db, "before_flush", detect_changes)
+    try:
+        if coverage.can_reconcile and library.library_type == "automatic":
+            from app.services.automatic_discovery import AutomaticDiscoveryHandler
+
+            group = AutomaticDiscoveryHandler(override, None).group(tuple(discovered))
+            sync_photo_groups(db, library, group.relationships, coverage)
+            sync_catalog_relationships(db, library, group.relationships, coverage)
+            sync_discovered_groups(db, library, result.groups, coverage, force=force)
+        elif library.library_type == "automatic" and result.groups:
+            sync_discovered_groups(db, library, result.groups, coverage, force=force)
+        elif coverage.can_reconcile and library.library_type in {"photography", "mixed"}:
+            group = PhotographyHandler().group(tuple(discovered))
+            sync_photo_groups(db, library, group.relationships, coverage)
+        db.flush()
+    finally:
+        event.remove(db, "before_flush", detect_changes)
 
     # Recompute rollup stats without double-counting nested packages and members
     if (total > 0 or all_lib_assets) and not cancelled():
@@ -1010,16 +1101,17 @@ def scan_library(
             progress_cb(total, total, "Updating library statistics")
     if coverage.can_reconcile:
         library.last_scan_at = _utcnow()
-    library_rows = db.execute(
-        select(Asset.library_id, Asset.relative_path, Asset.total_size_bytes).where(Asset.library_id == library.id)
-    ).all()
+    library.last_health_check_at = _utcnow()
+    library_rows = [(a.library_id, a.relative_path, a.total_size_bytes) for a in all_lib_assets]
     library.asset_count = len(library_rows)
     library.total_size_bytes = deduplicated_storage_bytes(library_rows)
     _record_scan_coverage(db, library, coverage)
     from app.services.search import bump_catalog_generation, rebuild_folder_index
 
-    rebuild_folder_index(db, library.id)
-    bump_catalog_generation(db)
+    if added:
+        rebuild_folder_index(db, library.id)
+    if changed:
+        bump_catalog_generation(db)
     db.commit()
 
     # Phase 5: Bounded automatic AI queue refill when library opted into automatic processing

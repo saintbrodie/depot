@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, false, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.path_guard import PathSecurityError, normalize_relative_path
@@ -34,6 +34,7 @@ from app.models.catalog import (
 from app.models.library import Library
 from app.models.taxonomy import AssetNote, AssetTag, Collection, CollectionAsset, Favorite, Tag
 from app.services.handler_contracts import RelationshipObservation, ScanCoverage
+from app.services.source_observations import SourceObservations
 
 PRODUCT_DETAIL_SCHEMA_VERSION = "1"
 _PROVENANCE_RANK = {
@@ -258,7 +259,8 @@ def ensure_product_profile(
             prod.original_publisher = original_publisher
         if inventory_state != "unknown":
             prod.inventory_state = inventory_state
-        prod.updated_at = now
+        if db.is_modified(prod):
+            prod.updated_at = now
     return prod
 
 
@@ -670,7 +672,7 @@ def build_product_detail(
     show_path: bool = False,
 ) -> dict[str, Any] | None:
     """Authorized ProductDetail v1 projection usable for both physical and virtual items offline."""
-    from app.services.catalog_access import Operation, check_download_eligibility, occurrence_access, preview_allowed, visible_asset
+    from app.services.catalog_access import Operation, asset_access, check_download_eligibility, occurrence_access, preview_allowed, visible_asset
 
     item, asset, root_occ = resolve_catalog_item(db, item_id)
     if item is None:
@@ -750,23 +752,30 @@ def build_product_detail(
         collections.append({"id": col.id, "name": col.name, "scope": col.scope, "color": col.color})
 
     # Authorized physical members via catalog_memberships (never leaks restricted members)
+    def has_blender_signature(source: Asset) -> bool:
+        return source.package_format == "blend" and json.loads(source.technical_metadata_json or "{}").get(
+            "discovery_reason",
+        ) in {"signature", "signature_overrides_extension"}
+
+    observed_blender = asset is not None and has_blender_signature(asset)
     members_out: list[dict[str, Any]] = []
     total_authorized_members = 0
-    for mem, occ in db.execute(
-        select(CatalogMembership, CatalogOccurrence)
+    member_download = asset_access(user.id, Operation.DOWNLOAD) if show_download else false()
+    for mem, occ, member_asset, member_item, can_dl_member in db.execute(
+        select(CatalogMembership, CatalogOccurrence, Asset, CatalogItem, member_download.label("can_download"))
         .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+        .join(CatalogItem, CatalogItem.id == CatalogOccurrence.item_id)
         .where(
             CatalogMembership.parent_item_id == item.id, CatalogMembership.state == "active",
             occurrence_access(CatalogOccurrence, Operation.SEARCH),
+            asset_access(user.id, Operation.SEARCH),
         )
         .order_by(CatalogMembership.sort_order.asc(), CatalogMembership.role.asc(), CatalogOccurrence.id.asc())
     ).all():
-        member_asset = visible_asset(db, occ.container_asset_id, user.id, Operation.SEARCH)
-        if member_asset is None:
-            continue
         total_authorized_members += 1
-        member_item = db.get(CatalogItem, occ.item_id)
-        can_dl_member = show_download and visible_asset(db, member_asset.id, user.id, Operation.DOWNLOAD) is not None
+        if not observed_blender and occ.member_key == "":
+            observed_blender = has_blender_signature(member_asset)
         members_out.append({
             "item_id": occ.item_id,
             "asset_id": member_asset.id if occ.member_key == "" else None,
@@ -826,20 +835,30 @@ def build_product_detail(
         ).all()
     ]
 
-    # Compatibility observations (local facts vs advertised claims kept separate)
-    local_compat = [
-        {"application": a.application, "version": a.version, "evidence": a.evidence, "origin": "local_fact"}
-        for a in db.scalars(
-            select(CatalogApplication).where(CatalogApplication.item_id == item.id).order_by(CatalogApplication.application)
-        ).all()
-    ]
-    if asset is not None:
-        platform = json.loads(asset.technical_metadata_json or "{}").get("platform") or {}
-        if platform.get("ecosystem") == "unity" and platform.get("engine_version"):
-            for compatibility in local_compat:
-                if compatibility["application"] == "unity":
-                    compatibility["version"] = platform["engine_version"]
-                    compatibility["evidence"] = "Unity ProjectSettings/ProjectVersion.txt"
+    # Format and discovery hints do not establish an editor version or import compatibility.
+    platform = (json.loads(asset.technical_metadata_json or "{}").get("platform") or {}) if asset else {}
+    unity_version = platform.get("engine_version") if platform.get("ecosystem") == "unity" else None
+    local_compat = []
+    inferred_compat = []
+    for application in db.scalars(
+        select(CatalogApplication).where(CatalogApplication.item_id == item.id)
+        .order_by(CatalogApplication.application, CatalogApplication.version)
+    ):
+        if application.application == "unity" and unity_version:
+            local_compat.append({
+                "application": "unity", "version": unity_version, "origin": "local_fact",
+                "evidence": "Unity ProjectSettings/ProjectVersion.txt",
+            })
+        elif application.application == "blender" and observed_blender:
+            local_compat.append({
+                "application": "blender", "version": "", "origin": "local_fact",
+                "evidence": "Blender file signature",
+            })
+        else:
+            inferred_compat.append({
+                "application": application.application, "version": application.version,
+                "origin": "inferred", "evidence": application.evidence,
+            })
     advertised_compat, _ = resolve_product_field(db, item.id, "listed_compatibility", fallback=[])
 
     # Local releases vs advertised releases
@@ -877,14 +896,25 @@ def build_product_detail(
                 "is_primary": p.is_primary,
             })
     if show_previews and asset is None and group is not None and group.group_kind == "sequence" and members_out:
+        from app.services.search import _id_values
+
+        member_ids = [member["asset_id"] for member in members_out if member["asset_id"]]
+        candidates = defaultdict(list)
+        if member_ids:
+            for preview, frame in db.execute(
+                select(AssetPreview, Asset)
+                .join(Asset, Asset.id == AssetPreview.asset_id)
+                .where(
+                    Asset.id.in_(_id_values(member_ids)), Asset.availability_status == "available",
+                    asset_access(user.id, Operation.PREVIEW), AssetPreview.media_type == "image",
+                    AssetPreview.cached_filename.is_not(None),
+                ).order_by(AssetPreview.is_primary.desc(), AssetPreview.sort_order, AssetPreview.id)
+            ):
+                candidates[frame.id].append((preview, frame))
         center = (len(members_out) - 1) / 2
         for index in sorted(range(len(members_out)), key=lambda i: abs(i - center)):
-            member_id = members_out[index]["asset_id"]
-            frame = visible_asset(db, member_id, user.id, Operation.PREVIEW) if member_id else None
-            if frame is None or frame.availability_status != "available":
-                continue
-            cover = next((p for p in frame.previews if p.media_type == "image" and p.cached_filename
-                          and preview_allowed(db, p, frame, user.id)), None)
+            cover = next((preview for preview, frame in candidates.get(members_out[index]["asset_id"], ())
+                          if preview_allowed(db, preview, frame, user.id)), None)
             if cover is not None:
                 gallery.append({
                     "id": cover.id, "media_type": cover.media_type, "origin": cover.origin,
@@ -932,7 +962,9 @@ def build_product_detail(
         "gallery": gallery,
         "compatibility": {
             "detected_local": local_compat,
+            "inferred_local": inferred_compat,
             "advertised": advertised_compat if isinstance(advertised_compat, list) else [],
+            "dependency_status": "unknown",
         },
         "local_releases": local_releases,
         "advertised_releases": advertised_releases if isinstance(advertised_releases, list) else [],
@@ -1214,12 +1246,13 @@ def sync_zip_member_items(
     *,
     allow_software: bool = False,
     coverage: ScanCoverage | None = None,
-) -> None:
+    source_observations: SourceObservations | None = None,
+) -> bool:
     """Index bounded standalone ZIP entries as independently searchable L1 components."""
     if asset.package_format != "zip" or not asset.relative_path.lower().endswith(".zip"):
-        return
+        return False
     if coverage is not None and not coverage.covers(asset.relative_path):
-        return
+        return False
     from app.services.creative_formats import classify_file, software_extension
     from app.services.folder_delivery import BundleError, readonly_source_opener
     from app.services.handlers import library_reader
@@ -1228,13 +1261,25 @@ def sync_zip_member_items(
 
     try:
         path = library_reader(library.id, library.root_path).resolve_path(asset.relative_path)
-        with open(path, "rb", opener=readonly_source_opener) as source:
-            members = inspect_zip(source, asset.id)
+        revision = (
+            source_observations.revision(path, path.lstat())
+            if source_observations is not None and source_observations.mounts else None
+        )
+        cache_key = ("zip-members", library.id, path, asset.id)
+        members = source_observations.lookup(cache_key, revision) if source_observations is not None else None
+        if members is None:
+            with open(path, "rb", opener=readonly_source_opener) as source:
+                if revision is not None and source_observations.revision(path, os.fstat(source.fileno())) != revision:
+                    raise OSError("ZIP changed before inspection")
+                members = inspect_zip(source, asset.id)
+                if revision is not None and source_observations.revision(path, os.fstat(source.fileno())) != revision:
+                    raise OSError("ZIP changed during inspection")
+            if source_observations is not None:
+                source_observations.remember(cache_key, revision, members)
     except (BundleError, OSError, PathSecurityError, CatalogSchemaError):
-        return
+        return False
 
     all_member_names = {member.name for member in members}
-    observed_keys: set[str] = set()
     capabilities = json.dumps({
         "cataloging": "available", "metadata": "unsupported",
         "preview": "unsupported", "native_export": "unsupported",
@@ -1271,9 +1316,18 @@ def sync_zip_member_items(
             existing_apps_by_item[app_row.item_id][app_row.application] = app_row
 
     # Pass 1: upsert all CatalogItems before a single flush so FK constraints hold without per-member flushes.
+    item_changed = False
     for member, classification in filtered_members:
-        observed_keys.add(member.name)
+        technical = json.dumps({
+            "member_name": member.name, "size_bytes": member.size, "crc": member.crc,
+            "confidence": classification.confidence, "evidence": classification.evidence,
+        })
         item = existing_items.get(member.id)
+        if item is not None and (
+            item.library_id, item.kind, item.format, item.handler_id, item.handler_revision,
+            item.capability_json, item.technical_json,
+        ) == (library.id, classification.kind, classification.format, "zip", "1", capabilities, technical):
+            continue
         if item is None:
             item = CatalogItem(id=member.id, library_id=library.id, asset_id=None)
             db.add(item)
@@ -1284,13 +1338,13 @@ def sync_zip_member_items(
         item.handler_id = "zip"
         item.handler_revision = "1"
         item.capability_json = capabilities
-        item.technical_json = json.dumps({
-            "member_name": member.name, "size_bytes": member.size, "crc": member.crc,
-            "confidence": classification.confidence, "evidence": classification.evidence,
-        })
-    db.flush()
+        item.technical_json = technical
+        item_changed = True
+    if item_changed:
+        db.flush()
 
     # Pass 2: upsert all CatalogOccurrences and flush before FK-dependent legacy mappings.
+    occurrence_changed = False
     for member, _classification in filtered_members:
         occurrence = existing_occs.get(member.id) or db.get(CatalogOccurrence, member.id)
         source_revision = f"{asset.content_fingerprint}:{member.crc}:{member.size}"
@@ -1300,24 +1354,42 @@ def sync_zip_member_items(
                 member_key=member.name, source_revision=source_revision,
             )
             db.add(occurrence)
-        else:
+            occurrence_changed = True
+        elif (occurrence.item_id, occurrence.member_key, occurrence.source_revision) != (
+            member.id, member.name, source_revision,
+        ):
             occurrence.item_id = member.id
             occurrence.member_key = member.name
             occurrence.source_revision = source_revision
-    db.flush()
+            occurrence_changed = True
+    if occurrence_changed:
+        db.flush()
 
     # Pass 3: upsert legacy mappings and CatalogApplications in one batch.
+    mapped_members = set(db.scalars(
+        select(CatalogLegacyMapping.legacy_id).where(
+            CatalogLegacyMapping.legacy_kind == "zip_member",
+            CatalogLegacyMapping.legacy_id.in_(member_ids),
+            CatalogLegacyMapping.item_id == CatalogLegacyMapping.legacy_id,
+            CatalogLegacyMapping.occurrence_id == CatalogLegacyMapping.legacy_id,
+        )
+    )) if member_ids else set()
     evidence = "ZIP member extension classification"
+    links_changed = False
     for member, classification in filtered_members:
-        sync_legacy_mapping(db, "zip_member", member.id, member.id, member.id)
+        if member.id not in mapped_members:
+            sync_legacy_mapping(db, "zip_member", member.id, member.id, member.id)
+            links_changed = True
 
         by_app = existing_apps_by_item.get(member.id, {})
         for name, link in by_app.items():
             if name not in classification.applications and link.evidence == evidence:
                 db.delete(link)
+                links_changed = True
         for name in classification.applications:
             if name not in by_app:
                 db.add(CatalogApplication(item_id=member.id, application=name, version="", evidence=evidence))
+                links_changed = True
 
     # Phase 1A: Only remove prior ZIP member records on complete coverage when the member
     # is genuinely absent from the archive (never on incomplete or software-filtered inspection).
@@ -1328,7 +1400,10 @@ def sync_zip_member_items(
                 db.delete(occurrence)
                 if item is not None and item.asset_id is None:
                     db.delete(item)
-    db.flush()
+                links_changed = True
+    if links_changed:
+        db.flush()
+    return item_changed or occurrence_changed or links_changed
 
 
 
@@ -1387,6 +1462,8 @@ def sync_discovered_groups(
     library: Library,
     groups: tuple[Any, ...],
     coverage: ScanCoverage,
+    *,
+    force: bool = False,
 ) -> dict[str, int]:
     """Reconcile discovered product packs and virtual image sequences into catalog_groups & catalog_memberships.
 
@@ -1494,6 +1571,7 @@ def sync_discovered_groups(
 
         # Ensure CatalogGroup row
         grp = db.get(CatalogGroup, parent_item.id)
+        refresh_index = force or grp is None or grp.group_revision != obs.evidence_revision or db.is_modified(parent_item)
         if grp is None:
             grp = CatalogGroup(
                 item_id=parent_item.id,
@@ -1508,7 +1586,7 @@ def sync_discovered_groups(
             grp.group_revision = obs.evidence_revision
 
         # Ensure CatalogProduct profile
-        ensure_product_profile(
+        profile = ensure_product_profile(
             db,
             parent_item,
             product_kind=obs.product_kind,
@@ -1517,6 +1595,7 @@ def sync_discovered_groups(
             title_override=obs.title if obs.parent_relative_path is None else None,
         )
 
+        refresh_index = refresh_index or profile in db.new or db.is_modified(profile)
         local_ev = (obs.metadata or {}).get("local_product_evidence") or {}
         if coverage.can_reconcile and isinstance(local_ev, dict) and obs.parent_relative_path:
             _reconcile_local_product_fields(db, parent_item, assets_by_rel[obs.parent_relative_path], local_ev)
@@ -1585,9 +1664,10 @@ def sync_discovered_groups(
                     mem_row.state = "missing"
 
         groups_synced += 1
-        from app.services.search import sync_item_fts
+        if refresh_index:
+            from app.services.search import sync_item_fts
 
-        sync_item_fts(db, parent_item.id)
+            sync_item_fts(db, parent_item.id)
 
     db.flush()
     return {"groups_synced": groups_synced, "members_synced": members_synced}

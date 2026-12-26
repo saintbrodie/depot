@@ -58,8 +58,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "SQLite backup verification failed"
 }
 
-$EnvFile = Join-Path $Root ".env"
-if (Test-Path $EnvFile) {
-    Copy-Item -LiteralPath $EnvFile -Destination (Join-Path $BackupDir "env_$Stamp.bak")
-}
 Write-Host "Backup complete: $Dest" -ForegroundColor Green

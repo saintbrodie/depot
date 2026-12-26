@@ -185,6 +185,20 @@ def test_nine_discipline_product_acceptance_matrix(app_client, tmp_path: Path):
             f"For {broad_q!r}, expected {expected_pack_title!r} first, got {items[0]['title']!r}"
         )
         assert items[0]["result_kind"] == "pack"
+        if expected_pack_title in {"Modular Village Kit", "Oak Floor Materials"}:
+            detail = client.get(f"/api/items/{items[0]['id']}", headers=headers)
+            assert detail.status_code == 200, detail.text
+            compatibility = detail.json()["compatibility"]
+            assert compatibility["dependency_status"] == "unknown"
+            if expected_pack_title == "Modular Village Kit":
+                assert compatibility["detected_local"] == [{
+                    "application": "unity", "version": "6000.0.23f1", "origin": "local_fact",
+                    "evidence": "Unity ProjectSettings/ProjectVersion.txt",
+                }]
+            else:
+                assert compatibility["detected_local"] == []
+                assert any(hint["application"] == "blender" and hint["origin"] == "inferred"
+                           for hint in compatibility["inferred_local"])
         # No incidental sidecars in broad results
         assert not any(it["original_name"].casefold() in ("readme.md", "product.json", "store.url") for it in items)
         # Restricted sibling NEVER leaks in results or matching_members!

@@ -457,7 +457,9 @@ export interface ProductDetail {
   gallery: { id: string; media_type: string; origin: string; mime_type: string; url: string; width: number | null; height: number | null; is_primary: boolean }[];
   compatibility: {
     detected_local: { application: string; version: string; evidence: string; origin: string }[];
+    inferred_local?: { application: string; version: string; evidence: string; origin: string }[];
     advertised: { application?: string; version?: string; label?: string; origin?: string }[];
+    dependency_status?: 'unknown';
   };
   local_releases: {
     id: string;

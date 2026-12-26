@@ -16,6 +16,7 @@ from app.core.path_guard import PathSecurityError, normalize_relative_path, safe
 
 if TYPE_CHECKING:
     from app.services.discovery import DiscoveredAsset
+    from app.services.source_observations import SourceObservations
 
 
 class ScanStatus(StrEnum):
@@ -92,6 +93,7 @@ class DiscoveryRequest:
     cursor: str | None = None
     cancelled: Callable[[], bool] = _never_cancelled
     on_progress: Callable[[dict[str, Any]], None] | None = None
+    source_observations: SourceObservations | None = None
 
 
 @dataclass(frozen=True, slots=True)

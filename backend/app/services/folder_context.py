@@ -71,9 +71,11 @@ def build_folder_browser(
         ).all()
     }
 
-    # Build full folder tree counts (O(N) in Python, zero PurePosixPath allocations)
+    # Expand tree prefixes once per distinct directory.
     tree_nodes: dict[str, dict[str, Any]] = {}
     tree_children: dict[str, set[str]] = defaultdict(set)
+    leaf_counts: Counter[str] = Counter()
+    directory_segments: dict[str, list[str]] = {}
 
     # Stats for immediate child subfolders of `current`
     sub_stats: dict[str, dict[str, Any]] = {}
@@ -88,28 +90,17 @@ def build_folder_browser(
     for aid, rel_path, cat_id, fmt, size_bytes in rows:
         if not rel_path:
             continue
-        segs = _split_segments(rel_path)
-        dir_segs = segs[:-1]
-
-        # Update full sidebar tree (up to max_tree_depth)
-        if include_tree and dir_segs:
-            parent_key = ""
-            acc_parts: list[str] = []
-            for depth_idx, seg in enumerate(dir_segs[:max_tree_depth]):
-                acc_parts.append(seg)
-                node_path = "/".join(acc_parts)
-                node = tree_nodes.get(node_path)
-                if node is None:
-                    node = {"name": seg, "path": node_path, "asset_count": 0}
-                    tree_nodes[node_path] = node
-                    tree_children[parent_key].add(node_path)
-                node["asset_count"] += 1
-                parent_key = node_path
+        directory = rel_path.rpartition("/")[0]
+        if include_tree and directory:
+            leaf_counts[directory] += 1
 
         # Check whether this asset belongs under `current`
         if current:
             if not rel_path.casefold().startswith(current_prefix_ci):
                 continue
+        dir_segs = directory_segments.get(directory)
+        if dir_segs is None:
+            dir_segs = directory_segments[directory] = _split_segments(directory)
         total_asset_count += 1
         current_total_size_bytes += int(size_bytes or 0)
         if fmt:
@@ -152,8 +143,21 @@ def build_folder_browser(
         else:
             entry["sub_names"].add(dir_segs[current_depth + 1].casefold())
         # Keep a bounded sample of candidate asset IDs for 2x2 mosaic preview lookup
-        if len(entry["sample_asset_ids"]) < 24:
+        if previews_allowed and len(entry["sample_asset_ids"]) < 24:
             entry["sample_asset_ids"].append(aid)
+
+    for directory, count in leaf_counts.items():
+        parent_key = ""
+        parts = directory_segments.get(directory)
+        if parts is None:
+            parts = _split_segments(directory)
+        for name in parts[:max_tree_depth]:
+            node_path = f"{parent_key}/{name}" if parent_key else name
+            if node_path not in tree_nodes:
+                tree_nodes[node_path] = {"name": name, "path": node_path, "asset_count": 0}
+                tree_children[parent_key].add(node_path)
+            tree_nodes[node_path]["asset_count"] += count
+            parent_key = node_path
 
     # Fetch authorized primary thumbnails for subfolder 2x2 mosaics in one batched query
     preview_by_asset: dict[str, str] = {}

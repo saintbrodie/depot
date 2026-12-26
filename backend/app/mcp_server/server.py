@@ -720,7 +720,7 @@ def _fit_context_wire_envelope(
     cursor_in: str | None,
 ) -> str:
     """Enforce exact serialized JSON-RPC wire budget (including wrapper, escaping, long URLs, and newline)."""
-    from app.services.agent_context import MAX_MAX_BYTES, MIN_MAX_BYTES, encode_cursor
+    from app.services.agent_context import MAX_MAX_BYTES, MIN_MAX_BYTES, encode_cursor, read_context_cursor
 
     budget = max(MIN_MAX_BYTES, min(MAX_MAX_BYTES, int(max_bytes)))
 
@@ -731,18 +731,14 @@ def _fit_context_wire_envelope(
     for probe_cur in (cursor_in, out.get("next_cursor")):
         if probe_cur and isinstance(probe_cur, str):
             try:
-                import base64 as _b64
-
-                pad = "=" * (-len(probe_cur) % 4)
-                parsed = json.loads(_b64.urlsafe_b64decode((probe_cur + pad).encode("ascii")).decode("utf-8"))
-                if isinstance(parsed, dict):
-                    if probe_cur == cursor_in and isinstance(parsed.get("offset"), int):
-                        base_offset = parsed["offset"]
-                    if "g" in parsed and gen is None:
-                        gen = parsed["g"]
-                    if "s" in parsed and sig is None:
-                        sig = parsed["s"]
-            except Exception:
+                offset, _anchor, generation, binding = read_context_cursor(probe_cur)
+                if probe_cur == cursor_in:
+                    base_offset = offset
+                if gen is None:
+                    gen = generation
+                if sig is None:
+                    sig = binding or None
+            except ValueError:
                 pass
 
     def _measure(payload: dict[str, Any]) -> tuple[str, int]:
@@ -784,7 +780,7 @@ def _fit_context_wire_envelope(
             work["returned"] = len(slimmed)
             work["truncated"] = True
             work["truncation_reason"] = "byte_budget"
-            work["next_cursor"] = encode_cursor(base_offset + len(slimmed), gen=gen, sig=sig)
+            work["next_cursor"] = encode_cursor(base_offset + len(slimmed), slimmed[-1]["id"], gen=gen, sig=sig)
             line, size = _measure(work)
             if size <= budget:
                 return line

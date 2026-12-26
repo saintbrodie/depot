@@ -129,6 +129,10 @@ def test_f10_packs_and_saved_mode_survive_unrelated_photo_group(app_client, tmp_
     assert [x["id"] for x in result["items"]] == [pack]
     assert next(x["count"] for x in result["facets"]["libraries"] if x["id"] == lib) == 1
     assert result["facets"]["formats"] == [{"value": result["items"][0]["package_format"], "count": 1}]
+    combined = client.get("/api/assets", params={**params, "result_mode": "combined", "facet_scope": "results"}).json()
+    combined_count = next(entry["count"] for entry in combined["facets"]["libraries"] if entry["id"] == lib)
+    assert combined_count == combined["total"]
+    assert sum(entry["count"] for entry in combined["facets"]["formats"]) == combined_count
     saved = client.post("/api/smart-collections", json={
         "name": "Footage packs", "scope": "personal",
         "definition": {"library_id": lib, "q": "Peak.mov", "result_mode": "packs"},

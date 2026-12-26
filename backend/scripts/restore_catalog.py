@@ -21,10 +21,14 @@ from app.services.schema import (
 )
 
 
-def restore(backup: Path, destination: Path) -> None:
-    destination = destination.absolute()
-    if destination.resolve() != destination:
-        raise CatalogSchemaError("The restore destination cannot be redirected.")
+def _verify_destination(connection: sqlite3.Connection, destination: Path) -> None:
+    for root, unc in connection.execute("SELECT root_path, unc_path FROM libraries"):
+        for path in (root, unc):
+            if path:
+                check_storage_separation(path, destination, destination.parent)
+
+
+def _publish_backup(source: sqlite3.Connection, destination: Path) -> None:
     with catalog_lock(destination):
         for suffix in ("", "-wal", "-shm", "-journal"):
             target = destination.with_name(destination.name + suffix)
@@ -36,10 +40,7 @@ def restore(backup: Path, destination: Path) -> None:
         ) as temporary:
             staged = Path(temporary.name)
         try:
-            with (
-                closing(sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)) as source,
-                closing(sqlite3.connect(staged)) as copy,
-            ):
+            with closing(sqlite3.connect(staged)) as copy:
                 source.backup(copy)
                 revisions = copy.execute("SELECT version_num FROM alembic_version").fetchall()
                 if len(revisions) != 1 or _schema(copy.execute) != _expected_schema(revisions[0][0]):
@@ -47,10 +48,7 @@ def restore(backup: Path, destination: Path) -> None:
                 if (copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
                         or copy.execute("PRAGMA foreign_key_check").fetchone() is not None):
                     raise CatalogSchemaError("Backup integrity verification failed.")
-                for root, unc in copy.execute("SELECT root_path, unc_path FROM libraries"):
-                    for path in (root, unc):
-                        if path:
-                            check_storage_separation(path, destination, destination.parent)
+                _verify_destination(copy, destination)
                 copy.execute("PRAGMA journal_mode=DELETE")
             with staged.open("r+b") as snapshot:
                 os.fsync(snapshot.fileno())
@@ -58,6 +56,17 @@ def restore(backup: Path, destination: Path) -> None:
             os.link(staged, destination)
         finally:
             staged.unlink(missing_ok=True)
+
+
+def restore(backup: Path, destination: Path) -> None:
+    destination = destination.absolute()
+    if destination.resolve() != destination:
+        raise CatalogSchemaError("The restore destination cannot be redirected.")
+    with closing(sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+        # Begin a read transaction so the preflight and backup refer to the same catalog snapshot.
+        source.execute("BEGIN")
+        _verify_destination(source, destination)
+        _publish_backup(source, destination)
 
 
 def main() -> int:
