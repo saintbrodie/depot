@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sqlite3
@@ -15,6 +16,7 @@ from alembic.config import Config
 from sqlalchemy.engine import Connection, Engine
 
 from app.config import PROJECT_ROOT, get_settings
+from app.core.file_lock import FileLockBusy, exclusive_file_lock
 from app.core.path_guard import detect_windows_unc
 
 BASELINE = "0001_initial_schema"
@@ -50,6 +52,10 @@ _SCHEMA_FILES = {
 
 class CatalogSchemaError(RuntimeError):
     """The catalog cannot be opened without risking an unsafe schema change."""
+
+
+class CatalogLockHeld(CatalogSchemaError):
+    """An active Depot process owns a requested catalog fence."""
 
 
 def _path_overlaps(left: str, right: str) -> bool:
@@ -88,24 +94,32 @@ def catalog_path(engine: Engine) -> Path:
 
 
 @contextmanager
+def _file_lock(lock_path: Path, description: str, *, wait_seconds: float = 0) -> Iterator[None]:
+    try:
+        with exclusive_file_lock(lock_path, wait_seconds=wait_seconds):
+            yield
+    except FileLockBusy as exc:
+        raise CatalogLockHeld(f"Another Depot process holds the {description} lock.") from exc
+
+
+def scanner_lock(path: Path, *, wait_seconds: float = 0):
+    """Fence the child process independently of the supervising server's lifetime."""
+    return _file_lock(path.with_name(path.name + ".depot-scanner-lock"), "scanner", wait_seconds=wait_seconds)
+
+
+def library_scan_lock(path: Path, library_id: str):
+    """Serialize one library's scans with root and discovery-policy changes."""
+    key = hashlib.sha256(library_id.encode("utf-8")).hexdigest()[:32]
+    return _file_lock(path.with_name(f"{path.name}.depot-library-{key}.lock"), "library scan")
+
+
+@contextmanager
 def catalog_lock(path: Path) -> Iterator[None]:
-    """Exclude another Depot server or schema maintenance process for this catalog."""
-    lock_path = path.with_name(path.name + ".depot-lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as handle:
-        handle.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise CatalogSchemaError("Another Depot process holds the catalog lock.") from exc
-        # Closing the descriptor releases the lock even after a failed upgrade.
+    """Exclude another Depot server or maintenance process, including an orphan scanner."""
+    with _file_lock(path.with_name(path.name + ".depot-lock"), "catalog"):
+        # A child can accept work only after acquiring this lock and acknowledging its parent.
+        with scanner_lock(path, wait_seconds=8):
+            pass
         yield
 
 

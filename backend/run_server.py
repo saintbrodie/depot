@@ -26,6 +26,22 @@ if str(BACKEND_DIR) not in sys.path:
 from app.config import get_settings  # noqa: E402
 
 RESTART_EXIT_CODE = 42
+_STOP_TIMEOUT_SECONDS = 22
+
+
+def _stop_child(child: subprocess.Popen) -> None:
+    if child.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            child.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            child.terminate()
+        child.wait(timeout=_STOP_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
 
 
 def _read_setting_from_db(db_file: Path, key: str):
@@ -124,18 +140,19 @@ def main() -> int:
     args = parser.parse_args()
 
     first_boot = True
-    child: subprocess.Popen | None = None
+    stopping = False
 
-    def _handle_stop(signum, _frame):
-        if child is not None and child.poll() is None:
-            child.terminate()
-        raise SystemExit(0)
+    def _handle_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
 
     signal.signal(signal.SIGINT, _handle_stop)
+    if os.name == "nt":
+        signal.signal(signal.SIGBREAK, _handle_stop)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_stop)
 
-    while True:
+    while not stopping:
         host = _resolve_bind_host(
             settings_host=settings.host,
             settings_expose_lan=settings.expose_lan,
@@ -156,9 +173,17 @@ def main() -> int:
         env["DEPOT_EFFECTIVE_HOST"] = host
         env["DEPOT_EFFECTIVE_PORT"] = str(port)
         env["DEPOT_MANAGED_BY_LAUNCHER"] = "1"
+        executable = sys.executable
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+            if sys.prefix != sys.base_prefix:
+                # Address the real Python process while retaining the virtual environment.
+                executable = sys._base_executable
+                env["__PYVENV_LAUNCHER__"] = sys.executable
 
         cmd = [
-            sys.executable,
+            executable,
             "-m",
             "uvicorn",
             "app.main:app",
@@ -166,15 +191,19 @@ def main() -> int:
             host,
             "--port",
             str(port),
+            "--timeout-graceful-shutdown",
+            "15",
         ]
         print(f"[depot-launcher] Starting uvicorn on {host}:{port} ...", flush=True)
-        child = subprocess.Popen(cmd, cwd=str(BACKEND_DIR), env=env)
-        try:
-            code = child.wait()
-        except KeyboardInterrupt:
-            if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=5)
+        child = subprocess.Popen(cmd, cwd=str(BACKEND_DIR), env=env, creationflags=creationflags)
+        code = None
+        while not stopping and code is None:
+            try:
+                code = child.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                continue
+        if stopping:
+            _stop_child(child)
             return 0
 
         if code == RESTART_EXIT_CODE:
@@ -187,6 +216,7 @@ def main() -> int:
 
         print(f"[depot-launcher] uvicorn exited with code {code}", flush=True)
         return code
+    return 0
 
 
 if __name__ == "__main__":

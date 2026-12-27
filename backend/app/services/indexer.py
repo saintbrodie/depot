@@ -45,6 +45,7 @@ from app.services.media_inspectors import (
     extract_video_poster_webp,
     sanitize_svg_bytes,
 )
+from app.core.managed_cache import stage_preview
 from app.services.photo_groups import sync_photo_groups
 from app.services.photography import PhotographyHandler, render_photo_preview
 from app.services.search import sync_asset_fts
@@ -66,7 +67,6 @@ def _generate_local_thumbnail(
     """Read an image from read-only source storage and save a WebP thumbnail in Depot's cache."""
     settings = get_settings()
     out_dir = settings.thumbnails_dir / asset_id
-    out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / f"{preview_id}.webp"
     try:
         Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
@@ -80,7 +80,8 @@ def _generate_local_thumbnail(
             if w > max_width:
                 ratio = max_width / float(w)
                 img = img.resize((max_width, max(1, int(h * ratio))), Image.Resampling.LANCZOS)
-            img.save(out_file, format="WEBP", quality=82, method=4)
+            with stage_preview(out_file) as output:
+                img.save(output, format="WEBP", quality=82, method=4)
             tw, th = img.size
         rel_cache = f"{asset_id}/{preview_id}.webp"
         return rel_cache, tw, th
@@ -220,7 +221,8 @@ def _ensure_quick_local_preview(
     rel_cache = f"{asset.id}/quick-{origin}{suffix}"
     try:
         dest = safe_resolve_under_root(str(settings.thumbnails_dir), rel_cache)
-        dest.write_bytes(payload)
+        with stage_preview(dest) as output:
+            output.write(payload)
     except (OSError, PathSecurityError):
         return
 
@@ -1031,18 +1033,6 @@ def scan_library(
             f"Preserved {len(boundary_conflicts)} existing record(s) under changed boundaries (review required): "
             + ", ".join(boundary_conflicts[:5])
         )
-    for a in all_lib_assets:
-        if not coverage.covers(a.relative_path) or a.is_demo:
-            continue
-        if a.relative_path in confirmed_absent:
-            if a.availability_status != "missing":
-                a.availability_status = "missing"
-                marked_missing += 1
-            _reconcile_versions(a, set(), coverage)
-        elif a.relative_path in seen_rel_paths and not _is_legacy_sequence_anchor(db, a, sequence_assets):
-            _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
-    pruned_superseded = 0
-
     if coverage.can_reconcile and library.library_type in {"automatic", "photography", "mixed"} and (total > 0 or all_lib_assets):
         if details_cb:
             details_cb({
@@ -1057,6 +1047,22 @@ def scan_library(
             })
         if progress_cb:
             progress_cb(total, total, "Grouping related assets")
+
+    # Progress callbacks may commit the job row. Apply the reconciliation after
+    # the last committed progress update so membership and generation stay atomic.
+    if cancelled():
+        coverage = replace(coverage, status=ScanStatus.CANCELLED)
+    for a in all_lib_assets:
+        if not coverage.covers(a.relative_path) or a.is_demo:
+            continue
+        if a.relative_path in confirmed_absent:
+            if a.availability_status != "missing":
+                a.availability_status = "missing"
+                marked_missing += 1
+            _reconcile_versions(a, set(), coverage)
+        elif a.relative_path in seen_rel_paths and not _is_legacy_sequence_anchor(db, a, sequence_assets):
+            _reconcile_versions(a, {version.relative_path for version in by_path[a.relative_path].versions}, coverage)
+    pruned_superseded = 0
 
     changed = bool(added or updated or marked_missing)
 
@@ -1099,12 +1105,19 @@ def scan_library(
             })
         if progress_cb:
             progress_cb(total, total, "Updating library statistics")
+    reconciliation_cancelled = coverage.can_reconcile and cancelled()
+    if reconciliation_cancelled:
+        db.rollback()
+        coverage = replace(coverage, status=ScanStatus.CANCELLED)
+        marked_missing = 0
+        changed = bool(added or updated)
     if coverage.can_reconcile:
         library.last_scan_at = _utcnow()
     library.last_health_check_at = _utcnow()
-    library_rows = [(a.library_id, a.relative_path, a.total_size_bytes) for a in all_lib_assets]
-    library.asset_count = len(library_rows)
-    library.total_size_bytes = deduplicated_storage_bytes(library_rows)
+    if not reconciliation_cancelled:
+        library_rows = [(a.library_id, a.relative_path, a.total_size_bytes) for a in all_lib_assets]
+        library.asset_count = len(library_rows)
+        library.total_size_bytes = deduplicated_storage_bytes(library_rows)
     _record_scan_coverage(db, library, coverage)
     from app.services.search import bump_catalog_generation, rebuild_folder_index
 
@@ -1139,7 +1152,9 @@ def scan_library(
     }
 
 
-def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
+def reindex_single_asset(
+    db: Session, asset_id: str, *, cancelled: Callable[[], bool] = lambda: False,
+) -> dict[str, Any]:
     """Refresh a single asset record from read-only storage without scanning the whole library."""
     asset = db.get(Asset, asset_id)
     if asset is None:
@@ -1148,22 +1163,33 @@ def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
     if library is None:
         raise ValueError("Library not found")
 
+    if cancelled():
+        return {"status": "cancelled"}
     reader = library_reader(library.id, library.root_path)
-    access = check_library_accessibility(str(reader.configured_root))
-    if not access.accessible:
+    mount_sentinel = _read_mount_sentinel(library)
+    access = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
+    if cancelled():
+        return {"status": "cancelled"}
+    if not access.accessible or not access.entry_count:
+        error = access.error or "Library root is empty while a cataloged asset exists."
         asset.availability_status = "offline"
         library.health_status = "offline"
-        library.last_error = access.error
+        library.last_error = error
         db.commit()
-        return {"status": "offline", "error": access.error}
+        return {"status": "offline", "error": error}
 
-    request = DiscoveryRequest(subtree=asset.relative_path)
+    def root_is_current() -> bool:
+        checked = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
+        return checked.accessible and checked.entry_count == access.entry_count
+
+    request = DiscoveryRequest(subtree=asset.relative_path, cancelled=cancelled)
     item = db.get(CatalogItem, asset.id)
     if item and item.handler_id == "photography":
-        return _reindex_photo_folder(db, library, asset)
+        return _reindex_photo_folder(db, library, asset, cancelled, root_is_current)
     observation = observe_library(library, request, target=asset.relative_path)
-    checked = check_library_accessibility(str(reader.configured_root))
-    if observation.coverage.can_reconcile and (not checked.accessible or checked.entry_count != access.entry_count):
+    if cancelled():
+        return {"status": "cancelled"}
+    if observation.coverage.can_reconcile and not root_is_current():
         return {"status": "partial", "warnings": ["Library changed during reindex."]}
     if not observation.coverage.covers(asset.relative_path):
         return {"status": "partial" if observation.coverage.can_reconcile else observation.coverage.status.value,
@@ -1177,6 +1203,8 @@ def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
             return {"status": "partial", "warnings": ["Unable to verify source availability."]}
         else:
             return {"status": "partial", "warnings": ["Source still exists outside the current package boundaries."]}
+        if cancelled():
+            return {"status": "cancelled"}
         asset.availability_status = "missing"
         _reconcile_versions(asset, set(), observation.coverage)
         db.commit()
@@ -1187,18 +1215,31 @@ def reindex_single_asset(db: Session, asset_id: str) -> dict[str, Any]:
         db, library, categories, observation.assets[0], force=True, coverage=observation.coverage,
         warnings=reindex_warnings,
     )
+    if cancelled():
+        db.rollback()
+        return {"status": "cancelled"}
     db.commit()
     return {"status": "completed", "outcome": outcome, "warnings": reindex_warnings}
 
 
-def _reindex_photo_folder(db: Session, library: Library, asset: Asset) -> dict[str, Any]:
+def _reindex_photo_folder(
+    db: Session, library: Library, asset: Asset,
+    cancelled: Callable[[], bool], root_is_current: Callable[[], bool],
+) -> dict[str, Any]:
     subtree = asset.relative_path.rpartition("/")[0]
-    result = observe_library(library, DiscoveryRequest(subtree=subtree))
+    result = observe_library(library, DiscoveryRequest(subtree=subtree, cancelled=cancelled))
+    if cancelled():
+        return {"status": "cancelled"}
+    if result.coverage.can_reconcile and not root_is_current():
+        return {"status": "partial", "warnings": ["Library changed during reindex."]}
     if not result.coverage.covers(asset.relative_path):
         return {"status": "partial", "coverage": asdict(result.coverage), "warnings": list(result.warnings)}
     categories = {c.slug: c for c in db.scalars(select(Category)).all()}
     observed = set()
     for disc in result.assets:
+        if cancelled():
+            db.rollback()
+            return {"status": "cancelled"}
         if disc.handler_id == "photography":
             _upsert_discovered_asset(db, library, categories, disc,
                                     force=disc.relative_path == asset.relative_path, coverage=result.coverage)
@@ -1213,6 +1254,9 @@ def _reindex_photo_folder(db: Session, library: Library, asset: Asset) -> dict[s
             db.rollback()
             return {"status": "partial", "warnings": ["Unable to verify photograph availability."]}
     sync_photo_groups(db, library, PhotographyHandler().group(result.assets).relationships, result.coverage)
+    if cancelled():
+        db.rollback()
+        return {"status": "cancelled"}
     db.commit()
     return {"status": "completed" if asset.relative_path in observed else asset.availability_status}
 

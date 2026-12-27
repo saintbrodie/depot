@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -35,6 +36,7 @@ from app.services.enrichment import (
 )
 from app.services.folder_delivery import BundleError
 from app.services.indexer import reindex_single_asset, scan_library
+from app.services.scan_process import SCAN_JOB_TYPES, ScannerProcess, ScannerProcessError
 from app.services.zip_exports import ZIP_EXPORT_JOB, clean_abandoned_zip_scratch, run_zip_export
 from app.models.library import Library
 
@@ -73,6 +75,7 @@ class JobWorker:
     def __init__(self) -> None:
         self._tasks: list[asyncio.Task] = []
         self._stop_event: asyncio.Event | None = None
+        self._scanner = ScannerProcess()
 
     async def start(self) -> None:
         self._stop_event = asyncio.Event()
@@ -157,12 +160,18 @@ class JobWorker:
     async def stop(self) -> None:
         if self._stop_event:
             self._stop_event.set()
-        for task in self._tasks:
+        try:
+            for task in self._tasks:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            self._tasks.clear()
             try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        self._tasks.clear()
+                await asyncio.to_thread(self._scanner.close)
+            except ScannerProcessError:
+                logger.exception("Scanner could not be reaped during shutdown")
         logger.info("Background job worker stopped")
 
     async def _loop(self, *, lane: str) -> None:
@@ -171,6 +180,7 @@ class JobWorker:
             return
         while not stop_event.is_set():
             job_id: str | None = None
+            job_type: str | None = None
             factory = get_session_factory()
             try:
                 with factory() as db:
@@ -184,14 +194,15 @@ class JobWorker:
                             & (~BackgroundJob.job_type.in_(DERIVATIVE_JOB_TYPES))
                         )
                     next_job = (
-                        select(BackgroundJob.id).where(BackgroundJob.status == "queued", predicate)
+                        select(BackgroundJob.id, BackgroundJob.job_type).where(BackgroundJob.status == "queued", predicate)
                         .order_by(BackgroundJob.created_at.asc())
                         .limit(1)
                     )
-                    candidate = db.scalar(next_job)
+                    candidate = db.execute(next_job).first()
                     if candidate is not None:
+                        job_type = candidate.job_type
                         job_id = db.scalar(update(BackgroundJob).where(
-                            BackgroundJob.id == candidate, BackgroundJob.status == "queued",
+                            BackgroundJob.id == candidate.id, BackgroundJob.status == "queued",
                         ).values(status="running", started_at=_utcnow(), stage="Starting").returning(BackgroundJob.id))
                         db.commit()
             except Exception as exc:
@@ -201,19 +212,18 @@ class JobWorker:
                 try:
                     if lane == "exports":
                         await asyncio.to_thread(run_zip_export, job_id, stop_event.is_set)
+                    elif job_type in SCAN_JOB_TYPES:
+                        await asyncio.to_thread(self._execute_scan_job, job_id, stop_event.is_set)
                     else:
                         await asyncio.to_thread(self._execute_job, job_id)
                 except Exception as exc:
                     logger.exception("Unhandled error in %s worker for job %s: %s", lane, job_id, exc)
                     try:
                         with factory() as err_db:
-                            failed_job = err_db.get(BackgroundJob, job_id)
-                            if failed_job is not None and failed_job.status == "running":
-                                failed_job.status = "failed"
-                                failed_job.stage = "Failed"
-                                failed_job.error_message = str(exc)[:1000]
-                                failed_job.finished_at = _utcnow()
-                                err_db.commit()
+                            err_db.execute(update(BackgroundJob).where(
+                                BackgroundJob.id == job_id, BackgroundJob.status == "running",
+                            ).values(status="failed", stage="Failed", error_message=str(exc)[:1000], finished_at=_utcnow()))
+                            err_db.commit()
                     except Exception:
                         logger.exception("Failed recording unhandled error for job %s", job_id)
             else:
@@ -222,27 +232,53 @@ class JobWorker:
                 except asyncio.TimeoutError:
                     pass
 
-    def _execute_job(self, job_id: str) -> None:
+    def _execute_scan_job(self, job_id: str, stopping: Callable[[], bool]) -> None:
+        factory = get_session_factory()
+        active_job = update(BackgroundJob).where(BackgroundJob.id == job_id, BackgroundJob.status == "running")
+        for attempt in range(2):
+            try:
+                if self._scanner.run(job_id, stopping):
+                    return
+                break
+            except ScannerProcessError:
+                if stopping():
+                    # Startup will requeue under the catalog fence once the old child exits.
+                    return
+                if attempt:
+                    raise
+                with factory() as db:
+                    retry = db.execute(active_job.values(stage="Resuming after scanner restart")).rowcount
+                    db.commit()
+                if not retry:
+                    return
+                logger.warning("Scanner exited during job %s. Restarting from committed observations.", job_id)
+
+        with factory() as db:
+            db.execute(active_job.values(status="queued", stage="Resuming after server restart"))
+            db.commit()
+
+    def _execute_job(self, job_id: str, *, scanner_stopping: Callable[[], bool] | None = None) -> None:
         factory = get_session_factory()
         with factory() as db:
             job = db.get(BackgroundJob, job_id)
-            if job is None or job.status == "cancelled":
+            if job is None or job.status != "running":
                 return
 
-            payload = json.loads(job.payload_json or "{}")
+            active_job = update(BackgroundJob).where(BackgroundJob.id == job_id, BackgroundJob.status == "running")
             current_details: dict[str, Any] = {}
 
             def _update_details(details: dict[str, Any]) -> None:
                 nonlocal current_details
                 current_details = {**details, "updated_at": _utcnow().isoformat()}
-                job.checkpoint_json = json.dumps(current_details, default=str)
 
             def _progress(cur: int, total: int, stage: str) -> None:
-                job.progress_current = cur
-                job.progress_total = total
-                job.stage = stage[:190]
+                progress = {"progress_current": cur, "progress_total": total, "stage": stage[:190]}
                 if current_details:
-                    job.checkpoint_json = json.dumps(current_details, default=str)
+                    progress["checkpoint_json"] = json.dumps(current_details, default=str)
+                # The scanner owns its final reconciliation and generation transaction.
+                if scanner_stopping is not None and current_details.get("phase") == "finalizing":
+                    return
+                db.execute(active_job.values(**progress))
                 db.commit()
 
             last_cancel_poll = 0.0
@@ -250,7 +286,8 @@ class JobWorker:
 
             def _cancelled() -> bool:
                 nonlocal last_cancel_poll, cached_cancelled
-                if cached_cancelled or (self._stop_event is not None and self._stop_event.is_set()):
+                if (cached_cancelled or (scanner_stopping is not None and scanner_stopping())
+                        or (self._stop_event is not None and self._stop_event.is_set())):
                     cached_cancelled = True
                     return True
                 now = time.monotonic()
@@ -265,6 +302,7 @@ class JobWorker:
                 return False
 
             try:
+                payload = json.loads(job.payload_json or "{}")
                 if job.job_type == "scan_library" and job.library_id:
                     result = scan_library(
                         db,
@@ -278,7 +316,7 @@ class JobWorker:
                     )
                 elif job.job_type == "reindex_asset" and job.asset_id:
                     _progress(0, 1, "Reindexing asset")
-                    result = reindex_single_asset(db, job.asset_id)
+                    result = reindex_single_asset(db, job.asset_id, cancelled=_cancelled)
                     _progress(1, 1, "Reindex complete")
                 elif job.job_type == "enrich_asset" and job.asset_id:
                     _progress(0, 1, "Extracting local metadata")
@@ -422,37 +460,34 @@ class JobWorker:
                 else:
                     raise ValueError(f"Unsupported job type: {job.job_type}")
 
-                db.refresh(job)
-                if job.status == "cancelled":
-                    return
                 domain_status = str(result.get("status") or "completed")
+                if domain_status == "cancelled" and scanner_stopping is not None and scanner_stopping():
+                    # The supervisor requeues after the child has relinquished the catalog.
+                    return
+                status = "completed"
+                stage = "Completed"
+                error = None
                 if domain_status == "cancelled":
-                    job.status = "cancelled"
-                    job.stage = "Cancelled"
+                    status, stage = "cancelled", "Cancelled"
                 elif domain_status == "failed":
-                    job.status = "failed"
-                    job.stage = "Failed"
+                    status, stage = "failed", "Failed"
                     if result.get("error"):
-                        job.error_message = str(result["error"])[:1000]
+                        error = str(result["error"])[:1000]
                 elif domain_status == "offline":
-                    job.status = "completed"
-                    job.stage = "Offline — source unavailable"
+                    stage = "Offline — source unavailable"
                     if result.get("error"):
-                        job.error_message = str(result["error"])[:1000]
+                        error = str(result["error"])[:1000]
                 elif domain_status == "partial":
-                    job.status = "completed"
-                    job.stage = "Partial coverage"
-                else:
-                    job.status = "completed"
-                    job.stage = "Completed"
-                job.result_json = json.dumps(result, default=str)
+                    stage = "Partial coverage"
+                final = dict(status=status, stage=stage, error_message=error, result_json=json.dumps(result, default=str),
+                             finished_at=_utcnow())
                 if current_details:
                     current_details["phase"] = domain_status
                     current_details["coverage_status"] = domain_status
                     current_details["eta_seconds"] = None
                     current_details["updated_at"] = _utcnow().isoformat()
-                    job.checkpoint_json = json.dumps(current_details, default=str)
-                job.finished_at = _utcnow()
+                    final["checkpoint_json"] = json.dumps(current_details, default=str)
+                db.execute(active_job.values(**final))
                 db.commit()
             except Exception as exc:
                 logger.exception("Job %s (%s) failed", job_id, getattr(job, "job_type", "unknown"))
@@ -460,17 +495,14 @@ class JobWorker:
                     db.rollback()
                 except Exception:
                     pass
-                failed_job = db.get(BackgroundJob, job_id)
-                if failed_job is not None:
-                    failed_job.status = "failed"
-                    failed_job.error_message = str(exc)[:1000]
-                    failed_job.stage = "Failed"
+                if scanner_stopping is None or not scanner_stopping():
+                    failed = dict(status="failed", error_message=str(exc)[:1000], stage="Failed", finished_at=_utcnow())
                     if current_details:
                         current_details["phase"] = "failed"
                         current_details["eta_seconds"] = None
                         current_details["updated_at"] = _utcnow().isoformat()
-                        failed_job.checkpoint_json = json.dumps(current_details, default=str)
-                    failed_job.finished_at = _utcnow()
+                        failed["checkpoint_json"] = json.dumps(current_details, default=str)
+                    db.execute(active_job.values(**failed))
                     db.commit()
 
 

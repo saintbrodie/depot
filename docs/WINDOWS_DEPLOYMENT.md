@@ -91,7 +91,9 @@ Depot's backup script uses SQLite's online `.backup()` API so backups are WAL-sa
 
 ```powershell
 .\scripts\backup.ps1                  # Writes verified SQLite backup to .\backups\
-.\scripts\restore.ps1 -BackupFile ... # Refuses if .depot-lock is held; removes stale WAL/SHM sidecars
+.\scripts\restore.ps1 -BackupFile ... -DbFile ... # Use a separate empty local destination
 ```
 
 Source asset libraries are never included in Depot backups because Depot does not modify or duplicate them. External marketplace providers (`DEPOT_ENRICH_ENABLED=false`, `DEPOT_EXTERNAL_PROVIDERS_ENABLED=false`) are disabled by default so restored instances boot completely offline.
+
+The [personal NAS pilot procedure](PERSONAL_NAS_PILOT.md) covers a disposable Windows rehearsal and the Linux Docker recovery checks.

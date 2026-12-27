@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from tempfile import NamedTemporaryFile
+from app.core.managed_cache import stage_preview
 from typing import BinaryIO
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -490,17 +490,8 @@ def render_photo_preview(
         return None
     if _identity(after) != _identity(source_info):
         return None
-    output.parent.mkdir(parents=True, exist_ok=True)
-    # Only unlink a temporary file created by this operation.
-    with NamedTemporaryFile(mode="wb", dir=output.parent, prefix=".preview-", suffix=".tmp", delete=False) as temporary:
-        temporary_path = Path(temporary.name)
-        try:
-            temporary.write(encoded.getbuffer())
-            temporary.close()
-            temporary_path.replace(output)
-        finally:
-            temporary.close()
-            temporary_path.unlink(missing_ok=True)
+    with stage_preview(output) as temporary:
+        temporary.write(encoded.getbuffer())
     return rendered.size
 
 

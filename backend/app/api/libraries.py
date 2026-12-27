@@ -6,6 +6,7 @@ import json
 import os
 import string
 import time
+from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,7 +39,7 @@ from app.services.handlers import library_reader, observe_library
 from app.services.indexer import apply_library_relocation, preview_library_relocation
 from app.services.jobs import enqueue_job
 from app.services.photography import PhotographyHandler
-from app.services.schema import CatalogSchemaError
+from app.services.schema import CatalogLockHeld, CatalogSchemaError, catalog_path, library_scan_lock
 
 router = APIRouter(prefix="/api/libraries", tags=["libraries"])
 
@@ -64,6 +65,7 @@ class LibraryUpdateRequest(BaseModel):
     scan_schedule_cron: str | None = None
     scan_concurrency: int | None = Field(default=None, ge=1, le=16)
     discovery_config: dict[str, Any] | None = None
+    auto_scan: bool = False
 
 
 class TestPathRequest(BaseModel):
@@ -100,6 +102,20 @@ class EnrichRequest(BaseModel):
 
 class DerivativesRequest(BaseModel):
     include_video_proxy: bool | None = None
+
+
+def _guard_source_change(
+    library_id: str, _admin: User = Depends(require_admin), db: Session = Depends(get_db),
+) -> Iterator[None]:
+    library = db.get(Library, library_id)
+    if library is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    try:
+        with library_scan_lock(catalog_path(db.get_bind()), library_id):
+            db.expire(library)
+            yield
+    except CatalogLockHeld as exc:
+        raise HTTPException(status_code=409, detail="A scan or storage change is already active for this library.") from exc
 
 
 @router.get("")
@@ -314,7 +330,7 @@ def create_library(
     return payload
 
 
-@router.patch("/{library_id}")
+@router.patch("/{library_id}", dependencies=[Depends(_guard_source_change)])
 def update_library(
     library_id: str,
     body: LibraryUpdateRequest,
@@ -478,7 +494,7 @@ def _bulk_delete_library_sqlite_safe(db: Session, library_id: str) -> None:
     db.expire_all()
 
 
-@router.delete("/{library_id}")
+@router.delete("/{library_id}", dependencies=[Depends(_guard_source_change)])
 def delete_library(
     library_id: str,
     request: Request,
@@ -626,7 +642,7 @@ def preview_discovery_policy(
     return {**review.report, "confirmation": issue_confirmation(review, principal)}
 
 
-@router.post("/{library_id}/discovery-policy/apply")
+@router.post("/{library_id}/discovery-policy/apply", dependencies=[Depends(_guard_source_change)])
 def confirm_discovery_policy(
     library_id: str, body: ApplyAutomaticPolicyRequest, request: Request,
     admin: User = Depends(require_admin), db: Session = Depends(get_db),
@@ -763,7 +779,7 @@ def relocate_preview(
         raise HTTPException(status_code=404, detail=str(exc))
 
 
-@router.post("/{library_id}/relocate/apply")
+@router.post("/{library_id}/relocate/apply", dependencies=[Depends(_guard_source_change)])
 def relocate_apply(
     library_id: str,
     body: RelocateRequest,

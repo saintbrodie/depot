@@ -159,6 +159,7 @@ jobs:
 
           # Verify required tools exist inside the container
           docker exec depot-smoke sh -c "command -v ffmpeg && command -v ffprobe && command -v 7z"
+          docker exec depot-smoke python -c "import os; assert os.statvfs('/assets/test').f_flag & os.ST_RDONLY"
 
           # Wait for health endpoint
           for i in $(seq 1 30); do
@@ -226,6 +227,7 @@ jobs:
               st, _, raw = fetch_raw(origins[key]["url"])
               assert st == 200 and len(raw) > 0, (key, st)
           PYEOF
+          docker logs depot-smoke 2>&1 | grep -q 'Scanner process [0-9][0-9]* ready'
 
           # Restart container and verify state persists
           docker restart depot-smoke
@@ -238,7 +240,7 @@ jobs:
           done
           curl -sf http://127.0.0.1:8000/api/health | grep -q '"status":"ok"'
           python3 - <<'PYEOF'
-          import json, urllib.request, http.cookiejar
+          import json, time, urllib.request, http.cookiejar
           jar = http.cookiejar.CookieJar()
           opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
           def req(method, path, body=None):
@@ -250,6 +252,18 @@ jobs:
           req("POST", "/api/auth/login", {"username": "admin", "password": "ci-smoke-admin-pw"})
           assets = req("GET", "/api/assets")
           assert assets["total"] == 3, assets
+          ids = {item["id"] for item in assets["items"]}
+          lib_id = assets["items"][0]["library_id"]
+          job_id = req("POST", f"/api/libraries/{lib_id}/scan", {})["job_id"]
+          for _ in range(60):
+              current = next(j for j in req("GET", "/api/admin/jobs?limit=50")["items"] if j["id"] == job_id)
+              if current["status"] in ("completed", "failed", "cancelled"):
+                  assert current["status"] == "completed", current
+                  break
+              time.sleep(0.5)
+          else:
+              raise RuntimeError("Restarted scanner did not complete")
+          assert {item["id"] for item in req("GET", "/api/assets")["items"]} == ids
           PYEOF
           EXPECTED_HEAD="$(docker exec depot-smoke python -c "from app.services import schema; print(list(schema._SCHEMA_FILES)[-1])")"
           docker exec depot-smoke python -m alembic current | grep -q "${EXPECTED_HEAD} (head)"

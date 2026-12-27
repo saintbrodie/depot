@@ -16,7 +16,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, exists, func, or_, select
+from sqlalchemy import desc, exists, func, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_client_ip, require_admin, require_search, serialize_library, token_allows
@@ -902,10 +902,11 @@ def cancel_job(job_id: str, _admin: User = Depends(require_admin), db: Session =
     job = db.get(BackgroundJob, job_id)
     if job is None or job.job_type == ZIP_EXPORT_JOB:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.status in ("queued", "running"):
-        job.status = "cancelled"
-        job.stage = "Cancelled by admin"
-        db.commit()
+    db.execute(update(BackgroundJob).where(
+        BackgroundJob.id == job_id, BackgroundJob.status.in_(("queued", "running")),
+    ).values(status="cancelled", stage="Cancelled by admin", finished_at=datetime.now(timezone.utc)))
+    db.commit()
+    db.refresh(job)
     return {"status": job.status}
 
 

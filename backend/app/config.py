@@ -205,6 +205,16 @@ class Settings(BaseSettings):
             d.mkdir(parents=True, exist_ok=True)
 
 
+_process_settings: Settings | None = None
+
+
+def set_process_settings(settings: Settings) -> None:
+    """Use the supervising application's settings in a freshly spawned worker."""
+    global _process_settings
+    _process_settings = settings
+    get_settings.cache_clear()
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    return Settings()
+    return _process_settings if _process_settings is not None else Settings()
