@@ -1,4 +1,27 @@
-# Depot M9 Release Evidence Report
+# Depot release evidence
+
+## Personal NAS pilot rehearsal
+
+The pinned pilot build is `eec8558c972a0cab53a334f344bb9786738682e0` on `feature/universal-catalog`. It contains the scanner implementation from `db9d810` and the final benchmark instrumentation. The catalog schema remains `0013_inference_policy`. All rehearsals used generated sources, temporary catalogs or the hosted container fixture. The [pilot installation and acceptance procedure](PERSONAL_NAS_PILOT.md), [finding dispositions](POST_CONSOLIDATION_LEDGER.md) and [performance measurements](POST_CONSOLIDATION_PERFORMANCE.md) accompany this checkpoint.
+
+| Check | Evidence |
+|---|---|
+| Fresh install and supported upgrades | Native Windows opened a fresh authenticated catalog. The backend migration regressions and hosted Docker upgraded a disposable `0001` database to the reviewed `0013` head. The release suite also exercises historical item identities and curation after upgrade. |
+| Backup, restore and rollback rehearsal | Platform backup and restore commands passed on disposable state. They verified the restored catalog, including curation and grants, refused a running or populated target, preserved a committed target WAL and refused a path inside a source library. A separate backup of the 1,246-asset browser catalog restored in 913 ms on Windows. The previous pinned build `433d92ff` opened that copy at the shared `0013` head, preserved the protected records, found the expected asset and served bytes matching its synthetic source SHA-256. The target host requires its own timed restore and rollback. |
+| Scanner cancellation, exit and restart | With 200 assets committed, cancellation preserved the prior absence state. A forced worker exit retried the same job with stable IDs. A forced supervisor exit left a scanner fence that the replacement waited for before recovery. Both FTS indexes returned the expected records. Fresh read-only integrity and foreign-key checks passed. |
+| Graceful shutdown | The worker drained or stopped under its shutdown deadline and the next start resumed an unfinished scan from committed observations. A real native Windows console shutdown reached Uvicorn's application shutdown and returned exit code 0. |
+| NAS disconnection, wrong mount and relocation | Disposable offline and unreadable-source tests retained catalog records until a complete rescan. The mount sentinel rejected a readable nonempty source without the marker. Relocation kept IDs, favorites, tags, notes and grants and refused a sampled same-size byte substitution. Test fixtures retained their original bytes and modification times. |
+| Storage pressure | The delivery reserve regression refuses staging when the projected free space falls below 10 percent. The scanner's simulated disk exhaustion leaves the previous preview intact and removes incomplete staging files. |
+| Docker persistence and source protection | Hosted Linux Docker verified the filesystem's read-only flag, scan completion in a child process, thumbnail delivery, media derivatives, stable IDs after container restart and a subsequent scan, and unchanged input checksums. Local Compose configuration parsing passed. |
+| Browser workflows | The native browser reported live scan progress, then showed 1,237 Automatic assets and nine dedicated Unreal packages. Verified gallery search, the 390 × 844 download entry point, the dedicated Unreal filter, UE 4.26 evidence and the expected `.uproject` and `.umap` in Package Contents. |
+| Local tests and build | Windows backend **189 passed** in 323.24 seconds, with the existing Starlette TestClient deprecation warning. The frontend production build passed. |
+| Cross-platform CI | The scanner checkpoint passed 189 backend tests on Windows, Linux and macOS. All three production frontend builds, platform script checks and the hosted Docker smoke test passed. |
+
+On SQLite 3.45.3, the scanner crash rehearsal isolated an FTS integrity warning to a reused connection that had read the index before a child wrote to it. A small disposable FTS table reproduced the same warning. Both live indexes returned all 240 expected test records, and a fresh read-only connection passed integrity and foreign-key checks. Restore uses a fresh connection to validate the published copy.
+
+**Disposition:** Ready for a disposable personal NAS rehearsal. The 5,000-item local HTTP gates passed with bearer tokens and session cookies. The target home Linux host and NAS must still verify mount identity, nested read-only flags, reconnect behavior, the three-reader load and timed restore on the intended storage before the catalog holds valuable curation. Keep guest access, outbound enrichment and unattended inference disabled. The Mac Studio, MisoMaker and editor checks gate their optional workflows. [Hosted scanner matrix](https://github.com/saintbrodie/depot/actions/runs/52030240951) · [Pinned build matrix](https://github.com/saintbrodie/depot/actions/runs/52031280424)
+
+## Historical M9 evidence
 
 **Branch:** `feature/universal-catalog`  
 **Schema head:** `0007_universal_ui` (additive forward-only SQLite migrations `0001` → `0007`)  
