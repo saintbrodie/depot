@@ -16,6 +16,7 @@ import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -28,7 +29,7 @@ sys.path[:0] = [str(BACKEND), str(BACKEND / "tests")]
 
 from app.config import get_settings
 from app.core.security import create_api_token
-from app.database import get_engine, get_session_factory, reset_engine_for_tests
+from app.database import _CatalogConnection, get_engine, get_session_factory, reset_engine_for_tests
 from app.main import create_app
 from app.models import Asset, Library, User
 from app.models.catalog import CatalogOccurrence
@@ -86,30 +87,39 @@ def _profile_scanner(connection, catalog, settings):
     output = Path(os.environ["DEPOT_PILOT_BENCH_METRICS"])
     report = None
     _source_hook(root, lambda: report["filesystem"] if report is not None else None)
-    write_started = None
+    writer_started = {}
+    acquire_writer = _CatalogConnection.acquire_writer
+    release_writer = _CatalogConnection.release_writer
+
+    def acquire(driver):
+        started = time.perf_counter()
+        acquire_writer(driver)
+        if report is not None and driver._write_lease is not None and driver not in writer_started:
+            acquired = time.perf_counter()
+            writer_started[driver] = acquired
+            report["writer_wait_ms"].append((acquired - started) * 1000)
+
+    def release(driver):
+        started = writer_started.pop(driver, None)
+        release_writer(driver)
+        if started is not None:
+            report["writer_window_ms"].append((time.perf_counter() - started) * 1000)
+
+    _CatalogConnection.acquire_writer = acquire
+    _CatalogConnection.release_writer = release
 
     @event.listens_for(Engine, "before_cursor_execute")
     def count_statement(_connection, _cursor, sql, _parameters, _context, _many):
-        nonlocal write_started
         if report is not None:
             operation = sql.lstrip().split(None, 1)[0].upper()
             report["sql"][operation] += 1
-            if write_started is None and operation in ("INSERT", "UPDATE", "DELETE", "REPLACE"):
-                write_started = time.perf_counter()
-
-    @event.listens_for(Engine, "commit")
-    @event.listens_for(Engine, "rollback")
-    def measure_writer_window(_connection):
-        nonlocal write_started
-        if write_started is not None:
-            report["writer_window_ms"].append((time.perf_counter() - write_started) * 1000)
-            write_started = None
 
     original = jobs.JobWorker._execute_job
 
     def execute(worker, job_id, **kwargs):
         nonlocal report
-        report = dict(started=time.perf_counter(), filesystem=Counter(), sql=Counter(), writer_window_ms=[])
+        report = dict(started=time.perf_counter(), filesystem=Counter(), sql=Counter(),
+                      writer_window_ms=[], writer_wait_ms=[])
         try:
             return original(worker, job_id, **kwargs)
         finally:
@@ -178,20 +188,22 @@ def _read(client, headers, library_id, rounds):
             response = client.get(path, params={"library_id": library_id, **params}, headers=headers)
             finished = time.perf_counter()
             response.raise_for_status()
-            responses.append((endpoint, started, finished, len(response.content)))
+            responses.append((endpoint, started, finished, len(response.content),
+                              int(response.headers["X-Pilot-SQL-Statements"])))
     return responses
 
 
 def _latency(responses, scans=()):
     output = {}
     for endpoint in ("keyword", "folders"):
-        samples = [(started, finished, size) for name, started, finished, size in responses if name == endpoint]
-        ms = sorted((finished - started) * 1000 for started, finished, _ in samples)
+        samples = [(started, finished, size, sql) for name, started, finished, size, sql in responses if name == endpoint]
+        ms = sorted((finished - started) * 1000 for started, finished, _, _ in samples)
         output[endpoint] = dict(
             requests=len(ms), median_ms=statistics.median(ms), p95_ms=ms[math.ceil(len(ms) * 0.95) - 1],
-            median_bytes=statistics.median(size for _, _, size in samples),
+            median_bytes=statistics.median(size for _, _, size, _ in samples),
+            median_sql_statements=statistics.median(sql for _, _, _, sql in samples),
             overlapping_scan=sum(any(started < scan["finished"] and finished > scan["started"] for scan in scans)
-                                 for started, finished, _ in samples),
+                                 for started, finished, _, _ in samples),
         )
     return output
 
@@ -226,7 +238,28 @@ def run(size, workload, rounds):
         factory = get_session_factory()
         api_source_reads = Counter()
         _source_hook(source, lambda: api_source_reads)
-        with TestClient(create_app()) as client:
+        request_sql = ContextVar("request_sql", default=None)
+
+        @event.listens_for(get_engine(), "before_cursor_execute")
+        def count_request_sql(_connection, _cursor, _sql, _parameters, _context, _many):
+            count = request_sql.get()
+            if count is not None:
+                count["statements"] += 1
+
+        app = create_app()
+
+        @app.middleware("http")
+        async def profile_request(request, call_next):
+            count = Counter()
+            measurement = request_sql.set(count)
+            try:
+                response = await call_next(request)
+                response.headers["X-Pilot-SQL-Statements"] = str(count["statements"])
+                return response
+            finally:
+                request_sql.reset(measurement)
+
+        with TestClient(app) as client:
             idle_working_set = _memory_mib()[0]
             with factory() as db:
                 library = Library(name="Synthetic pilot", root_path=str(source), library_type="automatic")
@@ -235,10 +268,20 @@ def run(size, workload, rounds):
                 library_id = library.id
                 user = db.scalar(select(User).where(User.role == "admin"))
                 tokens = [create_api_token(db, user, f"reader {i}", ["search", "preview"])[0] for i in range(3)]
+                started = time.perf_counter()
                 cold = jobs.enqueue_job(db, "scan_library", library_id=library_id)
                 cold_id = cold.id
-            started = time.perf_counter()
+            headers = [{"Authorization": f"Bearer {token}"} for token in tokens]
             _wait(factory, cold_id, lambda job: job.progress_current > 0 or job.status == "completed")
+            for _ in range(120):
+                response = client.get("/api/assets", params={"library_id": library_id, "page_size": 24},
+                                      headers=headers[0])
+                response.raise_for_status()
+                if len(response.json()["items"]) == 24:
+                    break
+                time.sleep(0.25)
+            else:
+                raise TimeoutError("The first gallery page did not become usable")
             first_batch_ms = (time.perf_counter() - started) * 1000
             cold_result = json.loads(_wait(factory, cold_id, lambda job: job.status == "completed").result_json)
             assert cold_result["discovered"] == size, cold_result
@@ -251,7 +294,6 @@ def run(size, workload, rounds):
                         occurrence.allowed_operations_json = '["preview"]'
                         occurrence.license_status = "restricted"
                     db.commit()
-            headers = [{"Authorization": f"Bearer {token}"} for token in tokens]
             _read(client, headers[0], library_id, 1)
             with ThreadPoolExecutor(max_workers=3) as pool:
                 idle = sum(pool.map(lambda hdr: _read(client, hdr, library_id, rounds), headers), [])
