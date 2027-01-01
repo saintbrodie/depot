@@ -47,25 +47,28 @@ const SourceCandidate: React.FC<{
     replace_source_id: action === 'replace' ? replacement : undefined,
   });
   return (
-    <fieldset disabled={disabled} style={{ border: '1px solid var(--border)', padding: 12, marginBlock: 8 }}>
-      <legend>{candidate.provider} · {label(candidate.state)}</legend>
-      <p style={{ overflowWrap: 'anywhere' }}>{candidate.url}</p>
-      <p>{label(candidate.evidence)} · Retrieval {label(candidate.fetch_status)}
+    <fieldset disabled={disabled} className="review-candidate">
+      <legend>{candidate.provider} · <span className={`badge ${current ? 'badge-success' :
+        candidate.state === 'conflict' ? 'badge-danger' : 'badge-neutral'}`}>{label(candidate.state)}</span></legend>
+      <p className="review-url">{candidate.url}</p>
+      <p className="text-secondary">{label(candidate.evidence)} · Retrieval {label(candidate.fetch_status)}
         {candidate.external_id && <> · ID {candidate.external_id}</>}
         {candidate.edition && <> · Edition {candidate.edition}</>}
         {candidate.application && <> · {candidate.application}</>}</p>
-      {candidate.conflict && <p role="status">{candidate.conflict}</p>}
+      {candidate.conflict && <p className="review-conflict" role="status">{candidate.conflict}</p>}
       {candidate.fields.map(field => (
-        <div className="field" key={field.name}>
+        <div className="field review-field" key={field.name}>
           <label><input type="checkbox" checked={fields.includes(field.name)} onChange={event =>
             setFields(event.target.checked ? [...fields, field.name] : fields.filter(name => name !== field.name))
           } /> Apply {field.name}</label>
-          <div>Current ({label(field.current_provenance)}) · {field.current || 'Empty'}</div>
-          <div>Proposed · {field.proposed}</div>
+          <dl className="review-values">
+            <div><dt>Current ({label(field.current_provenance)})</dt><dd>{field.current || 'Empty'}</dd></div>
+            <div><dt>Proposed</dt><dd>{field.proposed}</dd></div>
+          </dl>
         </div>
       ))}
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        {canConfirm && <button className="btn btn-sm" onClick={() => void save(decision('confirm'))}>Confirm source</button>}
+      <div className="creative-actions">
+        {canConfirm && <button className="btn btn-primary btn-sm" onClick={() => void save(decision('confirm'))}>Confirm source</button>}
         {['suggested', 'conflict'].includes(candidate.state) &&
           <button className="btn btn-sm" onClick={() => void save(decision('reject'))}>Reject suggestion</button>}
         {current && <>
@@ -155,16 +158,24 @@ export const SourceReviewPage: React.FC = () => {
   return (
     <div className="page-container">
       <div className="page-header">
-        <div><h1 className="page-title">Enrichment Center</h1><p>Review local source evidence and field changes.</p></div>
+        <div><h1 className="page-title">Enrichment Center</h1><p className="page-subtitle">Review local source evidence and field changes.</p></div>
         <Link className="btn" to={item ? '/admin/source-review' : '/admin'}>{item ? 'All reviews' : 'Administration'}</Link>
       </div>
-      <p>Provider currency unknown{providers.length > 0 && ` · ${providers.join(' · ')}`}</p>
-      {!item && <label>Review filter <select className="select" value={reason} onChange={event => {
-        setReason(event.target.value); setAfter('');
-      }}>{Object.entries(filters).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label>}
+      <div className="panel creative-toolbar">
+        {!item && <div className="field">
+          <label htmlFor="review-filter">Review filter</label>
+          <select id="review-filter" className="select" value={reason} onChange={event => {
+            setReason(event.target.value); setAfter('');
+          }}>{Object.entries(filters).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select>
+        </div>}
+        <div className="creative-actions">
+          <span className="badge badge-neutral">Provider currency unknown</span>
+          {providers.map(provider => <span className="badge badge-neutral" key={provider}>{provider}</span>)}
+        </div>
+      </div>
       {error && <p role="alert">{error}</p>}
       {batch.length > 0 && (
-        <section className="panel" aria-label="Batch preview">
+        <section className="panel review-card" aria-label="Batch preview">
           <h2>{batch.length} queued {batch.length === 1 ? 'review' : 'reviews'}</h2>
           <ul>{batch.map(row => <li key={row.source_id}>{label(row.action)} · {row.item_id}
             <button className="btn btn-sm" onClick={() => setBatch(batch.filter(entry => entry !== row))}>Remove</button>
@@ -172,18 +183,26 @@ export const SourceReviewPage: React.FC = () => {
           <button className="btn btn-primary" disabled={busy} onClick={() => void applyBatch()}>Apply queued reviews</button>
         </section>
       )}
-      {results.length > 0 && <ul aria-label="Batch results">{results.map((result, index) => (
+      {results.length > 0 && <ul className="panel review-card review-results" aria-label="Batch results">{results.map((result, index) => (
         <li key={index}>{result.item_id} · {result.reason || 'Applied'}
           {result.decision_id && <button className="btn btn-sm" disabled={busy}
             onClick={() => void undo(result.item_id, result.decision_id!)}>Undo batch review</button>}
         </li>
       ))}</ul>}
       {reviews.map(review => (
-        <section className="panel" key={review.item_id} style={{ marginBlock: 12 }}>
-          <h2><Link to={`/items/${review.item_id}`}>{review.title}</Link></h2>
-          <p>{[review.publisher, ...review.applications, ...(review.reasons || []).map(label)].filter(Boolean).join(' · ')}</p>
-          <button className="btn btn-sm" onClick={() => setWeb(review)}>Add web source</button>
-          {review.candidates.length === 0 && <p>No local source candidates.</p>}
+        <section className="panel review-card" key={review.item_id}>
+          <div className="creative-toolbar">
+            <div>
+              <h2><Link to={`/items/${review.item_id}`}>{review.title}</Link></h2>
+              {(review.publisher || review.applications.length > 0) &&
+                <p className="text-secondary">{[review.publisher, ...review.applications].filter(Boolean).join(' · ')}</p>}
+            </div>
+            <button className="btn btn-sm" onClick={() => setWeb(review)}>Add web source</button>
+          </div>
+          {!!review.reasons?.length && <div className="creative-actions">
+            {review.reasons.map(reason => <span className="badge badge-neutral" key={reason}>{label(reason)}</span>)}
+          </div>}
+          {review.candidates.length === 0 && <p className="text-secondary">No local source candidates.</p>}
           {review.candidates.map(candidate => <SourceCandidate key={candidate.id} review={review} candidate={candidate}
             disabled={busy} save={save} undo={undo} queue={row => {
               if (batch.length === 25 && !batch.some(entry => entry.item_id === row.item_id)) {
@@ -195,8 +214,10 @@ export const SourceReviewPage: React.FC = () => {
         </section>
       ))}
       {!reviews.length && !error && <p>No reviews on this page.</p>}
-      {after && <button className="btn btn-sm" onClick={() => setAfter('')}>First page</button>}
-      {next && <button className="btn btn-sm" onClick={() => setAfter(next)}>Next page</button>}
+      {(after || next) && <nav className="creative-actions" aria-label="Review pages">
+        {after && <button className="btn btn-sm" onClick={() => setAfter('')}>First page</button>}
+        {next && <button className="btn btn-sm" onClick={() => setAfter(next)}>Next page</button>}
+      </nav>}
       {web && <AssetWebSourceModal
         asset={{ id: web.item_id, title: web.public_title, publisher: web.publisher || '', description: web.description }}
         itemLevel allowSearch={web.allow_browser_search} onClose={() => setWeb(null)}

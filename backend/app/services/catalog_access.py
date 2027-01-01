@@ -9,14 +9,15 @@ from enum import StrEnum
 from functools import lru_cache
 from pathlib import PurePosixPath
 
-from sqlalchemy import and_, case, column, exists, func, literal, or_, select, table, text
+from sqlalchemy import and_, case, column, exists, func, literal, or_, select, table, text, tuple_
 from sqlalchemy.orm import Session, aliased
 
 from app.models.asset import Asset, AssetPreview, AssetVersion
 from app.models.catalog import CatalogGroup, CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
 from app.models.library import Library
+from app.models.photography import PhotoLink
 from app.services.discovery import MULTIPART_CONT_RE, RAR_PART_CONT_RE
-from app.services.playback import is_playback_preview
+from app.services.playback import PLAYBACK_PROFILE, PLAYBACK_VARIANTS, is_playback_preview
 from app.services.scope_rules import scope_visible
 
 
@@ -36,7 +37,8 @@ def scope_revision(library_id):
 
 def permission_revision(
     db: Session, user_id: str, library_id: str | None, operations: frozenset[str],
-    member_ids: tuple[str, ...] | None = None,
+    member_ids: tuple[str, ...] | None = None, *, include_library_metadata: bool = False,
+    include_photo_permissions: bool = False,
 ) -> str:
     """Bind a continuation to the live policy inputs for its scope."""
     digest = hashlib.sha256(json.dumps([user_id, sorted(operations)]).encode("utf-8"))
@@ -50,25 +52,38 @@ def permission_revision(
         library_access(Library.id, user_id),
     ).order_by(Library.id)
     overrides = select(
-        CatalogOccurrence.id, CatalogOccurrence.allowed_operations_json,
+        CatalogOccurrence.id, CatalogOccurrence.container_asset_id, CatalogOccurrence.member_key,
+        CatalogOccurrence.allowed_operations_json,
         CatalogOccurrence.license_status, CatalogOccurrence.policy_revision,
     ).where(or_(
         CatalogOccurrence.allowed_operations_json.is_not(None), CatalogOccurrence.license_status == "restricted",
     )).order_by(CatalogOccurrence.id)
-    scoped_ids = member_ids if member_ids is not None else ((library_id,) if library_id else None)
+    # Catalog navigation facets also count the other visible libraries.
+    if include_library_metadata:
+        scopes = scopes.add_columns(Library.name, Library.health_status)
+    scoped_ids = member_ids if member_ids is not None else (
+        (library_id,) if library_id and not include_library_metadata else None
+    )
     if scoped_ids is not None:
         scopes = scopes.where(Library.id.in_(scoped_ids))
         grants = grants.where(CatalogLibraryGrant.library_id.in_(scoped_ids))
         policies = policies.where(CatalogLibraryPolicy.library_id.in_(scoped_ids))
-        overrides = overrides.join(Asset, Asset.id == CatalogOccurrence.container_asset_id).where(
-            Asset.library_id.in_(scoped_ids),
-        )
-    for query in (grants, policies, overrides, scopes):
+        overrides = overrides.where(select(1).where(
+            Asset.id == CatalogOccurrence.container_asset_id, Asset.library_id.in_(scoped_ids),
+        ).exists())
+    queries = [grants, policies, overrides, scopes]
+    if include_photo_permissions:
+        queries.append(select(
+            CatalogRelationship.id, CatalogRelationship.allowed_operations_json,
+        ).join(PhotoLink, PhotoLink.relationship_id == CatalogRelationship.id).where(
+            CatalogRelationship.allowed_operations_json.is_not(None),
+        ).order_by(CatalogRelationship.id))
+    for query in queries:
         for row in db.execute(query):
             digest.update(json.dumps(tuple(row), separators=(",", ":")).encode("utf-8"))
             digest.update(b"\0")
         digest.update(b"\1")
-    return digest.hexdigest()[:16]
+    return digest.hexdigest() if include_library_metadata else digest.hexdigest()[:16]
 
 
 def token_operations(raw: str | None) -> frozenset[str]:
@@ -478,6 +493,48 @@ def preview_allowed(db: Session, preview: AssetPreview, parent: Asset | None, us
             CatalogOccurrence.id == occurrence_id, occurrence_access(CatalogOccurrence, Operation.PREVIEW),
         )) is not None
     return True
+
+
+def ready_preview_access(user_id: str):
+    """Match cached previews with the same source and occurrence checks as delivery."""
+    p = AssetPreview
+    companion = aliased(Asset)
+    occurrence = aliased(CatalogOccurrence)
+    companion_id = select(companion.id).where(
+        companion.library_id == Asset.library_id, companion.relative_path == p.source_relative_path,
+        p.source_relative_path != Asset.relative_path,
+    ).correlate(Asset, p).scalar_subquery()
+    occurrence_asset = select(occurrence.container_asset_id).where(
+        occurrence.id == p.input_occurrence_id,
+    ).correlate(p).scalar_subquery()
+    source_id = func.coalesce(companion_id, occurrence_asset, Asset.id)
+    permitted = select(Asset.id).where(asset_access(user_id, Operation.PREVIEW)).correlate(None)
+    scoped_out = select(1).where(
+        Library.id == Asset.library_id, Library.discovery_config_json.contains('"scope_version"'),
+        func.depot_scope_visible(Library.discovery_config_json, p.source_relative_path) == 0,
+    ).correlate(Asset, p).exists()
+    input_allowed = select(1).where(
+        occurrence.id == p.input_occurrence_id, occurrence_access(occurrence, Operation.PREVIEW),
+    ).correlate(p).exists()
+    intact = ~select(1).where(
+        CatalogOccurrence.container_asset_id == Asset.id, CatalogOccurrence.member_key != "",
+        ~occurrence_access(CatalogOccurrence, Operation.PREVIEW),
+    ).correlate(Asset).exists()
+    valid_media = or_(
+        p.media_type.not_in(("audio", "video")),
+        and_(p.profile == PLAYBACK_PROFILE, p.cached_filename != "", p.input_occurrence_id != "",
+             p.source_revision != "", tuple_(p.origin, p.media_type, p.mime_type).in_(PLAYBACK_VARIANTS)),
+    )
+    return and_(
+        asset_access(user_id, Operation.PREVIEW),
+        select(1).where(
+            p.asset_id == Asset.id, p.state == "ready", p.cached_filename.is_not(None), valid_media,
+            or_(p.source_relative_path.is_(None), p.source_relative_path == "", ~scoped_out),
+            case((p.origin == "zip_artwork", and_(p.source_revision == Asset.content_fingerprint, intact)),
+                 else_=and_(or_(source_id == Asset.id, source_id.in_(permitted)),
+                            or_(p.input_occurrence_id.is_(None), p.input_occurrence_id == "", input_allowed))),
+        ).correlate(Asset).exists(),
+    )
 
 
 def source_analysis_access():

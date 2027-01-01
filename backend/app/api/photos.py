@@ -24,6 +24,7 @@ from app.models.user import User
 from app.services.catalog_access import Operation, asset_access, library_access, relationship_access
 from app.services.descriptors import slugify
 from app.services.photo_groups import ORIGINAL_ROLES, photo_membership
+from app.services.search import bump_catalog_generation
 
 router = APIRouter(prefix="/api/photos", tags=["photography"])
 _RELATED_ROLES = (*ORIGINAL_ROLES, "sidecar", "finished_edit")
@@ -159,6 +160,7 @@ def review_photo_relationship(
     mem = db.get(CatalogMembership, (link.group_id, link.occurrence_id, link.role))
     if mem is not None:
         mem.state = "active" if body.decision == "accepted" else "ignored"
+    bump_catalog_generation(db)
     log_audit(db, "photo_relationship_review", "catalog_relationship", relation.id, user=admin,
               details={"decision": body.decision, "evidence_revision": relation.evidence_revision},
               ip_address=get_client_ip(request))
@@ -202,6 +204,7 @@ def add_photo_tag(
     existing = db.scalar(select(AssetTag).where(AssetTag.item_id == group_id, AssetTag.tag_id == tag.id))
     if existing is None:
         db.add(AssetTag(item_id=group_id, asset_id=None, tag_id=tag.id, added_by=user.id, provenance="photo_group"))
+        bump_catalog_generation(db)
     db.commit()
     return {"items": _group_tags(db, group_id)}
 
@@ -214,6 +217,7 @@ def remove_photo_tag(
     link = db.scalar(select(AssetTag).where(AssetTag.item_id == group_id, AssetTag.tag_id == tag_id))
     if link is not None:
         db.delete(link)
+        bump_catalog_generation(db)
         db.commit()
     return {"items": _group_tags(db, group_id)}
 

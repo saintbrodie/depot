@@ -131,6 +131,7 @@ def test_duplicate_bytes_and_shared_occurrence_keep_source_permissions(app_clien
         artist_id = artist.id
         read, _ = create_api_token(db, artist, name="read only", scopes=["read"])
         search, _ = create_api_token(db, artist, name="search only", scopes=["search"])
+        admin_search, _ = create_api_token(db, admin, name="admin search", scopes=["search"])
         download, _ = create_api_token(db, admin, name="download only", scopes=["download"])
         assert not relationship_access(db, "other-copy", artist_id, Operation.SEARCH)
         assert not relationship_access(db, "same-occurrence", artist_id, Operation.PREVIEW)
@@ -145,6 +146,8 @@ def test_duplicate_bytes_and_shared_occurrence_keep_source_permissions(app_clien
 
     read_header = bearer(read)
     hidden_preview, visible_preview = previews
+    admin_results = client.get("/api/assets?q=oak", headers=bearer(admin_search)).json()
+    assert {"Hidden", "Visible"} == {entry["value"] for entry in admin_results["facets"]["publishers"]}
     results = client.get("/api/assets?q=oak", headers=read_header).json()
     assert results["total"] == 1
     assert [row["id"] for row in results["items"]] == [visible_id]
@@ -173,6 +176,14 @@ def test_duplicate_bytes_and_shared_occurrence_keep_source_permissions(app_clien
         source.allowed_operations_json = '["search"]'
         db.commit()
     assert client.get(f"/api/media/thumbnails/{visible_preview}", headers=read_header).status_code == 404
+    # Both grant and occurrence changes must invalidate already-warm catalog facets.
+    with factory() as db:
+        db.delete(db.get(CatalogLibraryGrant, (libraries[1], artist_id, "search")))
+        db.get(CatalogOccurrence, hidden_id).allowed_operations_json = '["preview"]'
+        db.commit()
+    assert client.get("/api/assets?q=oak", headers=read_header).json()["facets"]["publishers"] == []
+    admin_facets = client.get("/api/assets?q=oak", headers=bearer(admin_search)).json()["facets"]
+    assert admin_facets["publishers"] == [{"value": "Visible", "count": 1}]
 
 
 def test_invalid_bearer_does_not_fall_back_and_token_cannot_mint_grants(app_client):

@@ -347,3 +347,38 @@ The Windows backend suite passed all 290 tests in 383.59 s with one Starlette Te
 | Estimated combined peak growth | 1,225.5 MiB | 1,180.2 MiB | < 1,024 MiB | Failed |
 
 The idle keyword and folder p95 values were 7.10 s and 1.41 s. The warm API opened zero source files and enumerated zero source directories. The scanner opened zero files and enumerated zero directories inside the excluded synthetic branch. The separate access check returned 49,925 visible results for search with preview, 49,925 for search only and zero for the denied principal. Team rollout remains gated by keyword latency, memory, target deployment and the multi-user task rehearsal. [C11 team report](consolidation/evidence/c11/antigravity-50000-rules-1000.json) · [C4 comparison](consolidation/evidence/c4/antigravity-50000-rules-1000.json)
+
+### C11 post-audit hardening
+
+The Windows working tree based on `a3de142` ranks, collapses and pages physical and virtual cards in SQLite. Overlapping identical keyword relevance requests can share a single in-flight page projection when their catalog generation and live search permissions match. The 32-entry catalog facet cache uses a committed SQLite snapshot for both revision keys and aggregation. Scanner inventory commits and checkpoints stay incremental. The scanner skips catalog batch lookups for files already published during discovery and streams rows used to update library totals.
+
+Source Review applies reason predicates before the cursor limit and batches candidates, fields, decisions and outbound eligibility for the page. The sparse-page regression places more than 250 earlier items before the conflict, stale and suggested results, verifies both pages, and caps each request at 14 SQL statements. Library Scope, Source Review and Supported Formats use Depot's panel, field, badge and button styles. Alembic head remains `0016_library_sets` and the frozen DDL was preserved. C10 live providers remain gated.
+
+The 50,000-item Antigravity replay used five readers, 20 rounds per reader and 1,000 selection rules. All 100 concurrent samples per endpoint overlapped scanning. From `backend`, the run used `.venv\Scripts\python.exe scripts/benchmark_pilot_scan.py --workload antigravity --sizes 50000 --rounds 20 --scope-rules 1000 --output <report.json>`. The Windows host also ran verification workloads during parts of the replay. [C11 baseline](consolidation/evidence/c11/antigravity-50000-rules-1000.json) · [Post-audit report](consolidation/evidence/c11/post-audit-antigravity-50000-rules-1000.json)
+
+| Team measure | C11 baseline | Post-audit | Budget |
+|---|---:|---:|---:|
+| Idle keyword p95 | 7,097.40 ms | 812.44 ms | |
+| Idle folder p95 | 1,411.39 ms | 1,561.52 ms | |
+| Concurrent keyword p95 | 10,417.75 ms | 961.13 ms | < 1,500 ms |
+| Concurrent folder p95 | 1,440.62 ms | 1,749.03 ms | < 2,500 ms |
+| First 24 usable cards | 3,651.60 ms | 3,827.56 ms | ≤ 60,000 ms |
+| Full cold scan | 308.09 s | 357.15 s | |
+| API peak working set | 918.95 MiB | 629.61 MiB | |
+| Scanner peak working set | 373.45 MiB | 318.11 MiB | |
+| Estimated combined peak growth | 1,180.20 MiB | 834.72 MiB | < 1,024 MiB |
+| Warm API source opens and enumerations | 0 / 0 | 0 / 0 | 0 / 0 |
+| Scanner opens and enumerations in the excluded branch | 0 / 0 | 0 / 0 | 0 / 0 |
+| Search with preview / search only / denied | 49,925 / 49,925 / 0 | 49,925 / 49,925 / 0 | 49,925 / 49,925 / 0 |
+
+The local team replay met all budgets. Target deployment and the multi-user task rehearsal are separate rollout gates.
+
+The 5,000-item Astra replays each ran 34 rounds with three readers and stayed within the personal budgets. All 102 concurrent samples per endpoint overlapped scanning in each run. The warm API source counters and scanner counters under the excluded branch were zero.
+
+| Selection rules | Keyword p95 during scan, C11 → audit | Folder p95 during scan, C11 → audit | First 24 cards, C11 → audit | Combined peak growth, C11 → audit | Report |
+|---:|---:|---:|---:|---:|---|
+| 1 | 477.06 → 250.26 ms | 84.37 → 107.21 ms | 3,630.95 → 3,908.79 ms | 241.05 → 226.35 MiB | [JSON](consolidation/evidence/c11/post-audit-astra-5000-rules-1.json) |
+| 64 | 437.90 → 223.84 ms | 84.87 → 116.35 ms | 3,610.20 → 3,827.96 ms | 243.52 → 218.44 MiB | [JSON](consolidation/evidence/c11/post-audit-astra-5000-rules-64.json) |
+| 1,000 | 434.27 → 239.00 ms | 128.17 → 111.23 ms | 3,692.95 → 3,883.30 ms | 231.08 → 211.38 MiB | [JSON](consolidation/evidence/c11/post-audit-astra-5000-rules-1000.json) |
+
+The full Windows backend suite passed 292 tests in 467.94 s. A 37-case replay after the final cache invalidation edits passed in 42.23 s. Both pytest runs reported the installed Starlette TestClient deprecation warning. The production frontend build and all 22 loopback Chromium cases at 1280 × 800 and 390 × 844 passed. The Chromium matrix took 121.77 s.

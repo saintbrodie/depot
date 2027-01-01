@@ -1,4 +1,5 @@
 """Create ordered multi-location views over existing physical connections."""
+import sqlite3
 from pathlib import Path
 
 from alembic import op
@@ -10,9 +11,14 @@ branch_labels = depends_on = None
 
 def upgrade() -> None:
     ddl = Path(__file__).resolve().parents[1] / "library_sets_0016.sql"
-    for statement in ddl.read_text(encoding="utf-8").split(";"):
-        if statement.strip():
+    statement = ""
+    for line in ddl.read_text(encoding="utf-8").splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
             op.get_bind().exec_driver_sql(statement)
+            statement = ""
+    if statement.strip():
+        raise RuntimeError("Incomplete library sets migration.")
 
 
 def downgrade() -> None:

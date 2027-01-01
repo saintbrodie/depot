@@ -48,7 +48,7 @@ from app.services.inference_adapters import (
     validate_observation_payload,
 )
 from app.services.schema import CatalogSchemaError
-from app.services.search import sync_asset_fts
+from app.services.search import bump_catalog_generation, sync_asset_fts
 
 PREPROCESSING_REVISION = "v1"
 DEFAULT_PROMPT_REVISION = "v1"
@@ -1501,6 +1501,8 @@ def review_ai_suggestion(
                 if db.scalar(select(AssetTag.id).where(AssetTag.item_id == item_id, AssetTag.tag_id == tag.id)) is None:
                     db.add(AssetTag(item_id=item_id, asset_id=asset.id, tag_id=tag.id, added_by=reviewer_id))
         sync_asset_fts(db, asset.id)
+        if sug.field_name in ("category_slug", "tags"):
+            bump_catalog_generation(db)
 
     sug.decision = decision
     sug.reviewed_by = reviewer_id

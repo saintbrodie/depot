@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.assets import AssetWebSourceRequest, _require_visible_item, _validate_public_reference
@@ -19,16 +19,17 @@ from app.api.deps import get_client_ip, require_admin, require_search
 from app.config import get_settings
 from app.core.security import log_audit
 from app.database import get_db
-from app.models.asset import Asset, AssetPreview
-from app.models.catalog import CatalogItem, CatalogOccurrence
+from app.models.asset import Asset
+from app.models.catalog import CatalogItem, CatalogProduct
 from app.models.user import User
-from app.services.catalog import record_product_field, record_web_source
-from app.services.catalog_access import asset_access, library_access, preview_allowed
+from app.services.catalog import _iso_now, record_product_field, record_web_source
+from app.services.catalog_access import library_access
 from app.services.library_sets import member_scope
 from app.services.search import sync_item_fts
 from app.services.source_evidence import normalize_reviewed_terms
 from app.services.source_matching import (
-    SourceReviewError, apply_source_review, outbound_title_allowed, review_item_sources, undo_source_review,
+    CONFIRMED_STATES, SourceReviewError, apply_source_review, outbound_title_allowed,
+    review_item_access, review_item_sources, review_items_sources, review_reason_flags, undo_source_review,
 )
 
 
@@ -72,12 +73,22 @@ def list_source_reviews(
                     "missing_preview", "missing_publisher", "unknown_rights", "available_updates"] = "all",
     admin: User = Depends(require_admin), db: Session = Depends(get_db),
 ):
+    if reason == "available_updates":
+        return {"items": [], "next": None, "currency": "unknown"}
+    # The bounded page and its batched details must see the same permissions
+    # and candidate decisions while review or scanner writes are in flight.
+    driver = db.connection().connection.driver_connection
+    if not driver.in_transaction:
+        driver.execute("BEGIN").close()
     scope = member_scope(db, library_set_id, admin.id, library_id)
+    now = _iso_now()
+    flags = review_reason_flags(admin.id, now)
+    extra_flags = ("missing_preview", "missing_publisher", "unknown_rights")
     statement = (
-        select(CatalogItem, Asset)
+        select(CatalogItem, Asset, *(flags[name].label(name) for name in extra_flags))
         .outerjoin(Asset, Asset.id == CatalogItem.asset_id)
-        .where(library_access(CatalogItem.library_id, admin.id),
-               or_(CatalogItem.asset_id.is_(None), asset_access(admin.id)))
+        .outerjoin(CatalogProduct, CatalogProduct.item_id == CatalogItem.id)
+        .where(library_access(CatalogItem.library_id, admin.id), review_item_access(admin.id))
     )
     if scope is not None:
         statement = statement.where(CatalogItem.library_id.in_(scope))
@@ -85,44 +96,17 @@ def list_source_reviews(
         statement = statement.where(CatalogItem.library_id == library_id)
     if after:
         statement = statement.where(CatalogItem.id > after)
-    if reason == "available_updates":
-        return {"items": [], "next": None, "currency": "unknown"}
-    output, visited = [], None
-    rows = db.execute(statement.order_by(CatalogItem.id).limit(201)).all()
-    for item, asset in rows[:200]:
-        visited = item.id
-        if asset is None:
-            try:
-                _require_visible_item(db, item.id, admin)
-            except HTTPException as exc:
-                if exc.status_code != 404:
-                    raise
-                continue
-        review = review_item_sources(db, item, asset)
+    if reason != "all":
+        statement = statement.where(flags[reason])
+    rows = db.execute(statement.order_by(CatalogItem.id).limit(limit + 1)).all()
+    page = rows[:limit]
+    output = review_items_sources(db, [(row[0], row[1]) for row in page], now=now)
+    for review, row in zip(output, page, strict=True):
         states = {candidate["state"] for candidate in review["candidates"]}
-        flags = set(states)
-        if not states.intersection({"verified_local", "confirmed"}):
-            flags.add("unmatched")
-        if "verified_local" in states:
-            flags.add("confirmed")
-        if not review["publisher"]:
-            flags.add("missing_publisher")
-        previews = db.scalars(select(AssetPreview).where(
-            AssetPreview.asset_id == asset.id, AssetPreview.state == "ready", AssetPreview.cached_filename.is_not(None),
-        )) if asset else ()
-        if not any(preview_allowed(db, preview, asset, admin.id) for preview in previews):
-            flags.add("missing_preview")
-        if asset is None or not db.scalar(select(CatalogOccurrence.id).where(
-            CatalogOccurrence.container_asset_id == asset.id, CatalogOccurrence.member_key == "",
-            CatalogOccurrence.license_status == "known",
-        ).limit(1)):
-            flags.add("unknown_rights")
-        if reason == "all" or reason in flags:
-            output.append({**review, "reasons": sorted(flags)})
-        if len(output) == limit:
-            break
-    more = bool(visited and rows[-1][0].id != visited)
-    return {"items": output, "next": visited if more else None, "currency": "unknown"}
+        reasons = states | {name for name in extra_flags if getattr(row, name)}
+        reasons.add("confirmed" if states.intersection(CONFIRMED_STATES) else "unmatched")
+        review["reasons"] = sorted(reasons)
+    return {"items": output, "next": page[-1][0].id if len(rows) > limit else None, "currency": "unknown"}
 
 
 @router.get("/enrichment/review/{item_id}")

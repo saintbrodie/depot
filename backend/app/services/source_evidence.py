@@ -36,6 +36,14 @@ def public_reference(url: str):
     return identify(urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(parameters), "")))
 
 
+def is_public_reference(url: str) -> bool:
+    try:
+        public_reference(url)
+    except ValueError:
+        return False
+    return True
+
+
 def public_title(value: str) -> str:
     """Retain readable local title words while ignoring path and credential fragments."""
     return " ".join(

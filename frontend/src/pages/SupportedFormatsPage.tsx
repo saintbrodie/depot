@@ -21,6 +21,12 @@ type Format = {
   tools: { name: string; status: string }[];
 };
 
+function capabilityBadge(status: string) {
+  if (status === 'verified' || status === 'available') return 'badge-success';
+  if (status === 'denied') return 'badge-danger';
+  return 'badge-neutral';
+}
+
 export function SupportedFormatsPage() {
   const [formats, setFormats] = useState<Format[]>();
   const [error, setError] = useState('');
@@ -42,26 +48,41 @@ export function SupportedFormatsPage() {
 
   return (
     <div className="page-container">
-      <div className="page-header"><h1>Supported formats</h1></div>
-      <p>Capabilities apply to recognized files. Previewing and downloading each file requires access to its source.</p>
-      <div className="form-group">
-        <label htmlFor="format-filter">Find a format</label>
-        <input id="format-filter" className="input" type="search" value={query}
-          onChange={event => setQuery(event.target.value)} />
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">Supported formats</h1>
+          <p className="page-subtitle">Capabilities apply to recognized files. Previewing and downloading each file requires access to its source.</p>
+        </div>
+      </div>
+      <div className="panel creative-toolbar">
+        <div className="field">
+          <label htmlFor="format-filter">Find a format</label>
+          <input id="format-filter" className="input" type="search" value={query}
+            onChange={event => setQuery(event.target.value)} />
+        </div>
       </div>
       {error && <p role="alert">{error}</p>}
       {!formats && !error && <p role="status">Loading formats…</p>}
       {filtered?.length === 0 && <p role="status">No matching formats.</p>}
       {filtered?.map(format => (
         <section className="panel format-capability" key={format.id} aria-labelledby={`format-${format.id}`}>
-          <h2 id={`format-${format.id}`}>{format.name}</h2>
-          <p className="text-secondary">{format.extensions.map(ext => `.${ext}`).join(', ')} · {format.level}</p>
+          <div className="creative-toolbar">
+            <h2 id={`format-${format.id}`}>{format.name}</h2>
+            <span className="badge badge-cyan">{format.level}</span>
+          </div>
+          <div className="creative-actions" aria-label="File extensions">
+            {format.extensions.map(ext => <span className="badge badge-neutral mono" key={ext}>.{ext}</span>)}
+          </div>
           <p>{format.evidence}{format.limits && ` · ${format.limits}`}</p>
           <dl className="format-operations">
             {(Object.keys(operations) as (keyof typeof operations)[]).map(key => (
-              <div key={key}><dt>{operations[key]}</dt><dd>{format.operations[key]}</dd></div>
+              <div key={key}><dt>{operations[key]}</dt>
+                <dd className={`badge ${capabilityBadge(format.operations[key])}`}>{format.operations[key]}</dd>
+              </div>
             ))}
-            {format.tools.map(tool => <div key={tool.name}><dt>{tool.name}</dt><dd>{tool.status}</dd></div>)}
+            {format.tools.map(tool => <div key={tool.name}><dt>{tool.name}</dt>
+              <dd className={`badge ${capabilityBadge(tool.status)}`}>{tool.status}</dd>
+            </div>)}
           </dl>
         </section>
       ))}

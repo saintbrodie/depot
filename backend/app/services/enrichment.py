@@ -35,7 +35,7 @@ from app.models.job import AppSetting
 from app.models.library import Library
 from app.models.taxonomy import AssetTag, Tag
 from app.services.descriptors import extract_ue_versions, slugify
-from app.services.search import sync_asset_fts
+from app.services.search import bump_catalog_generation, sync_asset_fts
 from app.services.shortcuts import detect_marketplace, extract_fab_listing_id, normalize_url
 
 logger = logging.getLogger(__name__)
@@ -1367,6 +1367,7 @@ def enrich_asset_sync(
 
     if skip_if_already_enriched and asset.enrichment_status == "enriched":
         sync_asset_fts(db, asset.id)
+        bump_catalog_generation(db)
         db.commit()
         return {"status": "enriched", "skipped_remote": True}
 
@@ -1376,6 +1377,7 @@ def enrich_asset_sync(
         has_cached_img = any(p.media_type == "image" and p.cached_filename for p in asset.previews)
         asset.enrichment_status = "local_enriched" if (has_cached_img and asset.description) else "local_only"
         sync_asset_fts(db, asset.id)
+        bump_catalog_generation(db)
         db.commit()
         return {
             "status": asset.enrichment_status,
@@ -1532,6 +1534,7 @@ def enrich_asset_sync(
         asset.enrichment_status = "failed"
 
     sync_asset_fts(db, asset.id)
+    bump_catalog_generation(db)
     db.commit()
     return {
         "status": asset.enrichment_status,

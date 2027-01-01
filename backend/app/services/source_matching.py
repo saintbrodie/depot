@@ -2,22 +2,29 @@
 
 import hashlib
 import json
+from collections import defaultdict
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import literal, or_, select
+from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy.orm import aliased
 
 from app.models.asset import Asset
 from app.models.catalog import (
-    CatalogApplication, CatalogDecision, CatalogGroup, CatalogItem, CatalogMembership, CatalogOccurrence, CatalogProductChild,
-    CatalogProductField, CatalogProductSource,
+    CatalogApplication, CatalogDecision, CatalogGroup, CatalogItem, CatalogMembership, CatalogOccurrence, CatalogProduct,
+    CatalogProductChild, CatalogProductField, CatalogProductSource,
 )
-from app.services.catalog import _iso_now, get_current_decision, record_catalog_decision, record_product_field, resolve_product_field
-from app.services.catalog_access import Operation, occurrence_access
-from app.services.source_evidence import public_reference
+from app.services.catalog import (
+    CREATIVE_GROUP_KINDS, LEGACY_SEQUENCE_FRAME_PREFIX, _iso_now, eligible_product_fields, get_current_decision,
+    record_catalog_decision, record_product_field,
+)
+from app.services.catalog_access import Operation, asset_access, occurrence_access, ready_preview_access
+from app.services.source_evidence import public_reference, public_title
 
 
 REVIEW_FIELDS = ("title", "publisher", "description")
 LOCAL_CANDIDATE_TYPES = ("structured_manifest", "local_document")
+REVIEW_STATES = ("verified_local", "confirmed", "conflict", "suggested", "unlinked", "stale")
+CONFIRMED_STATES = ("verified_local", "confirmed")
 
 
 class SourceReviewError(ValueError):
@@ -86,91 +93,233 @@ def _retire_review_fields(db, source: CatalogProductSource) -> None:
 
 
 def outbound_title_allowed(db, item: CatalogItem, asset: Asset | None) -> bool:
-    parents = select(literal(item.id).label("id")).cte(recursive=True)
-    parents = parents.union(select(CatalogProductChild.child_item_id).where(
-        CatalogProductChild.parent_item_id == parents.c.id, CatalogProductChild.state.in_(("active", "suggested")),
-    ))
-    relevant = select(CatalogMembership.occurrence_id).where(
-        CatalogMembership.parent_item_id.in_(select(parents.c.id)), CatalogMembership.state.in_(("active", "suggested")),
-    )
-    bound = CatalogOccurrence.id.in_(relevant)
-    if asset:
-        descendants = select(Asset.id).where(
-            Asset.library_id == asset.library_id,
-            Asset.relative_path >= asset.relative_path + "/", Asset.relative_path < asset.relative_path + "0",
-        )
-        bound = or_(bound, CatalogOccurrence.container_asset_id == asset.id, CatalogOccurrence.container_asset_id.in_(descendants))
-    # Unknown rights may still be reviewed. Explicitly restricted content and
-    # occurrences that withhold local analysis must stay out of a public query.
-    return not db.scalar(select(CatalogOccurrence.id).where(
-        bound, ~occurrence_access(CatalogOccurrence, Operation.ANALYZE),
-    ).limit(1))
+    return item.id not in _restricted_review_titles(db, [item.id], [asset.id] if asset else [])
 
 
-def review_item_sources(db, item: CatalogItem, asset: Asset | None, *, include_rejected: bool = False) -> dict:
-    from app.models.catalog import CatalogProduct
-    from app.services.source_evidence import public_title
-
-    product = db.get(CatalogProduct, item.id)
-    group = db.get(CatalogGroup, item.id) if not asset else None
-    title = asset.title if asset else ((product.title_override if product else None) or (
-        group.boundary_key.rsplit("/", 1)[-1] if group else ""
-    ))
-    publisher = asset.publisher if asset else (product.original_publisher if product else "")
-    defaults = {"title": title, "publisher": publisher,
-                "description": asset.description if asset else (product.description_override if product else "")}
-    overrides = set(json.loads(asset.manual_override_fields_json or "[]")) if asset else set()
-    current_fields = {
-        key: (defaults[key], {"provenance": "manual"}) if key in overrides
-        else resolve_product_field(db, item.id, key, fallback=defaults[key])
-        for key in REVIEW_FIELDS
-    }
-    local = json.loads(asset.technical_metadata_json or "{}").get("local_product_evidence") or {} if asset else {}
-    structured = {row["url"]: row for row in local.get("source_candidates", ())
-                  if row["evidence"] == "structured_manifest"}
-    apps = sorted(db.scalars(select(CatalogApplication.application).where(
-        CatalogApplication.item_id == item.id, CatalogApplication.version == "",
-    )))
-    statuses = ("verified_local", "confirmed", "conflict", "suggested", "unlinked", "stale")
-    if include_rejected:
-        statuses += ("rejected",)
-    sources = db.scalars(select(CatalogProductSource).where(
-        CatalogProductSource.item_id == item.id, CatalogProductSource.association_state.in_(statuses),
-    ).order_by(CatalogProductSource.source_id)).all()
+def _source_order(statuses):
+    row = CatalogProductSource
     priority = {state: index for index, state in enumerate(statuses)}
-    candidates = []
-    for source in sorted(sources, key=lambda row: (
-        priority[row.association_state], row.provider_key, row.external_id or "", row.source_id,
+    return (case(priority, value=row.association_state), row.provider_key,
+            func.coalesce(row.external_id, ""), row.source_id)
+
+
+def _review_sources(statuses=REVIEW_STATES):
+    row = CatalogProductSource
+    return select(row).where(
+        row.association_state.in_(statuses), func.depot_public_reference(row.canonical_url),
+    )
+
+
+def review_item_access(user_id):
+    """Apply the detail route's physical, creative group and sequence visibility to the queue."""
+    group_states = ("active", "suggested", "split", "ignored")
+    visible_memberships = (
+        select(CatalogMembership.parent_item_id.label("item_id"))
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+        .where(CatalogMembership.state.in_(group_states), CatalogOccurrence.state == "available",
+               Asset.availability_status == "available", occurrence_access(CatalogOccurrence, Operation.SEARCH),
+               asset_access(user_id))
+        .cte("visible_review_groups", recursive=True)
+    )
+    visible_groups = visible_memberships.union(select(CatalogProductChild.parent_item_id).where(
+        CatalogProductChild.child_item_id == visible_memberships.c.item_id,
+        CatalogProductChild.state.in_(group_states),
+    ))
+    creative_group = select(1).where(
+        CatalogGroup.item_id == CatalogItem.id, CatalogGroup.group_kind.in_(CREATIVE_GROUP_KINDS),
+    ).correlate(CatalogItem).exists()
+    first_occurrence = aliased(CatalogOccurrence)
+    root = select(first_occurrence.id).where(first_occurrence.item_id == CatalogItem.id).limit(1).correlate(
+        CatalogItem,
+    ).scalar_subquery()
+    denied_frame = (
+        select(1).select_from(CatalogOccurrence).join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+        .where(CatalogOccurrence.id == root,
+               CatalogOccurrence.member_key.startswith(LEGACY_SEQUENCE_FRAME_PREFIX),
+               ~and_(asset_access(user_id), occurrence_access(CatalogOccurrence, Operation.SEARCH)))
+        .correlate(CatalogItem).exists()
+    )
+    return case(
+        (CatalogItem.asset_id.is_not(None), asset_access(user_id)),
+        else_=and_(or_(~creative_group, CatalogItem.id.in_(select(visible_groups.c.item_id))), ~denied_frame),
+    )
+
+
+def _missing_publisher(now):
+    publisher = eligible_product_fields(now).with_only_columns(CatalogProductField.value_json).where(
+        CatalogProductField.item_id == CatalogItem.id, CatalogProductField.field_name == "publisher",
+    ).correlate(CatalogItem).limit(1).scalar_subquery()
+    fallback = case((Asset.id.is_not(None), Asset.publisher), else_=CatalogProduct.original_publisher)
+    overrides = func.json_each(Asset.manual_override_fields_json).table_valued("value")
+    manual = select(1).select_from(overrides).where(overrides.c.value == "publisher").correlate(Asset).exists()
+    value = case((and_(~manual, func.json_valid(publisher) == 1), publisher), else_=func.json_quote(fallback))
+    return case(
+        (func.json_type(value).in_(("array", "object")), ~select(1).select_from(func.json_each(value)).correlate(
+            Asset, CatalogItem, CatalogProduct,
+        ).exists()),
+        else_=func.coalesce(func.json_extract(value, "$").in_([0, ""]), True),
+    )
+
+
+def review_reason_flags(user_id, now):
+    """SQL predicates use the same candidate order and five-candidate cap as review cards."""
+    row = CatalogProductSource
+    top = _review_sources().with_only_columns(row.association_state).where(
+        row.item_id == CatalogItem.id,
+    ).order_by(*_source_order(REVIEW_STATES)).correlate(CatalogItem).limit(5).subquery()
+
+    def candidate_state(*states):
+        return select(1).select_from(top).where(top.c.association_state.in_(states)).exists()
+
+    confirmed = candidate_state(*CONFIRMED_STATES)
+    return {
+        "unmatched": ~confirmed,
+        "suggested": candidate_state("suggested"),
+        "conflict": candidate_state("conflict"),
+        "confirmed": confirmed,
+        "stale": candidate_state("stale"),
+        "missing_preview": ~ready_preview_access(user_id),
+        "missing_publisher": _missing_publisher(now),
+        "unknown_rights": ~select(1).where(
+            CatalogOccurrence.container_asset_id == Asset.id, CatalogOccurrence.member_key == "",
+            CatalogOccurrence.license_status == "known",
+        ).correlate(Asset).exists(),
+    }
+
+
+def _restricted_review_titles(db, item_ids, asset_ids):
+    # Unknown rights remain reviewable. A restricted occurrence or one that
+    # withholds analysis must stay out of an outbound query.
+    descendants = select(CatalogItem.id.label("root_id"), CatalogItem.id.label("item_id")).where(
+        CatalogItem.id.in_(item_ids),
+    ).cte("review_descendants", recursive=True)
+    descendants = descendants.union(select(descendants.c.root_id, CatalogProductChild.child_item_id).where(
+        CatalogProductChild.parent_item_id == descendants.c.item_id,
+        CatalogProductChild.state.in_(("active", "suggested")),
+    ))
+    restricted_items = set(db.scalars(
+        select(descendants.c.root_id).join(CatalogMembership, CatalogMembership.parent_item_id == descendants.c.item_id)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .where(CatalogMembership.state.in_(("active", "suggested")),
+               ~occurrence_access(CatalogOccurrence, Operation.ANALYZE)).distinct(),
+    ))
+    if asset_ids:
+        child = aliased(Asset)
+        restricted_items.update(db.scalars(select(CatalogItem.id).join(Asset, Asset.id == CatalogItem.asset_id).where(
+            Asset.id.in_(asset_ids),
+            select(1).select_from(child).join(CatalogOccurrence, CatalogOccurrence.container_asset_id == child.id).where(
+                child.library_id == Asset.library_id,
+                or_(child.id == Asset.id, and_(
+                    child.relative_path >= Asset.relative_path + "/", child.relative_path < Asset.relative_path + "0",
+                )),
+                ~occurrence_access(CatalogOccurrence, Operation.ANALYZE),
+            ).correlate(Asset).exists(),
+        )))
+    return restricted_items
+
+
+def review_items_sources(db, rows, *, include_rejected=False, now=None):
+    """Fetch only page data, with a fixed number of queries for the entire page."""
+    if not rows:
+        return []
+    item_ids = [item.id for item, _ in rows]
+    asset_ids = [asset.id for _, asset in rows if asset]
+    virtual_ids = [item.id for item, asset in rows if asset is None]
+    groups = {group.item_id: group for group in db.scalars(
+        select(CatalogGroup).where(CatalogGroup.item_id.in_(virtual_ids)),
+    )} if virtual_ids else {}
+    products = {product.item_id: product for product in db.scalars(
+        select(CatalogProduct).where(CatalogProduct.item_id.in_(virtual_ids)),
+    )} if virtual_ids else {}
+    apps = defaultdict(list)
+    for item_id, app in db.execute(select(CatalogApplication.item_id, CatalogApplication.application).where(
+        CatalogApplication.item_id.in_(item_ids), CatalogApplication.version == "",
+    ).order_by(CatalogApplication.application)):
+        apps[item_id].append(app)
+    field = CatalogProductField
+    resolved = {}
+    for best in db.scalars(eligible_product_fields(now or _iso_now()).where(
+        field.item_id.in_(item_ids), field.field_name.in_(REVIEW_FIELDS),
     )):
-        try:
-            public = public_reference(source.canonical_url)
-        except ValueError:
-            continue
-        if len(candidates) == 5:
-            break
-        fields = []
-        for field in db.scalars(select(CatalogProductField).where(
-            CatalogProductField.item_id == item.id, CatalogProductField.source_id == source.source_id,
-            CatalogProductField.revision == "candidate", CatalogProductField.field_name.in_(REVIEW_FIELDS),
-        ).order_by(CatalogProductField.field_name)):
-            current, provenance = current_fields[field.field_name]
-            fields.append({"name": field.field_name, "current": current, "proposed": json.loads(field.value_json),
-                           "current_provenance": provenance["provenance"] if provenance else "local"})
-        current_decision = get_current_decision(db, "source_review", f"source:{source.source_id}")
-        candidates.append({
-            "id": source.source_id, "provider": source.provider_key, "external_id": source.external_id,
-            "url": public.canonical_url, "state": source.association_state, "fetch_status": source.fetch_status,
-            "evidence": source.evidence_type, "fields": fields,
-            "edition": structured.get(source.canonical_url, {}).get("edition"),
-            "application": structured.get(source.canonical_url, {}).get("application"),
-            "conflict": "Local identities, editions or applications disagree" if source.association_state == "conflict" else None,
-            "revision": _revision([source.evidence_revision, source.association_state, source.review_decision_id, fields]),
-            "decision_id": current_decision.id if current_decision and current_decision.action != "undo" else None,
+        resolved.setdefault((best.item_id, best.field_name), best)
+    statuses = REVIEW_STATES + ("rejected",) if include_rejected else REVIEW_STATES
+    ordered = _review_sources(statuses).add_columns(func.row_number().over(
+        partition_by=CatalogProductSource.item_id, order_by=_source_order(statuses),
+    ).label("position")).where(CatalogProductSource.item_id.in_(item_ids)).subquery()
+    sources = defaultdict(list)
+    source_ids = []
+    for candidate in db.scalars(select(aliased(CatalogProductSource, ordered)).where(ordered.c.position <= 5).order_by(
+        ordered.c.item_id, ordered.c.position,
+    )):
+        sources[candidate.item_id].append(candidate)
+        source_ids.append(candidate.source_id)
+    proposed = defaultdict(list)
+    decisions = {}
+    if source_ids:
+        for row in db.scalars(select(field).where(
+            field.item_id.in_(item_ids), field.source_id.in_(source_ids),
+            field.revision == "candidate", field.field_name.in_(REVIEW_FIELDS),
+        ).order_by(field.field_name)):
+            proposed[row.item_id, row.source_id].append(row)
+        decisions = {target: decision for target, decision in db.execute(select(
+            CatalogDecision.target_key, CatalogDecision.id,
+        ).where(CatalogDecision.scope == "source_review", CatalogDecision.is_current == 1,
+                CatalogDecision.target_key.in_([f"source:{source_id}" for source_id in source_ids]),
+                CatalogDecision.action != "undo"))}
+    restricted = _restricted_review_titles(db, item_ids, asset_ids)
+    reviews = []
+    for item, asset in rows:
+        product, group = products.get(item.id), groups.get(item.id)
+        title = asset.title if asset else (
+            (product.title_override if product else None) or (group.boundary_key.rsplit("/", 1)[-1] if group else "")
+        )
+        defaults = {
+            "title": title, "publisher": asset.publisher if asset else (product.original_publisher if product else ""),
+            "description": asset.description if asset else (product.description_override if product else ""),
+        }
+        overrides = set(json.loads(asset.manual_override_fields_json or "[]")) if asset else set()
+        current = {}
+        for name, default in defaults.items():
+            best = resolved.get((item.id, name))
+            if name in overrides or best is None:
+                current[name] = (default, "manual" if name in overrides else "local")
+            else:
+                try:
+                    value = json.loads(best.value_json)
+                except (TypeError, ValueError):
+                    value = default
+                current[name] = (value, best.provenance)
+        local = json.loads(asset.technical_metadata_json or "{}").get("local_product_evidence") or {} if asset else {}
+        structured = {row["url"]: row for row in local.get("source_candidates", ())
+                      if row["evidence"] == "structured_manifest"}
+        candidates = []
+        for candidate in sources[item.id]:
+            fields = [{
+                "name": row.field_name, "current": current[row.field_name][0], "proposed": json.loads(row.value_json),
+                "current_provenance": current[row.field_name][1],
+            } for row in proposed[item.id, candidate.source_id]]
+            evidence = structured.get(candidate.canonical_url, {})
+            candidates.append({
+                "id": candidate.source_id, "provider": candidate.provider_key, "external_id": candidate.external_id,
+                "url": public_reference(candidate.canonical_url).canonical_url, "state": candidate.association_state,
+                "fetch_status": candidate.fetch_status, "evidence": candidate.evidence_type, "fields": fields,
+                "edition": evidence.get("edition"), "application": evidence.get("application"),
+                "conflict": "Local identities, editions or applications disagree" if candidate.association_state == "conflict" else None,
+                "revision": _revision([candidate.evidence_revision, candidate.association_state, candidate.review_decision_id, fields]),
+                "decision_id": decisions.get(f"source:{candidate.source_id}"),
+            })
+        reviews.append({
+            "item_id": item.id, "asset_id": item.asset_id, "title": current["title"][0] or "Untitled item",
+            "publisher": current["publisher"][0], "description": current["description"][0] or "",
+            "public_title": public_title(title or ""), "applications": apps[item.id], "candidates": candidates,
+            "currency": "unknown", "allow_browser_search": item.id not in restricted,
         })
-    return {"item_id": item.id, "asset_id": item.asset_id, "title": current_fields["title"][0] or "Untitled item",
-            "publisher": current_fields["publisher"][0], "description": current_fields["description"][0] or "",
-            "public_title": public_title(title or ""), "applications": apps, "candidates": candidates,
-            "currency": "unknown", "allow_browser_search": outbound_title_allowed(db, item, asset)}
+    return reviews
+
+
+def review_item_sources(db, item, asset, *, include_rejected=False):
+    return review_items_sources(db, [(item, asset)], include_rejected=include_rejected)[0]
 
 
 def apply_source_review(db, item, asset, actor_id, source_id, revision, action, selected_fields, replace_id=None):

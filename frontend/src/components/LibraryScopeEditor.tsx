@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { api } from '../api';
 
 export interface FolderSelection {
@@ -23,10 +23,13 @@ function FolderCheck({ name, partial, checked, disabled, onChange }: {
 }) {
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => { if (ref.current) ref.current.indeterminate = partial; }, [partial]);
-  return <label><input ref={ref} type="checkbox" checked={checked} disabled={disabled} onChange={onChange} /> {name}</label>;
+  return <label className="scope-folder-check">
+    <input ref={ref} type="checkbox" checked={checked} disabled={disabled} onChange={onChange} /> <span>{name}</span>
+  </label>;
 }
 
 export function LibraryScopeEditor({ root, value, managed: reserved = [], onChange }: Props) {
+  const modeId = useId();
   const [listedReservations, setListedReservations] = useState<string[]>([]);
   const managed = [...new Set([...reserved, ...listedReservations])];
   const [branches, setBranches] = useState<Record<string, Branch>>({});
@@ -96,40 +99,47 @@ export function LibraryScopeEditor({ root, value, managed: reserved = [], onChan
     const branch = branches[path];
     if (!expanded.has(path) || !branch) return null;
     const paths = branch.names.map(name => path ? path + '/' + name : name);
-    return <div style={{ marginLeft: path ? 12 : 0, overflowWrap: 'anywhere' }}>
-      {paths.length > 0 && <div>
-        <button type="button" className="btn btn-sm" onClick={() => change(paths, true)}>Select visible</button>{' '}
+    return <div className={path ? 'scope-branch scope-branch-nested' : 'scope-branch'}>
+      {paths.length > 0 && <div className="creative-actions">
+        <button type="button" className="btn btn-sm" onClick={() => change(paths, true)}>Select visible</button>
         <button type="button" className="btn btn-sm" onClick={() => change(paths, false)}>Clear visible</button>
       </div>}
       {paths.map((child, i) => {
         const { locked, checked, partial } = state(child);
         const excludedAbove = value.exclude_paths.some(p => p !== child && under(child, p));
         return <div key={child}>
-          <button type="button" className="btn btn-ghost btn-sm" aria-expanded={expanded.has(child)}
-            aria-label={`Browse ${child}`} disabled={locked || excludedAbove} onClick={() => toggle(child)}>
-            {expanded.has(child) ? '−' : '+'}
-          </button>
-          <FolderCheck name={branch.names[i]} partial={partial} checked={checked} disabled={locked || excludedAbove}
-            onChange={() => change([child], partial || !checked)} />
-          {locked && ' · Managed elsewhere'}
-          {partial && <button type="button" className="btn btn-ghost btn-sm" onClick={() => change([child], true)}>
-            Include descendants
-          </button>}
+          <div className="scope-folder-row">
+            <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-expanded={expanded.has(child)}
+              aria-label={`Browse ${child}`} disabled={locked || excludedAbove} onClick={() => toggle(child)}>
+              {expanded.has(child) ? '−' : '+'}
+            </button>
+            <FolderCheck name={branch.names[i]} partial={partial} checked={checked} disabled={locked || excludedAbove}
+              onChange={() => change([child], partial || !checked)} />
+            {locked && <span className="badge badge-neutral">Managed elsewhere</span>}
+            {partial && <button type="button" className="btn btn-ghost btn-sm" onClick={() => change([child], true)}>
+              Include descendants
+            </button>}
+          </div>
           {!locked && children(child)}
         </div>;
       })}
       {branch.loading && <span role="status">Loading folders…</span>}
-      {branch.error && <div role="alert">{branch.error} <button type="button" onClick={() => load(path)}>Refresh</button></div>}
+      {branch.error && <div className="creative-actions" role="alert">{branch.error}
+        <button type="button" className="btn btn-sm" onClick={() => load(path)}>Refresh</button>
+      </div>}
       {!branch.loading && !branch.error && !paths.length && !branch.cursor && <p>No subfolders.</p>}
       {branch.cursor && <button type="button" className="btn btn-sm" onClick={() => load(path, branch.cursor)}>Load more folders</button>}
     </div>;
   }
-  return <fieldset style={{ minWidth: 0 }}>
+  return <fieldset className="panel scope-editor">
     <legend>Folders</legend>
-    <label>Include <select value={value.selection_mode} onChange={e => onChange({
-      ...value, selection_mode: e.target.value as FolderSelection['selection_mode'], include_paths: [],
-    })}><option value="all">All except unchecked</option><option value="selected">Only selected</option></select></label>
-    <p>{value.selection_mode === 'all' ? 'New folders and loose root files are included.'
+    <div className="field">
+      <label htmlFor={modeId}>Include</label>
+      <select id={modeId} className="select" value={value.selection_mode} onChange={e => onChange({
+        ...value, selection_mode: e.target.value as FolderSelection['selection_mode'], include_paths: [],
+      })}><option value="all">All except unchecked</option><option value="selected">Only selected</option></select>
+    </div>
+    <p className="text-secondary">{value.selection_mode === 'all' ? 'New folders and loose root files are included.'
       : 'New files and folders inside selected branches are included.'}</p>
     <button type="button" className="btn btn-sm" disabled={!root} aria-expanded={expanded.has('')} onClick={() => toggle('')}>
       Browse folders

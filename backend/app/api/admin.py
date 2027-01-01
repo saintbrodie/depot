@@ -36,7 +36,7 @@ from app.services.descriptors import slugify
 from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.inference import find_exact_duplicates
 from app.services.jobs import enqueue_job
-from app.services.search import sync_asset_fts
+from app.services.search import bump_catalog_generation, sync_asset_fts
 from app.services.zip_exports import ZIP_EXPORT_JOB
 from app.services.discovery_policy import POLICY_REVIEW_JOB
 
@@ -633,6 +633,8 @@ def merge_publishers(
             updated += 1
         sync_asset_fts(db, asset.id)
 
+    if updated:
+        bump_catalog_generation(db)
     db.commit()
     log_audit(
         db,
@@ -705,6 +707,7 @@ def merge_tags(
     db.flush()
     for aid in affected_assets:
         sync_asset_fts(db, aid)
+    bump_catalog_generation(db)
     db.commit()
 
     log_audit(

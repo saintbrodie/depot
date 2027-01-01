@@ -17,7 +17,7 @@ from app.services.folder_delivery import BundleError, regular_file_revision
 from app.services.handlers import library_reader
 from app.services.media_inspectors import GIF_RENDERER_REVISION
 from app.services.schema import CatalogSchemaError
-from app.services.search import sync_asset_fts
+from app.services.search import bump_catalog_generation, sync_asset_fts
 from app.services.workflow_formats import MAX_WORKFLOW_BYTES, WORKFLOW_REVISION, inspect_workflow
 
 
@@ -97,5 +97,6 @@ def inspect_catalog_workflow(db: Session, asset_id: str, revision: str, *, cance
     if cancelled():
         db.rollback()
         return {"status": "cancelled"}
+    bump_catalog_generation(db)
     db.commit()
     return {"status": "completed", "inspection": evidence["status"]}

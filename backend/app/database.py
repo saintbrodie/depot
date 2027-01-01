@@ -91,8 +91,11 @@ def _release_on_statement_error(context):
 
 def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
     from app.services.scope_rules import scope_visible
+    from app.services.source_evidence import is_public_reference
 
     dbapi_connection.create_function("depot_scope_visible", 2, scope_visible, deterministic=True)
+    dbapi_connection.create_function("depot_casefold", 1, str.casefold, deterministic=True)
+    dbapi_connection.create_function("depot_public_reference", 1, is_public_reference, deterministic=True)
     cursor = dbapi_connection.cursor()
     if cursor.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
         dbapi_connection.acquire_writer()
@@ -105,8 +108,9 @@ def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any)
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA busy_timeout=15000")
     cursor.execute("PRAGMA temp_store=MEMORY")
-    cursor.execute("PRAGMA cache_size=-65536")
-    cursor.execute("PRAGMA mmap_size=268435456")
+    # Each pooled reader keeps its own page cache and mapping.
+    cursor.execute("PRAGMA cache_size=-32768")
+    cursor.execute("PRAGMA mmap_size=134217728")
     cursor.execute("PRAGMA journal_size_limit=67108864")
     cursor.close()
 

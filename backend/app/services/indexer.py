@@ -776,6 +776,8 @@ def _selected_catalog_assets(library: Library, assets):
 
 
 def _load_scan_batch(db: Session, library: Library, paths: list[str]):
+    if not paths:
+        return {}, {}, {}
     scan_assets = {asset.relative_path: asset for asset in db.scalars(
         select(Asset).where(Asset.library_id == library.id, Asset.relative_path.in_(paths))
         .options(selectinload(Asset.versions), selectinload(Asset.previews))
@@ -958,6 +960,7 @@ def scan_library(
 
     source_observations = SourceObservations(reader.configured_root, reuse=not force)
     from app.services.scan_checkpoint import ScanCheckpoint, scan_binding
+    from app.services.search import bump_catalog_generation, rebuild_folder_index
 
     scan_limits = limits or ResourceLimits()
     binding = scan_binding(library, reader, override, subtree, scan_limits)
@@ -974,6 +977,7 @@ def scan_library(
         loose = [disc for disc in batch if disc.handler_id == "automatic" and disc.file_count == 1
                  and disc.kind not in {"archive", "package", "image_sequence"} and not disc.links
                  and disc.package_format != "zip"]
+        previous_count = len(early_paths)
         if loose:
             existing = set(db.scalars(select(Asset.relative_path).where(
                 Asset.library_id == library.id, Asset.relative_path.in_([d.relative_path for d in loose]),
@@ -985,6 +989,8 @@ def scan_library(
                                          reconcile_versions=False, scan_assets={}, source_observations=source_observations)
                 existing.add(disc.relative_path)
                 early_paths.add(disc.relative_path)
+        if len(early_paths) != previous_count:
+            bump_catalog_generation(db)
         checkpoint.record(len(batch), closed, pending)
         db.commit()
         if details_cb:
@@ -1039,7 +1045,7 @@ def scan_library(
             coverage = replace(coverage, status=ScanStatus.CANCELLED)
             break
         if (idx - 1) % 100 == 0:
-            paths = [item.relative_path for item in discovered[idx - 1:idx + 99]]
+            paths = [item.relative_path for item in discovered[idx - 1:idx + 99] if item.relative_path not in early_paths]
             scan_assets, verified_items, known_applications = _load_scan_batch(db, library, paths)
         seen_rel_paths.add(disc.relative_path)
         if disc.relative_path in early_paths:
@@ -1079,6 +1085,7 @@ def scan_library(
                     "recent_items": list(reversed(recent_indexed)),
                 })
             if db.new or db.deleted or any(db.is_modified(row) for row in db.dirty):
+                bump_catalog_generation(db)
                 db.commit()
             if progress_cb:
                 progress_cb(idx, total, f"Indexing {idx:,}/{total:,} ({added:,} new, {updated:,} updated)")
@@ -1280,12 +1287,12 @@ def scan_library(
         library.last_scan_at = _utcnow()
     library.last_health_check_at = _utcnow()
     if not reconciliation_cancelled:
-        library_rows = db.execute(scope_query.with_only_columns(Asset.library_id, Asset.relative_path, Asset.total_size_bytes)).all()
-        library.asset_count = len(library_rows)
+        library.asset_count = db.scalar(select(func.count()).select_from(scope_query.with_only_columns(Asset.id).subquery()))
+        library_rows = db.execute(scope_query.with_only_columns(
+            Asset.library_id, Asset.relative_path, Asset.total_size_bytes,
+        ).execution_options(yield_per=512))
         library.total_size_bytes = deduplicated_storage_bytes(library_rows)
     _record_scan_coverage(db, library, coverage)
-    from app.services.search import bump_catalog_generation, rebuild_folder_index
-
     if added:
         rebuild_folder_index(db, library.id)
     if changed:

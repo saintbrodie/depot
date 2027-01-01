@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import and_, false, func, literal, or_, select, update
+from sqlalchemy import and_, case, false, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.path_guard import PathSecurityError, normalize_relative_path
@@ -743,6 +743,20 @@ def record_web_source(db: Session, item_id: str, url: str, summary: str) -> Cata
     return source
 
 
+def eligible_product_fields(now):
+    """Shared precedence and expiry rules for detail and review projections."""
+    field = CatalogProductField
+    return select(field).where(
+        field.status == "active",
+        or_(field.expires_at.is_(None), field.expires_at == "", field.expires_at > now),
+        ~select(CatalogProductSource.source_id).where(
+            CatalogProductSource.item_id == field.item_id,
+            CatalogProductSource.source_id == field.source_id,
+            CatalogProductSource.association_state.in_(("stale", "unlinked", "rejected", "conflict")),
+        ).exists(),
+    ).order_by(case(_PROVENANCE_RANK, value=field.provenance, else_=99), field.ordinal, field.source_id)
+
+
 def resolve_product_field(
     db: Session,
     item_id: str,
@@ -751,26 +765,11 @@ def resolve_product_field(
     fallback: Any = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Project a product field by strict precedence: manual > approved_suggestion > local_fact > unexpired listing > inferred."""
-    now_iso = _iso_now()
-    rows = db.scalars(
-        select(CatalogProductField).where(
-            CatalogProductField.item_id == item_id,
-            CatalogProductField.field_name == field_name,
-            CatalogProductField.status == "active",
-            CatalogProductField.source_id.not_in(select(CatalogProductSource.source_id).where(
-                CatalogProductSource.item_id == item_id,
-                CatalogProductSource.association_state.in_(("stale", "unlinked", "rejected", "conflict")),
-            )),
-        )
-    ).all()
-    eligible: list[CatalogProductField] = []
-    for row in rows:
-        if row.expires_at and row.expires_at <= now_iso:
-            continue
-        eligible.append(row)
+    eligible = db.scalars(eligible_product_fields(_iso_now()).where(
+        CatalogProductField.item_id == item_id, CatalogProductField.field_name == field_name,
+    )).all()
     if not eligible:
         return fallback, None
-    eligible.sort(key=lambda r: (_PROVENANCE_RANK.get(r.provenance, 99), r.ordinal, r.source_id))
     best = eligible[0]
     try:
         val = json.loads(best.value_json)

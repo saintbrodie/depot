@@ -48,7 +48,7 @@ from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.descriptors import slugify
 from app.services.photo_groups import photo_membership
 from app.services.library_sets import SetUnavailable, member_scope
-from app.services.search import search_assets, sync_asset_fts
+from app.services.search import bump_catalog_generation, search_assets, sync_asset_fts
 
 router = APIRouter(prefix="/api", tags=["organization"])
 
@@ -139,6 +139,7 @@ def create_category(
         is_system=False,
     )
     db.add(cat)
+    bump_catalog_generation(db)
     db.commit()
     db.refresh(cat)
     return {"id": cat.id, "slug": cat.slug, "name": cat.name, "color": cat.color}
@@ -156,6 +157,7 @@ def delete_category(
     if cat.is_system:
         raise HTTPException(status_code=400, detail="System categories cannot be deleted")
     db.delete(cat)
+    bump_catalog_generation(db)
     db.commit()
     return {"status": "deleted"}
 
@@ -199,6 +201,7 @@ def delete_tag(tag_id: str, _admin: User = Depends(require_admin), db: Session =
     if tag is None:
         raise HTTPException(status_code=404, detail="Tag not found")
     db.delete(tag)
+    bump_catalog_generation(db)
     db.commit()
     return {"status": "deleted"}
 
@@ -523,6 +526,7 @@ def add_tag_to_asset(
     )
     if existing is None:
         db.add(AssetTag(item_id=item_id, asset_id=asset_id, tag_id=tag.id, added_by=user.id))
+        bump_catalog_generation(db)
         db.commit()
         sync_asset_fts(db, asset_id)
         db.commit()
@@ -546,6 +550,7 @@ def remove_tag_from_asset(
     )
     if existing:
         db.delete(existing)
+        bump_catalog_generation(db)
         db.commit()
         sync_asset_fts(db, asset_id)
         db.commit()

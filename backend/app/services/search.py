@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from collections import Counter, defaultdict
-from dataclasses import dataclass
 import json
 import os
 import re
+from collections import Counter, OrderedDict, defaultdict
+from concurrent.futures import Future
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
+from threading import Lock
 from typing import Any, Protocol
+from weakref import ref
 
-from sqlalchemy import Select, and_, asc, case, column, desc, exists, func, literal, literal_column, or_, select, table, text, true
+from sqlalchemy import Integer, Select, and_, asc, case, column, desc, exists, func, literal, literal_column, or_, select, table, text, true
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
@@ -74,16 +79,26 @@ _SIDECAR_FILENAMES = frozenset({
 })
 _SIDECAR_EXTS = frozenset({"url", "webloc", "xmp", "meta"})
 _PACK_PRODUCT_KINDS = frozenset({"pack", "project", "published_collection"})
+_FACET_CACHE_SIZE = 32
+_facet_cache = OrderedDict()
+_facet_cache_lock = Lock()
+_pack_searches: dict[tuple, Future] = {}
+_pack_searches_lock = Lock()
 
 
-def get_catalog_generation(db: Session) -> int:
+def _read_catalog_generation(db: Session) -> int | None:
     try:
         raw = db.execute(
             text("SELECT value_text FROM catalog_search_meta WHERE key = 'catalog_generation'")
         ).scalar()
-        return int(raw) if raw is not None else 1
+        return int(raw) if raw is not None else None
     except Exception:
-        return 1
+        return None
+
+
+def get_catalog_generation(db: Session) -> int:
+    generation = _read_catalog_generation(db)
+    return generation if generation is not None else 1
 
 
 def bump_catalog_generation(db: Session) -> int:
@@ -106,7 +121,7 @@ def rebuild_folder_index(db: Session, library_id: str) -> None:
     """Rebuild catalog_folder_index offline from cataloged assets for one library."""
     now_iso = datetime.now(timezone.utc).isoformat()
     db.execute(text("DELETE FROM catalog_folder_index WHERE library_id = :lid"), {"lid": library_id})
-    rels = db.scalars(select(Asset.relative_path).where(Asset.library_id == library_id)).all()
+    rels = db.scalars(select(Asset.relative_path).where(Asset.library_id == library_id).execution_options(yield_per=512))
     counts: dict[str, int] = {}
     for rel in rels:
         if not rel or "/" not in rel:
@@ -116,16 +131,15 @@ def rebuild_folder_index(db: Session, library_id: str) -> None:
         parts = folder.split("/")
         for depth in range(1, len(parts)):
             counts.setdefault("/".join(parts[:depth]), 0)
-    for folder, cnt in sorted(counts.items()):
-        parent = folder.rsplit("/", 1)[0] if "/" in folder else ""
-        depth = folder.count("/") + 1
+    if counts:
         db.execute(
             text(
                 "INSERT INTO catalog_folder_index "
                 "(library_id, folder_path, parent_folder, depth, direct_item_count, updated_at) "
                 "VALUES (:lid, :fp, :pf, :d, :cnt, :now)"
             ),
-            {"lid": library_id, "fp": folder, "pf": parent, "d": depth, "cnt": cnt, "now": now_iso},
+            [{"lid": library_id, "fp": folder, "pf": folder.rpartition("/")[0],
+              "d": folder.count("/") + 1, "cnt": count, "now": now_iso} for folder, count in counts.items()],
         )
 
 
@@ -264,6 +278,11 @@ def _sort_columns(sort: str, *, grouped: bool = False):
 
 def _sort_order(keys):
     return [desc(field) if reverse else asc(field) for field, reverse in keys]
+
+
+def _casefold_sql(value):
+    # Keep the Unicode sort while handling ASCII entirely in SQLite.
+    return case((value.op("GLOB")("*[^ -~]*"), func.depot_casefold(value)), else_=func.lower(value))
 
 
 def _after_sort_key(keys, anchor_values):
@@ -894,7 +913,34 @@ def search_assets(
     search_mode_actual = "keyword"
     fallback_reason: str | None = None
     retrieval_evidence: dict[str, dict[str, Any]] = {}
-    if q and q.strip():
+    sql_rank = None
+    if q and q.strip() and mode == "keyword" and not include_unreviewed:
+        expression = _build_fts_match_expr(q)
+        if expression:
+            fts = table("assets_fts", column("asset_id"))
+            score = literal_column("bm25(assets_fts, 10.0, 6.0, 3.0, 4.0, 3.0, 2.0, 5.0, 3.0, 2.0, 1.0)")
+            matches = select(fts.c.asset_id, score.label("rank")).where(
+                text("assets_fts MATCH :expr").bindparams(expr=expression),
+            ).cte("keyword_matches").prefix_with("MATERIALIZED")
+            clean = q.strip().casefold()
+            exact_file = or_(func.lower(Asset.original_name) == clean, func.lower(Asset.relative_path) == clean)
+            exact_title = func.lower(Asset.title) == clean
+            exact = select(Asset.id.label("asset_id"), case((exact_file, -1000.0), else_=-500.0).label("rank")).where(
+                or_(exact_file, exact_title),
+            )
+            if library_id:
+                exact = exact.where(Asset.library_id == library_id)
+            if member_ids is not None:
+                exact = exact.where(Asset.library_id.in_(member_ids))
+            hits = select(matches).union_all(exact).subquery()
+            ranks = select(hits.c.asset_id, func.min(hits.c.rank).label("rank")).group_by(hits.c.asset_id).cte(
+                "keyword_ranks",
+            ).prefix_with("MATERIALIZED")
+            stmt = stmt.join(ranks, ranks.c.asset_id == Asset.id)
+            sql_rank = ranks.c.rank
+        else:
+            stmt = stmt.where(False)
+    elif q and q.strip():
         eligible = stmt.with_only_columns(Asset.id)
         fts_expr = _build_fts_match_expr(q)
         keyword_ranked: list[str] = []
@@ -1035,24 +1081,28 @@ def search_assets(
     if viewer_id:
         visible_group_query = visible_group_query.where(library_access(CatalogItem.library_id, viewer_id))
     has_pack_graph = db.scalar(visible_group_query.limit(1)) is not None
-    virtual_hits = []
-    if (
-        include_sequences and requested_result_mode != "files"
-        and (intent != "file" or kind in {"image_sequence", "variant", "variant_kit", "font_family", "material_set"})
-        and kind in (None, "image_sequence", "variant", "variant_kit", "font_family", "material_set")
-        and not any((category_slug, subcategory, publisher, ue_version, application, has_link, has_preview is not None))
-        and availability in (None, "available")
-        and search_mode_actual != "semantic"
-    ):
-        virtual_hits = _search_virtual_groups(
+
+    def find_virtual_hits():
+        if not (
+            include_sequences and requested_result_mode != "files"
+            and (intent != "file" or kind in {"image_sequence", "variant", "variant_kit", "font_family", "material_set"})
+            and kind in (None, "image_sequence", "variant", "variant_kit", "font_family", "material_set")
+            and not any((category_slug, subcategory, publisher, ue_version, application, has_link, has_preview is not None))
+            and availability in (None, "available")
+            and search_mode_actual != "semantic"
+        ):
+            return []
+        return _search_virtual_groups(
             db, q=q, viewer_id=viewer_id, library_id=library_id, member_ids=member_ids, folder=folder, kind=kind,
             folder_recursive=folder_recursive, package_format=package_format, dimensions=dimensions, collection_id=collection_id,
             favorites_user_id=favorites_user_id, tag_slugs=tag_slugs, min_size=min_size, max_size=max_size,
         )
+
+    virtual_hits = None if has_pack_graph else find_virtual_hits()
     needs_mode_projection = has_pack_graph or bool(virtual_hits) or requested_result_mode in ("packs", "files")
     if membership is not None and not needs_mode_projection:
         items, group_ids, matches, total, has_more, winning_ids = _grouped_page(
-            db, stmt, membership, sort, rank_map, effective_offset, page_size, anchor,
+            db, stmt, membership, sort, rank_map, effective_offset, page_size, anchor, sql_rank=sql_rank,
         )
         return {
             "items": items, "photo_group_ids": group_ids, "photo_group_matches": matches,
@@ -1079,9 +1129,9 @@ def search_assets(
         return _execute_product_aware_search(
             db,
             stmt=stmt,
-            base_conditions=conditions,
             q=q,
             rank_map=rank_map,
+            sql_rank=sql_rank,
             sort=sort,
             page=page,
             page_size=page_size,
@@ -1093,6 +1143,13 @@ def search_assets(
             group_photos=group_photos,
             photo_membership_cte=membership if requested_result_mode == "combined" else None,
             virtual_hits=virtual_hits,
+            find_virtual_hits=find_virtual_hits,
+            shared_query=(filters_hash, sort, requested_result_mode, page_size, effective_offset, anchor) if (
+                has_pack_graph and viewer_id and sql_rank is not None and sort == "relevance"
+                and catalog_facets and not group_photos and not anchor
+                and library_set_id is None and collection_id is None and favorites_user_id is None and has_preview is None
+            ) else None,
+            current_policy_hash=current_policy_hash,
             member_ids=member_ids,
             library_id=library_id,
             package_format=package_format,
@@ -1128,8 +1185,8 @@ def search_assets(
             items = []
         has_more = effective_offset + len(items) < total
     else:
-        total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-        keys = _sort_columns(sort)
+        total = db.scalar(select(func.count()).select_from(stmt.with_only_columns(Asset.id).subquery())) or 0
+        keys = ((sql_rank, False), (Asset.id, False)) if sql_rank is not None and sort == "relevance" else _sort_columns(sort)
         if anchor is not None:
             anchor_values = db.execute(stmt.with_only_columns(*(field for field, _ in keys)).where(
                 Asset.id == anchor,
@@ -1137,9 +1194,13 @@ def search_assets(
             stmt = stmt.where(_after_sort_key(keys, anchor_values))
         else:
             stmt = stmt.offset(effective_offset)
-        items = list(db.scalars(stmt.options(*eager).order_by(*_sort_order(keys)).limit(page_size + 1)))
-        has_more = len(items) > page_size
-        items = items[:page_size]
+        page_ids = list(db.scalars(stmt.with_only_columns(Asset.id).order_by(*_sort_order(keys)).limit(page_size + 1)))
+        has_more = len(page_ids) > page_size
+        page_ids = page_ids[:page_size]
+        by_id = {asset.id: asset for asset in db.scalars(
+            select(Asset).where(Asset.id.in_(page_ids)).options(*eager),
+        )} if page_ids else {}
+        items = [by_id[aid] for aid in page_ids if aid in by_id]
 
     next_cursor = cursor_for(effective_offset + len(items), items[-1].id) if has_more and items else None
 
@@ -1170,16 +1231,6 @@ def _id_values(ids):
     """Pass a lookup set as one SQLite parameter, regardless of the match count."""
     values = func.json_each(json.dumps(list(ids), separators=(",", ":"))).table_valued("value")
     return select(values.c.value)
-
-
-def _is_incidental_sidecar(asset, member_roles: set[str]) -> bool:
-    name_low = (asset.original_name or "").casefold()
-    ext = (asset.package_format or "").casefold()
-    if name_low in _SIDECAR_FILENAMES or ext in _SIDECAR_EXTS:
-        return True
-    if member_roles and member_roles.issubset({"sidecar", "documentation"}):
-        return True
-    return False
 
 
 def _dimensions_match(dimensions: tuple[int, int | None]):
@@ -1289,13 +1340,290 @@ def _search_virtual_groups(
     return matches
 
 
+def _project_pack_page(
+    db, stmt, *, sql_rank, rank_map, viewer_id, library_id, member_ids, result_mode,
+    intent, intent_reason, q_clean, package_format, kind, photo_membership_cte, virtual_hits, sort, offset, anchor, page_size,
+):
+    """Rank, collapse and page physical and virtual cards in SQLite."""
+    edges = (
+        select(CatalogItem.asset_id.label("parent_id"), CatalogOccurrence.container_asset_id.label("child_id"),
+               CatalogMembership.role, CatalogMembership.sort_order)
+        .select_from(CatalogMembership)
+        .join(CatalogItem, CatalogItem.id == CatalogMembership.parent_item_id)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        # Drive from the sparse memberships rather than the root occurrence index.
+        .where(CatalogMembership.state == "active", func.length(CatalogOccurrence.member_key) == 0,
+               CatalogItem.asset_id.is_not(None))
+        .cte("pack_edges").prefix_with("MATERIALIZED")
+    )
+    ancillary = ("sidecar", "documentation")
+    useful = select(edges).where(edges.c.role.not_in(ancillary)).cte("useful_pack_edges")
+    wrapper = Asset.id.in_(select(edges.c.parent_id))
+    lead = Asset.id.in_(select(edges.c.child_id).where(edges.c.role == "lead"))
+    product_kind = func.coalesce(CatalogProduct.product_kind, "standalone")
+    pack = or_(wrapper, and_(~lead, or_(product_kind.in_(_PACK_PRODUCT_KINDS), Library.library_type == "unreal")))
+    item_columns = (Asset.id, CatalogItem.id.label("item_id"), product_kind.label("product_kind"))
+
+    def with_products(query):
+        return (query.join(Library, Library.id == Asset.library_id)
+                .outerjoin(CatalogItem, CatalogItem.asset_id == Asset.id)
+                .outerjoin(CatalogProduct, CatalogProduct.item_id == CatalogItem.id))
+
+    # Keep Unicode title ordering consistent with the product projection.
+    sort_columns = (
+        _casefold_sql(Asset.title).label("title_key"), Asset.indexed_at,
+        func.coalesce(Asset.source_mtime, 0).label("mtime_key"), Asset.total_size_bytes,
+        Asset.view_count, Asset.download_count,
+    )
+    if rank_map:
+        values = func.json_each(json.dumps(rank_map, separators=(",", ":"))).table_valued("key", "value")
+        ranks = select(values.c.key, values.c.value).cte("retrieval_ranks").prefix_with("MATERIALIZED")
+        stmt = stmt.join(ranks, ranks.c.key == Asset.id)
+        sql_rank = ranks.c.value
+    rank = sql_rank if sql_rank is not None else literal(0.0)
+    if result_mode == "combined":
+        if intent == "file":
+            rank = rank - case((wrapper, 0.0), else_=5.0)
+        elif intent_reason in ("product_phrase", "product_id"):
+            rank = rank - case((pack, 20.0), else_=0.0)
+    if not package_format and kind not in ("document", "photo_sidecar"):
+        sidecar = or_(
+            func.lower(Asset.original_name).in_(_SIDECAR_FILENAMES),
+            func.lower(Asset.package_format).in_(_SIDECAR_EXTS),
+            and_(Asset.id.in_(select(edges.c.child_id)), Asset.id.not_in(select(useful.c.child_id))),
+        )
+        if intent_reason == "exact_filename":
+            sidecar = and_(sidecar, func.depot_casefold(Asset.original_name) != q_clean,
+                           func.depot_casefold(Asset.relative_path) != q_clean)
+        stmt = stmt.where(~sidecar)
+    matched = with_products(stmt.with_only_columns(
+        *item_columns, *sort_columns, pack.label("is_pack"), rank.label("rank"),
+    )).cte("matched_pack_cards").prefix_with("MATERIALIZED")
+
+    parent_conditions = []
+    if viewer_id is not None:
+        parent_conditions.append(asset_access(viewer_id))
+    if member_ids is not None:
+        parent_conditions.append(Asset.library_id.in_(member_ids))
+    if library_id:
+        parent_conditions.append(Asset.library_id == library_id)
+
+    emitted = select(matched)
+    if result_mode == "files":
+        versions = select(1).where(AssetVersion.asset_id == matched.c.id).correlate(matched)
+        emitted = emitted.where(
+            matched.c.id.not_in(select(edges.c.parent_id)),
+            ~and_(matched.c.is_pack, exists(versions),
+                  ~exists(versions.where(AssetVersion.package_format != "extracted_folder"))),
+        )
+    elif result_mode == "packs" or intent != "file":
+        promote = result_mode == "packs" or not q_clean or intent_reason == "product_phrase"
+        direct_packs = select(matched.c.id).where(matched.c.is_pack)
+        if promote:
+            member_rank = select(useful.c.parent_id, func.min(matched.c.rank).label("best")).join(
+                matched, matched.c.id == useful.c.child_id,
+            ).where(useful.c.parent_id.not_in(direct_packs)).group_by(useful.c.parent_id).cte("pack_member_rank")
+            promoted = with_products(select(
+                *item_columns, *sort_columns, true().label("is_pack"),
+                func.min(0.0, member_rank.c.best + (0.5 if result_mode == "packs" else -5.0)).label("rank"),
+            ).join(member_rank, member_rank.c.parent_id == Asset.id).where(*parent_conditions)).cte("promoted_packs")
+            all_packs = direct_packs.union_all(select(promoted.c.id))
+        else:
+            all_packs = direct_packs
+        if result_mode == "packs":
+            emitted = emitted.where(matched.c.is_pack)
+        else:
+            collapsed = select(useful.c.child_id).where(useful.c.parent_id.in_(all_packs))
+            emitted = emitted.where(or_(matched.c.is_pack, matched.c.id.not_in(collapsed)))
+            if promote:
+                emitted = emitted.where(matched.c.id.not_in(select(promoted.c.id)))
+        if promote:
+            emitted = emitted.union_all(select(promoted))
+    cards = emitted.cte("emitted_pack_cards")
+
+    def order(cards):
+        title = (cards.c.title_key, False)
+        keys = {
+            "name_asc": (title,),
+            "name_desc": ((cards.c.title_key, True),),
+            "size_desc": ((cards.c.total_size_bytes, True), title),
+            "size_asc": ((cards.c.total_size_bytes, False), title),
+            "popular": ((cards.c.download_count, True), (cards.c.view_count, True)),
+            "modified_desc": ((cards.c.mtime_key, True),),
+        }
+        if sort == "relevance" and q_clean:
+            return ((cards.c.rank, False), title, (cards.c.id, False))
+        return (*keys.get(sort, ((cards.c.indexed_at, True), title)), (cards.c.id, False))
+
+    projected = select(cards, literal(None).label("group_id"))
+    photo_rows = None
+    if photo_membership_cte is not None:
+        eligible = select(photo_membership_cte.c.asset_id, func.min(photo_membership_cte.c.group_id).label("group_id")).group_by(
+            photo_membership_cte.c.asset_id,
+        ).having(func.count(func.distinct(photo_membership_cte.c.group_id)) == 1).cte("pack_photo_groups")
+        group = eligible.c.group_id
+        photo_rows = select(cards, group, func.row_number().over(
+            partition_by=func.coalesce(group, cards.c.id), order_by=_sort_order(order(cards)),
+        ).label("photo_position")).outerjoin(eligible, eligible.c.asset_id == cards.c.id).cte("pack_photo_cards")
+        projected = select(*(photo_rows.c[c.key] for c in cards.c), photo_rows.c.group_id).where(
+            photo_rows.c.photo_position == 1,
+        )
+    if virtual_hits:
+        virtual_data = json.dumps([[
+            hit.id, hit.title.casefold(), hit.indexed_at.isoformat(" ", timespec="microseconds") if hit.indexed_at else None,
+            hit.source_mtime or 0, hit.total_size_bytes,
+        ] for hit in virtual_hits], separators=(",", ":"))
+        values = func.json_each(virtual_data).table_valued("value")
+        virtual = select(*(func.json_extract(values.c.value, f"$[{index}]").label(name) for index, name in enumerate(
+            ("id", "title_key", "indexed_at", "mtime_key", "total_size_bytes"),
+        ))).cte("virtual_cards")
+        frame_data = json.dumps({hit.id: hit.member_asset_ids for hit in virtual_hits}, separators=(",", ":"))
+        groups = func.json_each(frame_data).table_valued("key", "value")
+        frames = func.json_each(groups.c.value).table_valued("value")
+        grouped_frames = select(groups.c.key.label("group_id"), frames.c.value.label("asset_id")).select_from(
+            groups.join(frames, true()),
+        ).cte("virtual_card_frames")
+        frame_ranks = select(grouped_frames.c.group_id, func.min(func.coalesce(matched.c.rank, 0.0)).label("rank")).outerjoin(
+            matched, matched.c.id == grouped_frames.c.asset_id,
+        ).group_by(grouped_frames.c.group_id).cte("virtual_card_ranks")
+        physical = photo_rows if photo_rows is not None else cards
+        if result_mode == "combined":
+            projected = projected.where(physical.c.id.not_in(select(grouped_frames.c.asset_id)))
+        projected = projected.union_all(select(
+            virtual.c.id, literal(None), literal("standalone"), virtual.c.title_key, virtual.c.indexed_at,
+            virtual.c.mtime_key, virtual.c.total_size_bytes, literal(0), literal(0), literal(False),
+            func.coalesce(frame_ranks.c.rank, 0.0) - 0.1, literal(None),
+        ).outerjoin(frame_ranks, frame_ranks.c.group_id == virtual.c.id))
+    projected = projected.cte("projected_pack_cards")
+    keys = order(projected)
+    sort_order = _sort_order(keys)
+    if anchor is not None:
+        numbered = select(projected, func.row_number().over(order_by=sort_order).label("position")).cte("pack_positions")
+        position = select(numbered.c.position).where(numbered.c.id == anchor).scalar_subquery()
+        # Resolve the anchor against the same projection used to page the results.
+        page = select(numbered).where(numbered.c.position > position).order_by(numbered.c.position).limit(page_size)
+        page = page.cte("pack_page")
+        totals = select(func.count().label("total"), position.label("anchor_position")).select_from(numbered).cte()
+        page_order = [page.c.position]
+    else:
+        page = select(projected).order_by(*sort_order).offset(offset).limit(page_size).cte("pack_page")
+        totals = select(func.count().label("total"), literal(None, Integer).label("anchor_position")).select_from(projected).cte()
+        page_order = _sort_order(order(page))
+    # Reuse the matched CTE to collect at most three children for each page pack.
+    member_rows = select(
+        useful.c.parent_id, matched.c.item_id, Asset.id, Asset.title, Asset.original_name,
+        Asset.package_format, Asset.total_size_bytes,
+        func.count().over(partition_by=useful.c.parent_id).label("member_count"),
+        func.row_number().over(partition_by=useful.c.parent_id, order_by=(
+            matched.c.rank, _casefold_sql(Asset.original_name), Asset.id,
+        )).label("position"),
+    ).select_from(useful).join(matched, matched.c.id == useful.c.child_id).join(Asset, Asset.id == matched.c.id).where(
+        useful.c.parent_id.in_(select(page.c.id).where(page.c.is_pack)),
+    ).subquery()
+    member_preview = select(
+        member_rows.c.parent_id, func.max(member_rows.c.member_count).label("member_count"),
+        func.json_group_array(func.json_array(
+            member_rows.c.position, member_rows.c.item_id, member_rows.c.id, member_rows.c.title,
+            member_rows.c.original_name, member_rows.c.package_format, member_rows.c.total_size_bytes,
+        )).label("members_json"),
+    ).where(member_rows.c.position <= 3).group_by(member_rows.c.parent_id).subquery()
+    rows = db.execute(
+        select(page, totals, member_preview.c.member_count, member_preview.c.members_json)
+        .select_from(totals.outerjoin(page, true()).outerjoin(member_preview, member_preview.c.parent_id == page.c.id))
+        .order_by(*page_order),
+    ).all()
+    total = rows[0].total
+    if anchor is not None:
+        offset = rows[0].anchor_position
+        if offset is None:
+            raise CursorMismatchError("Cursor anchor is no longer visible; restart_required")
+    rows = [row for row in rows if row.id is not None]
+    virtual_ids = {hit.id for hit in virtual_hits}
+    photo_ids = {row.id: row.group_id for row in rows if row.group_id}
+    photo_matches = defaultdict(list)
+    if photo_ids:
+        for aid, gid in db.execute(select(photo_rows.c.id, photo_rows.c.group_id).where(
+            photo_rows.c.group_id.in_(set(photo_ids.values())),
+        ).order_by(photo_rows.c.group_id, photo_rows.c.photo_position)):
+            photo_matches[gid].append(aid)
+    return rows, photo_ids, photo_matches, total, offset, select(projected.c.id).where(
+        projected.c.id.not_in(virtual_ids),
+    )
+
+
+def _load_pack_cards(db, rows, virtual_ids, viewer_id, member_ids, library_id):
+    ids = [row.id for row in rows if row.id not in virtual_ids]
+    assets = {asset.id: asset for asset in db.scalars(
+        select(Asset).where(Asset.id.in_(ids)).options(*_asset_summary_eager_options()),
+    )} if ids else {}
+
+    parents = {}
+    if ids:
+        page_edges = db.execute(
+            select(CatalogOccurrence.container_asset_id.label("child_id"), CatalogItem.asset_id.label("parent_id"),
+                   CatalogMembership.role)
+            .select_from(CatalogOccurrence)
+            .join(CatalogMembership, CatalogMembership.occurrence_id == CatalogOccurrence.id)
+            .join(CatalogItem, CatalogItem.id == CatalogMembership.parent_item_id)
+            .where(CatalogOccurrence.container_asset_id.in_(ids), func.length(CatalogOccurrence.member_key) == 0,
+                   CatalogMembership.state == "active", CatalogItem.asset_id.is_not(None))
+            .order_by(CatalogMembership.sort_order, CatalogItem.asset_id, CatalogMembership.role),
+        ).all()
+        if page_edges:
+            statement = (
+                select(Asset.id, CatalogItem.id.label("item_id"), Asset.title,
+                       func.coalesce(CatalogProduct.product_kind, "standalone").label("product_kind"))
+                .outerjoin(CatalogItem, CatalogItem.asset_id == Asset.id)
+                .outerjoin(CatalogProduct, CatalogProduct.item_id == CatalogItem.id)
+                .where(Asset.id.in_({edge.parent_id for edge in page_edges}))
+            )
+            if viewer_id is not None:
+                statement = statement.where(asset_access(viewer_id))
+            if member_ids is not None:
+                statement = statement.where(Asset.library_id.in_(member_ids))
+            if library_id:
+                statement = statement.where(Asset.library_id == library_id)
+            allowed = {row.id: row for row in db.execute(statement)}
+            for edge in page_edges:
+                parent = allowed.get(edge.parent_id)
+                if parent is not None:
+                    parents.setdefault(edge.child_id, {
+                        "item_id": parent.item_id or parent.id, "asset_id": parent.id, "title": parent.title,
+                        "product_kind": parent.product_kind, "role": edge.role,
+                    })
+    return assets, parents
+
+
+def _share_pack_projection(key, project):
+    """Coalesce overlapping reads of one authorized page without caching results after the read."""
+    with _pack_searches_lock:
+        pending = _pack_searches.get(key)
+        owner = None
+        if pending is None and len(_pack_searches) < _FACET_CACHE_SIZE:
+            owner = _pack_searches[key] = Future()
+    if pending is not None:
+        return pending.result()
+    if owner is None:
+        return project()
+    try:
+        result = project()
+        owner.set_result(result)
+        return result
+    except BaseException as exc:
+        owner.set_exception(exc)
+        raise
+    finally:
+        with _pack_searches_lock:
+            del _pack_searches[key]
+
+
 def _execute_product_aware_search(
     db: Session,
     *,
     stmt,
-    base_conditions: list,
     q: str | None,
     rank_map: dict[str, float],
+    sql_rank,
     sort: str,
     page: int,
     page_size: int,
@@ -1306,7 +1634,10 @@ def _execute_product_aware_search(
     viewer_id: str | None,
     group_photos: bool,
     photo_membership_cte,
-    virtual_hits: list[_VirtualSearchHit],
+    virtual_hits: list[_VirtualSearchHit] | None,
+    find_virtual_hits,
+    shared_query,
+    current_policy_hash,
     member_ids: tuple[str, ...] | None,
     library_id: str | None,
     package_format: str | None,
@@ -1323,330 +1654,72 @@ def _execute_product_aware_search(
     """Authorized product/pack collapse, sidecar suppression, and combined|packs|files projection."""
     q_clean = (q or "").strip().casefold()
 
-    # Rank only the columns needed for the projection. Hydrate cards after paging.
-    projection = [
-        Asset.id, Asset.title, Asset.original_name, Asset.relative_path, Asset.total_size_bytes,
-        Asset.indexed_at, Asset.source_mtime, Asset.view_count, Asset.download_count, Asset.package_format,
-        Library.library_type, CatalogItem.id.label("item_id"), CatalogItem.kind,
-        func.coalesce(CatalogProduct.product_kind, "standalone").label("product_kind"),
-    ]
-    if requested_result_mode == "files":
-        versions = select(1).where(AssetVersion.asset_id == Asset.id).correlate(Asset)
-        projection.append(and_(
-            exists(versions),
-            ~exists(versions.where(AssetVersion.package_format != "extracted_folder")),
-        ).label("directory_versions"))
-
-    def project(query):
-        return (
-            query.with_only_columns(*projection, maintain_column_froms=True)
-            .join(Library, Library.id == Asset.library_id)
-            .outerjoin(CatalogItem, CatalogItem.asset_id == Asset.id)
-            .outerjoin(CatalogProduct, CatalogProduct.item_id == CatalogItem.id)
+    def project():
+        hits = find_virtual_hits() if virtual_hits is None else virtual_hits
+        projection = _project_pack_page(
+            db, stmt, sql_rank=sql_rank, rank_map=rank_map, viewer_id=viewer_id, library_id=library_id,
+            member_ids=member_ids, result_mode=requested_result_mode, intent=intent, intent_reason=intent_reason,
+            q_clean=q_clean, package_format=package_format, kind=kind, photo_membership_cte=photo_membership_cte,
+            virtual_hits=hits, sort=sort, offset=effective_offset, anchor=anchor, page_size=page_size,
         )
+        return projection, hits
 
-    matched_assets = db.execute(project(stmt)).all()
-    matched_by_id = {a.id: a for a in matched_assets}
-
-    # Build authorized pack membership map across active memberships
-    matched_ids = _id_values(matched_by_id)
-    parent_occ_rows = db.execute(
-        select(
-            CatalogMembership.parent_item_id,
-            CatalogItem.asset_id.label("parent_asset_id"),
-            CatalogOccurrence.container_asset_id.label("child_asset_id"),
-            CatalogMembership.role,
-        )
-        .join(CatalogItem, CatalogItem.id == CatalogMembership.parent_item_id)
-        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
-        .where(
-            CatalogMembership.state == "active",
-            CatalogOccurrence.member_key == "",
-            CatalogItem.asset_id.is_not(None),
-            or_(
-                CatalogItem.asset_id.in_(matched_ids),
-                CatalogOccurrence.container_asset_id.in_(matched_ids),
-            ),
-        )
-    ).all()
-
-    child_to_parents: dict[str, list[tuple[str, str]]] = {}
-    parent_to_children: dict[str, list[tuple[str, str]]] = {}
-    child_roles: dict[str, set[str]] = {}
-    for _parent_item_id, parent_aid, child_aid, role in parent_occ_rows:
-        if not parent_aid or not child_aid:
-            continue
-        child_to_parents.setdefault(child_aid, []).append((parent_aid, role))
-        parent_to_children.setdefault(parent_aid, []).append((child_aid, role))
-        child_roles.setdefault(child_aid, set()).add(role)
-
-    # Determine which parent assets are visible to viewer_id (never leak unauthorized parents!)
-    candidate_parent_ids = {
-        pid
-        for cid in matched_by_id
-        for pid, _ in child_to_parents.get(cid, ())
-    }
-    visible_parents = {}
-    if candidate_parent_ids:
-        p_stmt = select(Asset).where(Asset.id.in_(_id_values(candidate_parent_ids)))
-        if viewer_id is not None:
-            p_stmt = p_stmt.where(asset_access(viewer_id, Operation.SEARCH))
-        if member_ids is not None:
-            p_stmt = p_stmt.where(Asset.library_id.in_(member_ids))
-        if library_id:
-            p_stmt = p_stmt.where(Asset.library_id == library_id)
-        visible_parents = {a.id: a for a in db.execute(project(p_stmt))}
-
-    def _is_pack(asset) -> bool:
-        if asset.id in parent_to_children:
-            return True
-        if "lead" in child_roles.get(asset.id, ()):
-            return False
-        if asset.product_kind in _PACK_PRODUCT_KINDS:
-            return True
-        if asset.library_type == "unreal":
-            return True
-        return False
-
-    def _explicitly_allows_sidecar(asset) -> bool:
-        if package_format or kind in ("document", "photo_sidecar"):
-            return True
-        if intent_reason == "exact_filename" and q_clean:
-            if (asset.original_name or "").casefold() == q_clean or (asset.relative_path or "").casefold() == q_clean:
-                return True
-        return False
-
-    # Filter out incidental sidecars from broad queries & default browse
-    filtered_matched = {}
-    for aid, a in matched_by_id.items():
-        if _is_incidental_sidecar(a, child_roles.get(aid, set())) and not _explicitly_allows_sidecar(a):
-            continue
-        filtered_matched[aid] = a
-
-    # Collect authorized matching members per visible parent
-    matched_members_by_parent = defaultdict(list)
-    for aid, a in filtered_matched.items():
-        for pid, role in child_to_parents.get(aid, ()):
-            if pid in visible_parents and role not in ("sidecar", "documentation"):
-                matched_members_by_parent[pid].append(a)
-
-    # Also compute total authorized useful members for emitted packs on empty browse
-    emitted_assets = {}
-    eff_rank: dict[str, float] = dict(rank_map)
-
-    if requested_result_mode == "packs":
-        # Direct matching packs
-        for aid, a in filtered_matched.items():
-            if _is_pack(a):
-                emitted_assets[aid] = a
-        # Visible parent packs surfaced via authorized useful member matches
-        for pid, mems in matched_members_by_parent.items():
-            if pid not in emitted_assets and pid in visible_parents:
-                emitted_assets[pid] = visible_parents[pid]
-                best_mem_rank = min(eff_rank.get(m.id, 0.0) for m in mems)
-                eff_rank[pid] = min(eff_rank.get(pid, 0.0), best_mem_rank + 0.5)
-    elif requested_result_mode == "files":
-        # Only individual files/leaves (exclude directory pack wrappers that contain children)
-        for aid, a in filtered_matched.items():
-            is_dir_pack = aid in parent_to_children or (
-                a.directory_versions and _is_pack(a)
-            )
-            if not is_dir_pack:
-                emitted_assets[aid] = a
-    else:
-        # combined mode
-        if intent == "file":
-            # File intent: lead with matching individual files; keep parents only if they independently matched
-            for aid, a in filtered_matched.items():
-                emitted_assets[aid] = a
-                if aid not in parent_to_children:
-                    # Slight boost for useful leaves on file intent over parent wrapper
-                    eff_rank[aid] = eff_rank.get(aid, 0.0) - 5.0
+    with _search_snapshot(db, enabled=shared_query is not None) as engine:
+        if engine is not None and _read_catalog_generation(db) == generation:
+            key = (ref(engine), viewer_id, generation, current_policy_hash(), *shared_query)
+            projection, hits = _share_pack_projection(key, project)
         else:
-            # Broad or product intent: surface matching products (and visible parents of matching members when
-            # product phrase or direct title matches), collapsing matching descendants under their visible parent!
-            collapsed_children: set[str] = set()
-            for aid, a in filtered_matched.items():
-                if _is_pack(a):
-                    emitted_assets[aid] = a
-                    # Boost packs slightly on explicit product_phrase or exact product title
-                    if intent_reason in ("product_phrase", "product_id"):
-                        eff_rank[aid] = eff_rank.get(aid, 0.0) - 20.0
-            # When a visible parent pack matches directly OR intent is product_phrase/broad_browse, collapse its children
-            for pid, mems in matched_members_by_parent.items():
-                if pid in emitted_assets:
-                    for m in mems:
-                        collapsed_children.add(m.id)
-                elif not q_clean and pid in visible_parents:
-                    # Empty browse: show the pack card instead of flooding with its inner members
-                    emitted_assets[pid] = visible_parents[pid]
-                    for m in mems:
-                        collapsed_children.add(m.id)
-                elif intent_reason == "product_phrase" and pid in visible_parents:
-                    emitted_assets[pid] = visible_parents[pid]
-                    best_mem_rank = min(eff_rank.get(m.id, 0.0) for m in mems)
-                    eff_rank[pid] = min(eff_rank.get(pid, 0.0), best_mem_rank - 5.0)
-                    for m in mems:
-                        collapsed_children.add(m.id)
-            for aid, a in filtered_matched.items():
-                if aid in collapsed_children:
-                    continue
-                emitted_assets.setdefault(aid, a)
-
-    # Sort emitted assets deterministically with stable Asset.id tie-breaker
-    def _sort_key(a):
-        if sort == "relevance" and q_clean:
-            return (eff_rank.get(a.id, 0.0), (a.title or "").casefold(), a.id)
-        if sort == "name_asc":
-            return ((a.title or "").casefold(), a.id)
-        if sort == "name_desc":
-            return (tuple(-ord(c) for c in (a.title or "").casefold()), a.id)
-        if sort == "size_desc":
-            return (-(a.total_size_bytes or 0), (a.title or "").casefold(), a.id)
-        if sort == "size_asc":
-            return (a.total_size_bytes or 0, (a.title or "").casefold(), a.id)
-        if sort == "popular":
-            return (-(a.download_count or 0), -(a.view_count or 0), a.id)
-        if sort == "modified_desc":
-            return (-(a.source_mtime or 0.0), a.id)
-        # recent
-        ts = a.indexed_at.timestamp() if a.indexed_at else 0.0
-        return (-ts, (a.title or "").casefold(), a.id)
-
-    ordered = sorted(emitted_assets.values(), key=_sort_key)
-    photo_ids: dict[str, str] = {}
-    photo_matches: dict[str, list[str]] = {}
-    if photo_membership_cte is not None and emitted_assets:
-        membership_rows = db.execute(
-            select(photo_membership_cte.c.asset_id, photo_membership_cte.c.group_id)
-            .where(photo_membership_cte.c.asset_id.in_(_id_values(emitted_assets)))
-            .distinct()
-        )
-        by_asset: dict[str, set[str]] = defaultdict(set)
-        for aid, gid in membership_rows:
-            by_asset[aid].add(gid)
-        seen_groups: set[str] = set()
-        visible = []
-        for asset in ordered:
-            groups = by_asset.get(asset.id, set())
-            if len(groups) == 1:
-                gid = next(iter(groups))
-                photo_matches.setdefault(gid, []).append(asset.id)
-                if gid in seen_groups:
-                    continue
-                seen_groups.add(gid)
-                photo_ids[asset.id] = gid
-            visible.append(asset)
-        ordered = visible
-    if virtual_hits and requested_result_mode == "combined":
-        grouped_frames = {aid for sequence in virtual_hits for aid in sequence.member_asset_ids}
-        ordered = [asset for asset in ordered if asset.id not in grouped_frames]
-    for sequence in virtual_hits:
-        eff_rank[sequence.id] = min((eff_rank.get(aid, 0.0) for aid in sequence.member_asset_ids), default=0.0) - 0.1
-    projected = sorted([*ordered, *virtual_hits], key=_sort_key) if virtual_hits else ordered
-    total = len(projected)
-    effective_offset = _anchor_offset((row.id for row in projected), anchor, effective_offset)
-    page_rows = projected[effective_offset : effective_offset + page_size]
-    physical_page = [row for row in page_rows if not isinstance(row, _VirtualSearchHit)]
-    page_items = []
-    if physical_page:
-        hydrated = {asset.id: asset for asset in db.scalars(select(Asset).where(
-            Asset.id.in_([row.id for row in physical_page])
-        ).options(
-            *_asset_summary_eager_options()
-        ))}
-        page_items = [hydrated[row.id] for row in physical_page if row.id in hydrated]
-    item_ids_for_sources = [row.item_id for row in physical_page if row.item_id is not None]
-    assoc_by_item: dict[str, str] = {}
-    if item_ids_for_sources:
-        for sid_item, astate in db.execute(
-            select(CatalogProductSource.item_id, CatalogProductSource.association_state)
-            .where(CatalogProductSource.item_id.in_(item_ids_for_sources))
-        ):
-            if assoc_by_item.get(sid_item) not in ("verified_local", "confirmed"):
-                assoc_by_item[sid_item] = astate
-
-    # Build authorized per-item metadata (parent_context, matched_member_count, matching_members)
-    result_meta: dict[str, dict[str, Any]] = {}
-    for a in physical_page:
-        iid = a.item_id or a.id
-        # Authorized parent context (nearest visible parent only; omitted completely if denied!)
-        parent_ctx = None
-        for pid, role in child_to_parents.get(a.id, ()):
-            p_asset = visible_parents.get(pid)
-            if p_asset is not None:
-                parent_ctx = {
-                    "item_id": p_asset.item_id or p_asset.id,
-                    "asset_id": p_asset.id,
-                    "title": p_asset.title,
-                    "product_kind": p_asset.product_kind,
-                    "role": role,
-                }
-                break
-
-        # Expandable matched members preview (up to 3 authorized useful hits)
-        mems = matched_members_by_parent.get(a.id, [])
-        mems_sorted = sorted(mems, key=lambda m: (eff_rank.get(m.id, 0.0), (m.original_name or "").casefold(), m.id))
-        matching_preview = [
-            {
-                "item_id": m.item_id or m.id,
-                "asset_id": m.id,
-                "title": m.title,
-                "original_name": m.original_name,
-                "format": m.package_format,
-                "size_bytes": m.total_size_bytes,
-            }
-            for m in mems_sorted[:3]
-        ]
-        result_meta[a.id] = {
-            "item_id": iid,
-            "result_kind": "pack" if _is_pack(a) else "file",
-            "product_kind": a.product_kind,
-            "parent_context": parent_ctx,
-            "matched_member_count": len(mems_sorted),
-            "matching_members": matching_preview,
-            "matching_members_cursor": cursor_for(3, mems_sorted[2].id, "files") if len(mems_sorted) > 3 else None,
-            "association_status": assoc_by_item.get(iid),
-        }
-
-    has_more = (effective_offset + len(page_rows)) < total
-    next_cursor = cursor_for(effective_offset + len(page_rows), page_rows[-1].id) if has_more and page_rows else None
-
-    return {
-        "items": page_items,
-        "virtual_ids": [row.id for row in page_rows if isinstance(row, _VirtualSearchHit)],
-        "page_order": [row.id for row in page_rows],
-        "photo_group_ids": photo_ids,
-        "photo_group_matches": photo_matches,
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
-        "facets": _compute_facets(
+            projection, hits = project()
+        rows, photo_ids, photo_matches, total, effective_offset, facet_ids = projection
+        virtual_ids = {hit.id for hit in hits}
+        assets, parents = _load_pack_cards(db, rows, virtual_ids, viewer_id, member_ids, library_id)
+        facets = _compute_facets(
             db, viewer_id, group_photos=group_photos, library_id=library_id, member_ids=member_ids,
-            projected_ids=None if catalog_facets else [asset.id for asset in ordered],
-            sequences=[] if catalog_facets else virtual_hits,
-        ) if include_facets else {},
-        "search_mode_actual": search_mode_actual,
-        "fallback_reason": fallback_reason,
-        "retrieval_evidence": retrieval_evidence,
-        "result_mode": requested_result_mode,
-        "requested_result_mode": requested_result_mode,
-        "intent_reason": intent_reason,
-        "catalog_generation": generation,
-        "next_cursor": next_cursor,
-        "result_meta": result_meta,
+            projected_ids=None if catalog_facets else facet_ids,
+            sequences=[] if catalog_facets else hits,
+        ) if include_facets else {}
+    physical_rows = [row for row in rows if row.id in assets]
+    associations = _page_associations(db, physical_rows)
+    meta = {}
+    for row in physical_rows:
+        matched = sorted(json.loads(row.members_json)) if row.members_json else []
+        count = row.member_count or 0
+        meta[row.id] = {
+            "item_id": row.item_id or row.id, "result_kind": "pack" if row.is_pack else "file",
+            "product_kind": row.product_kind, "parent_context": parents.get(row.id),
+            "matched_member_count": count, "matching_members": [{
+                "item_id": item_id or asset_id, "asset_id": asset_id, "title": title,
+                "original_name": name, "format": package, "size_bytes": size,
+            } for _, item_id, asset_id, title, name, package, size in matched],
+            "matching_members_cursor": cursor_for(3, matched[2][2], "files") if count > 3 else None,
+            "association_status": associations.get(row.item_id),
+        }
+    end = effective_offset + len(rows)
+    return {
+        "items": [assets[row.id] for row in physical_rows],
+        "virtual_ids": [row.id for row in rows if row.id in virtual_ids],
+        "page_order": [row.id for row in rows],
+        "photo_group_ids": photo_ids, "photo_group_matches": photo_matches,
+        "total": total, "page": page, "page_size": page_size, "total_pages": (total + page_size - 1) // page_size,
+        "facets": facets,
+        "search_mode_actual": search_mode_actual, "fallback_reason": fallback_reason,
+        "retrieval_evidence": retrieval_evidence, "result_mode": requested_result_mode,
+        "requested_result_mode": requested_result_mode, "intent_reason": intent_reason,
+        "catalog_generation": generation, "result_meta": meta,
+        "next_cursor": cursor_for(end, rows[-1].id) if rows and end < total else None,
     }
 
 
-def _grouped_page(db, stmt, membership, sort, rank_map, offset, page_size, anchor):
+def _grouped_page(db, stmt, membership, sort, rank_map, offset, page_size, anchor, *, sql_rank=None):
     # An ambiguous file cannot collapse results across multiple groups.
     eligible_members = select(
         membership.c.asset_id, func.min(membership.c.group_id).label("group_id"),
     ).group_by(membership.c.asset_id).having(func.count(func.distinct(membership.c.group_id)) == 1).subquery()
     group = eligible_members.c.group_id
     keys = _sort_columns(sort, grouped=True)
-    if sort == "relevance" and rank_map:
+    if sort == "relevance" and sql_rank is not None:
+        keys = ((sql_rank, False), (Asset.id, False))
+    elif sort == "relevance" and rank_map:
         values = func.json_each(json.dumps(rank_map, separators=(",", ":"))).table_valued("key", "value")
         ranks = select(values.c.key, values.c.value).cte("photo_ranks").prefix_with("MATERIALIZED")
         stmt = stmt.outerjoin(ranks, ranks.c.key == Asset.id)
@@ -2025,6 +2098,42 @@ def _physical_facets(
     }
 
 
+def _page_associations(db, rows):
+    item_ids = [row.item_id for row in rows if row.item_id is not None]
+    associations = {}
+    if item_ids:
+        for item_id, state in db.execute(
+            select(CatalogProductSource.item_id, CatalogProductSource.association_state)
+            .where(CatalogProductSource.item_id.in_(item_ids))
+        ):
+            if associations.get(item_id) not in ("verified_local", "confirmed"):
+                associations[item_id] = state
+    return associations
+
+
+@contextmanager
+def _search_snapshot(db: Session, *, enabled=True):
+    """Read revision keys and results from the same committed SQLite snapshot."""
+    if not enabled or db.new or db.dirty or db.deleted:
+        yield None
+        return
+    connection = db.connection()
+    if db.info.get("search_read_snapshot"):
+        yield connection.engine
+        return
+    driver = connection.connection.driver_connection
+    if connection.dialect.name != "sqlite" or driver.in_transaction:
+        yield None
+        return
+    driver.execute("BEGIN").close()
+    db.info["search_read_snapshot"] = True
+    try:
+        yield connection.engine
+    finally:
+        db.info.pop("search_read_snapshot")
+        driver.rollback()
+
+
 def _compute_facets(
     db: Session,
     viewer_id: str | None = None,
@@ -2035,6 +2144,34 @@ def _compute_facets(
     projected_ids: Select | list[str] | None = None,
     sequences: list[_VirtualSearchHit] | None = None,
 ) -> dict[str, Any]:
+    cacheable = projected_ids is None and not sequences and viewer_id is not None
+    with _search_snapshot(db, enabled=cacheable) as engine:
+        if engine is None:
+            return _read_facets(db, viewer_id, group_photos, library_id, member_ids, projected_ids, sequences)
+        generation = _read_catalog_generation(db)
+        if generation is None:
+            return _read_facets(db, viewer_id, group_photos, library_id, member_ids, projected_ids, sequences)
+        revision = permission_revision(
+            db, viewer_id, library_id, frozenset({Operation.SEARCH}), member_ids,
+            include_library_metadata=True, include_photo_permissions=group_photos,
+        )
+        key = (ref(engine), viewer_id, library_id, member_ids, group_photos, generation, revision)
+        with _facet_cache_lock:
+            cached = _facet_cache.get(key)
+            if cached is not None:
+                _facet_cache.move_to_end(key)
+        if cached is not None:
+            return deepcopy(cached)
+        facets = _read_facets(db, viewer_id, group_photos, library_id, member_ids, None, None)
+        with _facet_cache_lock:
+            _facet_cache[key] = deepcopy(facets)
+            _facet_cache.move_to_end(key)
+            if len(_facet_cache) > _FACET_CACHE_SIZE:
+                _facet_cache.popitem(last=False)
+        return facets
+
+
+def _read_facets(db, viewer_id, group_photos, library_id, member_ids, projected_ids, sequences):
     visible = bulk_search_access(viewer_id) if viewer_id is not None else true()
     visible_library = library_access(Library.id, viewer_id) if viewer_id is not None else true()
     if member_ids is not None:

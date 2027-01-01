@@ -4,10 +4,10 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 
-from app.models import Asset
-from app.models.catalog import CatalogDecision, CatalogItem, CatalogOccurrence
+from app.models import Asset, AssetPreview
+from app.models.catalog import CatalogDecision, CatalogItem, CatalogOccurrence, CatalogProductField, CatalogProductSource
 from app.services.indexer import scan_library
 from test_automatic_catalog import _create, _login
 from test_creative_groups import _group_fixture
@@ -92,6 +92,73 @@ def test_labeled_offline_matches_abstain_on_shortcuts_titles_tokens_and_conflict
     assert result.json()["currency"] == "unknown"
     verified = review(client, ids["Verified"])["candidates"][0]
     assert verified["url"] == listing(0) and verified["fetch_status"] == "disabled"
+
+
+def test_review_reason_pages_skip_unmatched_and_denied_rows_with_bounded_queries(app_client, tmp_path):
+    client, factory, _ = app_client
+    root = tmp_path / "sparse-review"
+    root.mkdir()
+    _login(client)
+    library_id = _create(client, root)
+    states = ("conflict", "stale", "suggested")
+    ids = [f"audit-item-{index:04d}" for index in range(268)]
+    with factory() as db:
+        db.add_all(Asset(id=aid, library_id=library_id, relative_path=f"{aid}.txt", slug=aid, title=aid,
+                         original_name=f"{aid}.txt", package_format="txt", publisher="Fixture") for aid in ids)
+        db.flush()
+        db.add_all(CatalogItem(id=aid, library_id=library_id, asset_id=aid, kind="document", format="txt",
+                               handler_id="automatic", handler_revision="1") for aid in ids)
+        db.flush()
+        db.add_all(CatalogOccurrence(
+            id=aid, item_id=aid, container_asset_id=aid, source_revision="1", license_status="known",
+            allowed_operations_json='["preview"]' if aid == ids[0] else None,
+        ) for aid in ids)
+        db.add_all(AssetPreview(asset_id=aid, cached_filename="synthetic.webp") for aid in ids if aid != ids[-1])
+        candidates = [(ids[0], "conflict"), *((aid, states[index % 3]) for index, aid in enumerate(ids[-6:]))]
+        db.add_all(CatalogProductSource(source_id=aid, item_id=aid, provider_key="fab", canonical_url=listing(0),
+                                        association_state=state) for aid, state in candidates)
+        db.add(CatalogProductSource(source_id="private-url", item_id=ids[1], provider_key="fab",
+                                    canonical_url="http://fixture.internal/", association_state="suggested"))
+        db.add(CatalogProductField(item_id=ids[-1], source_id=ids[-1], field_name="description",
+                                   value_json='"Synthetic proposed field"', revision="candidate", status="superseded"))
+        db.add(CatalogProductField(item_id=ids[-1], source_id="manual", field_name="publisher",
+                                   value_json='""', provenance="manual"))
+        db.commit()
+
+    engine = factory.kw["bind"]
+    statements = []
+
+    def count(_connection, _cursor, statement, _parameters, _context, _many):
+        statements.append(statement)
+
+    def request(reason, limit, after=None):
+        statements.clear()
+        params = {"library_id": library_id, "reason": reason, "limit": limit}
+        if after:
+            params["after"] = after
+        response = client.get("/api/enrichment/review", params=params)
+        assert response.is_success, response.text
+        assert len(statements) <= 14, statements
+        return response.json()
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        for index, reason in enumerate(states):
+            expected = ids[-6 + index], ids[-3 + index]
+            first = request(reason, 1)
+            assert [item["item_id"] for item in first["items"]] == [expected[0]]
+            assert first["next"] == expected[0]
+            second = request(reason, 1, first["next"])
+            assert [item["item_id"] for item in second["items"]] == [expected[1]]
+            assert second["next"] is None
+        assert len(request("all", 50)["items"]) == 50
+        for reason in ("missing_preview", "missing_publisher"):
+            result = request(reason, 20)
+            assert result["next"] is None
+            assert [row["item_id"] for row in result["items"]] == [ids[-1]]
+            assert result["items"][0]["candidates"][0]["fields"][0]["proposed"] == "Synthetic proposed field"
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
 
 
 def test_review_reject_rescan_replace_lock_unlink_undo_and_search(app_client, tmp_path):

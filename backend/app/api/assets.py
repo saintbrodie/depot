@@ -1189,6 +1189,8 @@ def bulk_action(
         created_at=_iso_now(),
     )
     db.add(batch)
+    if affected and body.action in ("set_category", "set_publisher", "add_tags", "remove_tags"):
+        bump_catalog_generation(db)
     db.commit()
     log_audit(
         db,
@@ -1320,6 +1322,8 @@ def undo_bulk_action(
         sync_asset_fts(db, aid)
     batch.reverted_at = _iso_now()
     batch.reverted_by = user.id
+    if restored and batch.action in ("set_category", "set_publisher", "add_tags", "remove_tags"):
+        bump_catalog_generation(db)
     db.commit()
     log_audit(
         db,

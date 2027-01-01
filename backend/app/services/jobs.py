@@ -411,10 +411,13 @@ class JobWorker:
                                 rel_parts = [p for p in asset.relative_path.replace("\\", "/").casefold().split("/") if p]
                                 is_vig = "vigilante" in rel_parts[:2]
                                 if is_vig and not asset.links:
+                                    from app.services.search import bump_catalog_generation
+
                                     if lib:
                                         enrich_from_zip_archive(db, asset, lib)
                                     enrich_vigilante_and_local_heuristics(db, asset)
                                     asset.enrichment_status = "local_enriched" if asset.description else "local_only"
+                                    bump_catalog_generation(db)
                                     db.commit()
                                     stats["local_enriched"] += 1
                                     continue
