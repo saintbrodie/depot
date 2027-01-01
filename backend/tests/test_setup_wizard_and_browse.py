@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import httpx
+from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
 from app.models import Library, User
@@ -18,6 +19,60 @@ from app.services.inference_adapters import set_inference_transport_for_tests
 def _login(client, username: str = "admin") -> None:
     pw = "test-admin-pass-123" if username == "admin" else "artist-pass-123"
     assert client.post("/api/auth/login", json={"username": username, "password": pw}).status_code == 200
+
+
+def test_setup_can_open_shared_collections_without_opening_admin(app_client):
+    client, _, _ = app_client
+    _login(client)
+    open_team = {"auth_required": False, "no_login_role": "user", "allow_guest_collection_editing": True}
+    assert client.post("/api/setup/complete", json=open_team).status_code == 200
+    status = client.get("/api/setup/status").json()
+    assert {key: status[key] for key in open_team} == open_team
+    client.post("/api/auth/logout")
+
+    assert client.post("/api/collections", json={"name": "Studio project", "scope": "project"}).status_code == 201
+    assert client.get("/api/admin/dashboard").status_code == 403
+    assert client.post("/api/setup/complete", json={"no_login_role": "local"}).status_code == 403
+    _login(client, "artist")
+    assert client.get("/api/admin/dashboard").status_code == 403
+    _login(client)
+    assert client.get("/api/admin/dashboard").status_code == 200
+
+
+def test_solo_local_grants_unsigned_admin_only_to_direct_local_requests(app_client):
+    client, _, _ = app_client
+    _login(client)
+    settings_url = "/api/auth/access-settings"
+    dashboard = "/api/admin/dashboard"
+    assert client.patch(settings_url, json={"auth_required": False, "no_login_role": "local"}).status_code == 200
+    client.post("/api/auth/logout")
+    assert client.get(dashboard).status_code == 401
+
+    local_url = "http://127.0.0.1:8000"
+    local = TestClient(client.app, base_url=local_url, client=("127.0.0.1", 51000))
+    lan = TestClient(client.app, base_url=local_url, client=("192.168.1.20", 52000))
+    lan_destination = TestClient(client.app, base_url="http://192.168.1.10:8000", client=("127.0.0.1", 51000))
+    try:
+        assert local.get(dashboard).status_code == 200
+        assert local.get("/api/auth/me").json()["is_authenticated_session"] is False
+        assert local.get(dashboard, headers={"Origin": local_url}).status_code == 200
+        assert local.get(dashboard, headers={"Origin": "http://localhost:3000"}).status_code == 401
+        assert local.get(dashboard, headers={"Forwarded": "for=192.168.1.20"}).status_code == 401
+        assert lan_destination.get(dashboard).status_code == 401
+        assert lan.get(dashboard).status_code == 401
+        _login(lan)
+        assert lan.get(dashboard).status_code == 200
+
+        open_team = {"auth_required": False, "no_login_role": "user", "allow_guest_collection_editing": True}
+        switched = local.patch(settings_url, json=open_team, headers={"Origin": local_url})
+        assert switched.status_code == 200
+        assert "set-cookie" not in switched.headers
+        assert local.get(dashboard).status_code == 403
+        assert local.get("/api/auth/me").json()["user"]["is_guest"] is True
+    finally:
+        local.close()
+        lan.close()
+        lan_destination.close()
 
 
 def test_setup_wizard_lifecycle_and_permissions(app_client, tmp_path: Path):

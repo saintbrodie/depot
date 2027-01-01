@@ -114,10 +114,14 @@ def write_selected_zip(
     asset_id: str,
     selected_ids: frozenset[str],
     cancelled: Callable[[], bool],
+    *,
+    max_bytes: int | None = None,
+    timeout_seconds: float | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> None:
     """Write verified selected bytes to caller-owned private scratch."""
-    deadline = time.monotonic() + get_settings().zip_export_timeout_seconds
-    budget = get_settings().zip_export_max_mib * 1024**2
+    deadline = time.monotonic() + (timeout_seconds or get_settings().zip_export_timeout_seconds)
+    budget = max_bytes or get_settings().zip_export_max_mib * 1024**2
     try:
         count = _declared_count(source)
         with ZipFile(source, "r") as archive:
@@ -127,13 +131,15 @@ def write_selected_zip(
             ]
             if not selected or len(selected) != len(selected_ids):
                 raise BundleError("One or more selected components are unavailable", 404)
-            if sum(member.size for member, _ in selected) + len(selected) * 2304 > budget:
+            total = sum(member.size for member, _ in selected)
+            if total + len(selected) * 2304 > budget:
                 raise BundleError("Selected components exceed the delivery size limit", 413)
             with ZipFile(output, "w", compression=ZIP_STORED) as result:
+                accumulated = 0
                 for member, info in selected:
                     if cancelled():
                         raise BundleError("Export cancelled", 409)
-                    with archive.open(info) as src, result.open(member.name, "w") as dst:
+                    with archive.open(info) as src, result.open(member.name, "w", force_zip64=member.size >= (1 << 31) - 1) as dst:
                         copied = 0
                         while True:
                             if cancelled():
@@ -147,6 +153,9 @@ def write_selected_zip(
                             if copied > member.size:
                                 raise BundleError("ZIP member size changed during delivery")
                             dst.write(chunk)
+                            accumulated += len(chunk)
+                            if progress:
+                                progress(accumulated, total)
                         if copied != member.size:
                             raise BundleError("ZIP member is incomplete")
     except (BadZipFile, EOFError, UnicodeError, PathSecurityError, struct.error, zlib.error) as exc:

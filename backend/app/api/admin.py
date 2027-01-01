@@ -38,6 +38,9 @@ from app.services.inference import find_exact_duplicates
 from app.services.jobs import enqueue_job
 from app.services.search import sync_asset_fts
 from app.services.zip_exports import ZIP_EXPORT_JOB
+from app.services.discovery_policy import POLICY_REVIEW_JOB
+
+PRIVATE_JOB_TYPES = (ZIP_EXPORT_JOB, POLICY_REVIEW_JOB)
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 jobs_router = APIRouter(prefix="/api/jobs", tags=["jobs"])
@@ -177,7 +180,7 @@ def get_catalog_health(
 
     failed_jobs_stmt = select(func.count(BackgroundJob.id)).where(
         BackgroundJob.status == "failed",
-        BackgroundJob.job_type != ZIP_EXPORT_JOB,
+        BackgroundJob.job_type.not_in(PRIVATE_JOB_TYPES),
         or_(
             BackgroundJob.library_id.is_(None),
             BackgroundJob.library_id.in_(lib_ids or ["__none__"]),
@@ -303,7 +306,7 @@ def get_active_jobs(request: Request, user: User = Depends(require_search), db: 
     libraries = select(Library).where(library_access(Library.id, user.id))
     lib_names = {lib.id: lib.name for lib in db.scalars(libraries)}
     visible = select(BackgroundJob).where(
-        BackgroundJob.job_type != ZIP_EXPORT_JOB,
+        BackgroundJob.job_type.not_in(PRIVATE_JOB_TYPES),
         or_(BackgroundJob.library_id.is_(None), BackgroundJob.library_id.in_(libraries.with_only_columns(Library.id))),
         or_(
             BackgroundJob.asset_id.is_(None),
@@ -745,7 +748,7 @@ def get_dashboard(_admin: User = Depends(require_admin), db: Session = Depends(g
         select(func.count(AssetLink.id)).where(AssetLink.status.in_(["broken", "error"]))
     ) or 0
     failed_jobs = db.scalar(
-        select(func.count(BackgroundJob.id)).where(BackgroundJob.status == "failed", BackgroundJob.job_type != ZIP_EXPORT_JOB)
+        select(func.count(BackgroundJob.id)).where(BackgroundJob.status == "failed", BackgroundJob.job_type.not_in(PRIVATE_JOB_TYPES))
     ) or 0
 
     cat_rows = db.execute(
@@ -884,7 +887,7 @@ def list_jobs(
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    jobs = db.scalars(select(BackgroundJob).where(BackgroundJob.job_type != ZIP_EXPORT_JOB)
+    jobs = db.scalars(select(BackgroundJob).where(BackgroundJob.job_type.not_in(PRIVATE_JOB_TYPES))
                       .order_by(desc(BackgroundJob.created_at)).limit(limit)).all()
     lib_ids = {j.library_id for j in jobs if j.library_id}
     lib_names: dict[str, str] = {}
@@ -900,7 +903,7 @@ def list_jobs(
 @router.post("/jobs/{job_id}/cancel")
 def cancel_job(job_id: str, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     job = db.get(BackgroundJob, job_id)
-    if job is None or job.job_type == ZIP_EXPORT_JOB:
+    if job is None or job.job_type in PRIVATE_JOB_TYPES:
         raise HTTPException(status_code=404, detail="Job not found")
     db.execute(update(BackgroundJob).where(
         BackgroundJob.id == job_id, BackgroundJob.status.in_(("queued", "running")),

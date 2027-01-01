@@ -23,6 +23,12 @@ const SetupWizardPage = lazy(() =>
 const StorageLibrariesPage = lazy(() =>
   import('./pages/StorageLibrariesPage').then((m) => ({ default: m.StorageLibrariesPage }))
 );
+const SupportedFormatsPage = lazy(() =>
+  import('./pages/SupportedFormatsPage').then(m => ({ default: m.SupportedFormatsPage }))
+);
+const SourceReviewPage = lazy(() =>
+  import('./pages/SourceReviewPage').then(m => ({ default: m.SourceReviewPage }))
+);
 
 const RouteLoadingFallback: React.FC = () => (
   <div className="page-container empty-state">Loading…</div>
@@ -38,7 +44,7 @@ const AdminRouteGate: React.FC<{ children: React.ReactNode }> = ({ children }) =
           <Lock size={28} color="var(--accent)" />
           <h1 style={{ fontSize: 20, margin: '12px 0 8px' }}>Administrator Access Required</h1>
           <p style={{ margin: '0 0 18px', color: 'var(--text-secondary)', fontSize: 13.5 }}>
-            No-Login Mode is currently set to read-only visitors. Sign in with an administrator password to manage libraries, jobs, and settings.
+            Sign in with an administrator account to manage libraries, jobs, and settings.
           </p>
           <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
             <button type="button" className="btn btn-primary" onClick={openAdminLogin}>
@@ -117,6 +123,8 @@ const AuthenticatedApp: React.FC = () => {
           <Route path="/assets/:id" element={<AssetDetailPage />} />
           <Route path="/items/:id" element={<AssetDetailPage />} />
           <Route path="/collections" element={<CollectionsPage />} />
+          <Route path="/help/formats" element={<SupportedFormatsPage />} />
+          <Route path="/admin/source-review" element={<AdminRouteGate><SourceReviewPage /></AdminRouteGate>} />
           <Route
             path="/libraries"
             element={

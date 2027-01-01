@@ -80,6 +80,10 @@ _MACOS_PACKAGE_BUNDLES: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
     ".garageband": ("garageband", "audio", "audio", ("garageband",)),
 }
 
+def is_native_package_folder(name: str) -> bool:
+    return os.path.splitext(name)[1].casefold() in _MACOS_PACKAGE_BUNDLES
+
+
 _MOTION_PROJECT_EXTS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     ".aep": ("aep", "motion_project", ("adobe-after-effects",)),
     ".aet": ("aet", "motion_project", ("adobe-after-effects",)),
@@ -89,6 +93,7 @@ _MOTION_PROJECT_EXTS: dict[str, tuple[str, str, tuple[str, ...]]] = {
 }
 
 _MOTION_FOOTAGE_DIRS = frozenset({
+    "(files)",
     "(footage)",
     "footage",
     "media",
@@ -163,11 +168,13 @@ def _collect_local_product_evidence(
     """Read local shortcuts (.url/.webloc) and bounded docs/manifests without any network requests."""
     import json
     from app.services.shortcuts import parse_shortcut_file
+    from app.services.source_evidence import document_references, manifest_source_fields
 
     links: list[Any] = []
     evidence: dict[str, Any] = {}
     description_hint: str | None = None
     publisher_hint: str | None = None
+    source_candidates: list[dict] = []
 
     for entry in files:
         ext = os.path.splitext(entry.name)[1].casefold()
@@ -188,9 +195,10 @@ def _collect_local_product_evidence(
                 continue
             try:
                 data = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(data, dict):
+                source_candidates.extend(manifest_source_fields(data, name_low))
                 if isinstance(data.get("product_id") or data.get("id"), str):
                     evidence["local_product_id"] = str(data.get("product_id") or data.get("id"))[:120]
                 if isinstance(data.get("publisher") or data.get("author"), str):
@@ -214,6 +222,7 @@ def _collect_local_product_evidence(
         elif name_low in ("readme.md", "readme.txt"):
             text = _read_bounded_text(path, max_bytes=8192)
             if text:
+                source_candidates.extend(document_references(text))
                 lines = [ln.strip().lstrip("#").strip() for ln in text.splitlines() if ln.strip()]
                 snippet = " ".join(lines[:4])[:600]
                 if snippet:
@@ -223,10 +232,15 @@ def _collect_local_product_evidence(
         elif name_low in ("license.txt", "license.md", "license"):
             text = _read_bounded_text(path, max_bytes=4096)
             if text:
+                source_candidates.extend(document_references(text))
                 first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
                 if first_line:
                     evidence["license_excerpt"] = first_line[:240]
 
+    if source_candidates:
+        evidence["source_candidates"] = sorted(source_candidates, key=lambda row: (
+            row["evidence"] != "structured_manifest", row["provider"], row["product_id"], row.get("edition", ""),
+        ))[:15]
     return links, evidence, description_hint, publisher_hint
 
 
@@ -579,11 +593,20 @@ def match_platform_bundle(
     )
     if motion_lead is not None and (dir_names_lower & _MOTION_FOOTAGE_DIRS):
         pkg_fmt, pkg_kind, pkg_apps = motion_lead
+        previews = _collect_local_previews(directory, root, max_depth=2, cfg=config)
+        named_gifs = [
+            entry for entry in files if entry.name.casefold().endswith(".gif")
+            and re.search(r"(?:^|[ ._-])(?:demo|preview|showcase)\.gif$", entry.name, re.IGNORECASE)
+        ]
+        if named_gifs and not any(preview.media_type == "image" for preview in previews):
+            poster = min(named_gifs, key=lambda entry: (entry.name.casefold(), entry.name))
+            previews.insert(0, DiscoveredPreview("image", Path(poster.path).relative_to(root).as_posix(), is_primary=True))
         return _build_platform_bundle(
             root, directory, relative,
             pkg_format=pkg_fmt, kind=pkg_kind, category_slug="motion-video",
             applications=pkg_apps, reason="motion_project_bundle", config=config,
             platform_meta={"ecosystem": "motion", "project_format": pkg_fmt},
+            previews_override=previews,
             files=files,
         )
 

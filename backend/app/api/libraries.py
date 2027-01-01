@@ -14,31 +14,34 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
     get_client_ip, require_admin, require_operation, require_search, request_token, serialize_library, token_allows,
 )
-from app.core.path_guard import PathSecurityError, check_library_accessibility
+from app.core.path_guard import PathSecurityError, check_library_accessibility, detect_windows_unc
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
 from app.models.job import BackgroundJob
 from app.models.library import Library, LibraryRelocationLog
-from app.models.user import User
+from app.models.user import AuditLog, User
 from app.services.automatic_discovery import AutomaticDiscoveryHandler, AutomaticOptions
 from app.services.catalog import deduplicated_storage_bytes
 from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.discovery import describe_discovery
 from app.services.discovery_policy import (
     DiscoveryPolicyError, apply_policy, issue_confirmation, normalized_discovery_config, review_policy,
+    POLICY_REVIEW_JOB, review_job_revision,
 )
 from app.services.handler_contracts import DiscoveryRequest
 from app.services.handlers import library_reader, observe_library
 from app.services.indexer import apply_library_relocation, preview_library_relocation
 from app.services.jobs import enqueue_job
+from app.services import folder_browse, library_scope
 from app.services.photography import PhotographyHandler
+from app.services.scan_scope import scoped_scan, validate_folder_rules
 from app.services.schema import CatalogLockHeld, CatalogSchemaError, catalog_path, library_scan_lock
 
 router = APIRouter(prefix="/api/libraries", tags=["libraries"])
@@ -52,9 +55,10 @@ class LibraryCreateRequest(BaseModel):
     access_mode: str = Field(default="read_only", pattern="^(read_only)$")
     enabled: bool = True
     scan_schedule_cron: str | None = None
-    scan_concurrency: int = Field(default=4, ge=1, le=16)
+    scan_concurrency: int = Field(default=2, ge=1, le=16)
     discovery_config: dict[str, Any] = Field(default_factory=dict)
     auto_scan: bool = False
+    confirmation: str | None = Field(default=None, max_length=80)
 
 
 class LibraryUpdateRequest(BaseModel):
@@ -86,6 +90,7 @@ class ApplyAutomaticPolicyRequest(AutomaticPolicyRequest):
 
 
 class ScanRequest(BaseModel):
+    subtree: str | None = Field(default=None, max_length=1024)
     force: bool = False
     compute_dir_sizes: bool | None = None
     allow_empty_root: bool = False
@@ -162,8 +167,13 @@ def _default_browse_roots() -> list[dict[str, str]]:
 
 @router.get("/browse")
 def browse_folders(
+    request: Request,
+    cursor: str | None = Query(default=None, max_length=80),
+    within: str | None = Query(default=None, max_length=4096),
+    page_size: int = Query(default=250, ge=1, le=250),
     path: str | None = Query(default=None),
     _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
 ):
     """Strictly read-only directory browser for picking library folders (lists only non-symlink subfolders)."""
     raw = (path or "").strip()
@@ -178,6 +188,25 @@ def browse_folders(
         }
 
     target = Path(raw)
+    managed = []
+    if within:
+        try:
+            reader = library_reader("", within)
+            relative = target.relative_to(Path(within)).as_posix()
+            base = library_scope.identify(within, None)
+            for row in library_scope.topology(db, _admin.id):
+                owner = library_scope.identify(row.root, row.unc)
+                children = {r for parent in base.paths for child in owner.paths
+                            if (r := library_scope.relative(child, parent, os.name != "nt"))}
+                if not row.visible and children:
+                    raise HTTPException(status_code=403, detail="Location has a reserved subtree.")
+                for child in children:
+                    if library_scope.relative(Path(relative), Path(child), os.name != "nt") is not None:
+                        raise HTTPException(status_code=403, detail="This folder is managed by another connection.")
+                    managed.append(child)
+            target = reader.resolve_path(relative)
+        except (OSError, ValueError, CatalogSchemaError) as exc:
+            raise HTTPException(status_code=422, detail="Choose a folder within the selected location.") from exc
     try:
         if not target.exists():
             raise HTTPException(status_code=404, detail="Folder not found")
@@ -186,39 +215,18 @@ def browse_folders(
     except OSError as exc:
         raise HTTPException(status_code=400, detail=f"Unable to open folder: {exc}") from exc
 
-    max_entries = 250
-    subdirs: list[dict[str, str]] = []
-    truncated = False
+    token = request_token(request)
+    principal = f"{_admin.id}:{token.id if token else 'session'}"
+    if not target.is_absolute():
+        raise HTTPException(status_code=422, detail="Choose an absolute folder.")
     try:
-        with os.scandir(str(target)) as it:
-            for entry in it:
-                try:
-                    if entry.is_symlink():
-                        continue
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
-                    subdirs.append({"name": entry.name, "path": entry.path})
-                except OSError:
-                    continue
+        return {**folder_browse.list_page(target, principal, cursor, page_size), "managed": sorted(set(managed))}
+    except folder_browse.ListingChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=f"Permission denied opening folder: {exc}") from exc
+        raise HTTPException(status_code=403, detail="Access to this folder is denied.") from exc
     except OSError as exc:
-        raise HTTPException(status_code=400, detail=f"Unable to read folder: {exc}") from exc
-
-    subdirs.sort(key=lambda item: item["name"].casefold())
-    if len(subdirs) > max_entries:
-        subdirs = subdirs[:max_entries]
-        truncated = True
-
-    resolved_str = str(target)
-    parent = target.parent
-    parent_path = "" if parent == target else str(parent)
-    return {
-        "current_path": resolved_str,
-        "parent_path": parent_path,
-        "entries": subdirs,
-        "truncated": truncated,
-    }
+        raise HTTPException(status_code=400, detail="Unable to read the folder.") from exc
 
 
 def _visible_library(db: Session, library: Library, user: User, request: Request):
@@ -243,12 +251,79 @@ def _visible_library(db: Session, library: Library, user: User, request: Request
         ).all()
         data.update(asset_count=len(rows), total_size_bytes=deduplicated_storage_bytes(rows))
     expose = (
-        request_token(request) is None and token_allows(request, Operation.DOWNLOAD)
+        user.role == "admin" and request_token(request) is None and token_allows(request, Operation.DOWNLOAD)
         and db.scalar(select(library_access(library.id, user.id, Operation.DOWNLOAD)))
     )
     if not expose:
         data.update(root_path=None, unc_path=None, last_error=None, discovery_config={})
     return data
+
+
+def _conflict(code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=409, detail={"code": code, "message": message, "review": "/api/libraries/plan"})
+
+
+def _lock_scope(db: Session, actor: str, state: tuple) -> None:
+    try:
+        library_scope.lock_topology(db, actor, state)
+    except library_scope.ScopeChanged as exc:
+        raise _conflict("stale_plan", "Connections changed. Review the location again.") from exc
+
+
+def _connection_plan(body: LibraryCreateRequest, request: Request, admin: User, db: Session):
+    kind, source = body.library_type.strip(), body.root_path.strip()
+    config = _validated_discovery_config(kind, body.discovery_config)
+    if not Path(source).is_absolute() or "\x00" in source or ".." in Path(source).parts:
+        raise HTTPException(status_code=422, detail="Choose an absolute source folder without traversal.")
+    _validate_source_root(source)
+    try:
+        if not Path(source).is_dir():
+            raise ValueError
+        # Test read access without enumerating a possibly large directory.
+        with os.scandir(source):
+            pass
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Choose an accessible source folder.") from exc
+    state, report, identities = library_scope.scope_review(db, admin.id, source, body.unc_path, kind, config)
+    if report["can_apply"]:
+        identities.extend(_validate_folder_rules(source, report["effective_discovery_config"]))
+    token = request_token(request)
+    binding = {"principal": (admin.id, token.id if token else None),
+               "candidate": body.model_dump(exclude={"confirmation"}), "topology": state,
+               "identities": identities, "review": report}
+    return state, report, binding
+
+
+@router.post("/plan")
+def plan_library(body: LibraryCreateRequest, request: Request, admin: User = Depends(require_admin),
+                 db: Session = Depends(get_db)):
+    _, report, binding = _connection_plan(body, request, admin, db)
+    scan_binding = {**binding, "candidate": {**binding["candidate"], "auto_scan": True}}
+    return {**report, "confirmation": library_scope.confirmation(binding) if report["can_apply"] else None,
+            "scan_confirmation": library_scope.confirmation(scan_binding) if report["can_apply"] else None}
+
+
+def _existing_scope(db: Session, lib: Library, actor: str, source: str, unc: str | None, kind: str, config: dict):
+    if not db.scalar(select(library_access(lib.id, actor))):
+        raise HTTPException(status_code=404, detail="Connection not available")
+    state, report, _ = library_scope.scope_review(db, actor, source, unc, kind, config, lib.id)
+    if report["conflicts"]:
+        conflict = report["conflicts"][0]
+        raise _conflict(conflict["code"], conflict["message"])
+    if kind == "automatic":
+        options = AutomaticOptions.from_config(config)
+        explicit = AutomaticOptions(exclude_paths=options.exclude_paths, allow_software=False, hint="automatic",
+                                    subtree_hints=(), case_sensitive=options.case_sensitive)
+        if any(not explicit.excludes(item["relative_path"]) for item in report["managed_exclusions"]):
+            raise _conflict("managed_child", "Keep the exclusion for each folder managed by another connection.")
+    return state, report
+
+
+def _validate_folder_rules(source: str, config: dict, db: Session | None = None, library_id: str | None = None) -> list:
+    try:
+        return validate_folder_rules(source, config, db, library_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/{library_id}")
@@ -288,19 +363,26 @@ def create_library(
     db: Session = Depends(get_db),
 ):
     kind = body.library_type.strip()
-    config = _validated_discovery_config(kind, body.discovery_config)
-    _validate_source_root(body.root_path, body.unc_path)
-    access = check_library_accessibility(body.root_path)
+    state, report, binding = _connection_plan(body, request, admin, db)
+    if body.confirmation and not library_scope.confirmed(body.confirmation, binding):
+        raise _conflict("stale_plan", "The connection review changed or expired. Review the location again.")
+    if report["conflicts"]:
+        conflict = report["conflicts"][0]
+        raise _conflict(conflict["code"], conflict["message"])
+    if report["managed_exclusions"] and not body.confirmation:
+        raise _conflict("review_required", "Review the managed folders before saving.")
+    config = report["effective_discovery_config"]
+    unc = detect_windows_unc(body.root_path.strip())
+    _lock_scope(db, admin.id, state)
     lib = Library(
         name=body.name.strip(),
         library_type=kind,
         root_path=body.root_path.strip(),
-        unc_path=(body.unc_path or "").strip() or access.resolved_unc,
+        unc_path=(body.unc_path or "").strip() or unc,
         access_mode="read_only",
         enabled=body.enabled,
-        health_status=access.status,
+        health_status="online",
         last_health_check_at=datetime.now(timezone.utc),
-        last_error=access.error,
         scan_schedule_cron=(body.scan_schedule_cron or "").strip() or None,
         scan_concurrency=body.scan_concurrency,
         discovery_config_json=json.dumps(config),
@@ -314,7 +396,8 @@ def create_library(
         "library",
         lib.id,
         user=admin,
-        details={"name": lib.name, "root_path": lib.root_path},
+        details={"managed_exclusions": {m["relative_path"]: m["library_id"] for m in report["managed_exclusions"]},
+                 "exclusion_count": len(config.get("exclude_paths", []))},
         ip_address=get_client_ip(request),
     )
     payload = serialize_library(lib)
@@ -349,12 +432,18 @@ def update_library(
         candidate = _validated_discovery_config(kind, body.discovery_config)
         if AutomaticOptions.from_config(existing) != AutomaticOptions.from_config(candidate):
             raise HTTPException(status_code=409, detail="Changing Automatic exclusions requires a policy preview.")
+    if body.enabled or body.unc_path is not None or body.discovery_config is not None or kind != lib.library_type:
+        proposed_unc = lib.unc_path if body.unc_path is None else body.unc_path
+        config = body.discovery_config if body.discovery_config is not None else json.loads(lib.discovery_config_json)
+        if body.unc_path is not None:
+            _validate_source_root(lib.root_path)
+        state, _ = _existing_scope(db, lib, admin.id, lib.root_path, proposed_unc, kind, config)
+        _lock_scope(db, admin.id, state)
     if body.name is not None:
         lib.name = body.name.strip()
     if body.library_type is not None:
         lib.library_type = kind
     if body.unc_path is not None:
-        _validate_source_root(lib.root_path, body.unc_path)
         lib.unc_path = body.unc_path.strip() or None
     if body.enabled is not None:
         lib.enabled = body.enabled
@@ -547,7 +636,8 @@ def test_library_connection(
         raise HTTPException(status_code=404, detail="Library not found")
     cfg = json.loads(lib.discovery_config_json or "{}")
     sentinel = cfg.get("mount_sentinel") if isinstance(cfg, dict) else None
-    res = check_library_accessibility(lib.root_path, mount_sentinel=sentinel if isinstance(sentinel, str) else None)
+    res = check_library_accessibility(lib.root_path, mount_sentinel=sentinel if isinstance(sentinel, str) else None,
+                                      count_entries=cfg.get("selection_mode") != "selected")
     lib.health_status = res.status
     lib.last_health_check_at = datetime.now(timezone.utc)
     lib.last_error = res.error
@@ -624,6 +714,8 @@ def _review_subject(
     lib = db.get(Library, library_id)
     if lib is None:
         raise HTTPException(status_code=404, detail="Connection not available")
+    if not db.scalar(select(library_access(lib.id, admin.id))):
+        raise HTTPException(status_code=404, detail="Connection not available")
     token = request_token(request)
     return lib, f"{admin.id}:{token.id if token else 'session'}"
 
@@ -635,11 +727,88 @@ def preview_discovery_policy(
 ):
     lib, principal = _review_subject(db, library_id, admin, request)
     config = _validated_discovery_config("automatic", body.discovery_config)
+    state, scope = _existing_scope(db, lib, admin.id, lib.root_path, lib.unc_path, "automatic", config)
+    _validate_folder_rules(lib.root_path, config, db, lib.id)
     try:
-        review = review_policy(db, lib, admin.id, config)
+        review = review_policy(db, lib, admin.id, config, ownership=state)
     except DiscoveryPolicyError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
-    return {**review.report, "confirmation": issue_confirmation(review, principal)}
+    return {**review.report, "obsolete_managed_exclusions": _obsolete_managed(db, lib, scope),
+            "confirmation": issue_confirmation(review, principal)}
+
+
+def _obsolete_managed(db: Session, lib: Library, scope: dict):
+    creation = db.scalar(select(AuditLog.details_json).where(
+        AuditLog.action == "library_create", AuditLog.resource_id == lib.id,
+    ).limit(1))
+    original = json.loads(creation or "{}").get("managed_exclusions", {})
+    active = {m["relative_path"]: m["library_id"] for m in scope["managed_exclusions"]}
+    saved = AutomaticOptions.from_config(json.loads(lib.discovery_config_json or "{}"))
+    return [path for path, owner in original.items() if active.get(path) != owner and saved.excludes(path)]
+
+
+@router.get("/{library_id}/discovery-policy/history")
+def policy_history(library_id: str, request: Request, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    _review_subject(db, library_id, admin, request)
+    rows = db.execute(text(
+        "SELECT id, library_type, config_json, changed_at FROM library_scope_history "
+        "WHERE library_id = :lib ORDER BY id DESC LIMIT 50"
+    ), {"lib": library_id})
+    return [{"id": row.id, "mode": row.library_type, "discovery_config": json.loads(row.config_json),
+             "changed_at": row.changed_at} for row in rows]
+
+
+@router.post("/{library_id}/discovery-policy/estimate")
+def estimate_policy(library_id: str, body: AutomaticPolicyRequest, request: Request,
+                    admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Count cached, viewer-visible rows inside a proposed selector, without source I/O."""
+    lib, _ = _review_subject(db, library_id, admin, request)
+    config = _validated_discovery_config("automatic", body.discovery_config)
+    if config.get("scope_version") != 2:
+        raise HTTPException(status_code=422, detail="Choose a versioned folder selector.")
+    eligible = func.depot_scope_visible(json.dumps(config), Asset.relative_path) == 1
+    count = db.scalar(select(func.count(Asset.id)).where(
+        Asset.library_id == lib.id, asset_access(admin.id), eligible,
+    )) if lib.last_scan_at else None
+    return {"catalog_items": count, "as_of": lib.last_scan_at, "raw_files": None, "bytes": None}
+
+
+@router.post("/{library_id}/discovery-policy/reviews", status_code=202)
+def queue_policy_review(library_id: str, body: AutomaticPolicyRequest, request: Request,
+                        admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    lib, _ = _review_subject(db, library_id, admin, request)
+    config = _validated_discovery_config("automatic", body.discovery_config)
+    state, scope = _existing_scope(db, lib, admin.id, lib.root_path, lib.unc_path, "automatic", config)
+    _validate_folder_rules(lib.root_path, config, db, lib.id)
+    token = request_token(request)
+    job = enqueue_job(db, POLICY_REVIEW_JOB, library_id=lib.id, created_by=admin.id, payload={
+        "config": config, "token_id": token.id if token else None, "obsolete": _obsolete_managed(db, lib, scope),
+        "revision": review_job_revision(db, lib.id, admin.id, state),
+    })
+    return {"id": job.id, "status": job.status}
+
+
+@router.api_route("/{library_id}/discovery-policy/reviews/{job_id}", methods=["GET", "DELETE"])
+def policy_review_status(library_id: str, job_id: str, request: Request,
+                         admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    lib, _ = _review_subject(db, library_id, admin, request)
+    job = db.get(BackgroundJob, job_id)
+    if not job or job.job_type != POLICY_REVIEW_JOB or job.library_id != lib.id or job.created_by != admin.id:
+        raise HTTPException(status_code=404, detail="Review unavailable.")
+    payload = json.loads(job.payload_json)
+    token = request_token(request)
+    if payload["token_id"] != (token.id if token else None):
+        raise HTTPException(status_code=404, detail="Review unavailable.")
+    if request.method == "DELETE":
+        db.execute(update(BackgroundJob).where(BackgroundJob.id == job.id,
+                   BackgroundJob.status.in_(("queued", "running"))).values(
+                       status="cancelled", stage="Cancelled", finished_at=datetime.now(timezone.utc)))
+        db.commit()
+    elif payload["revision"] != review_job_revision(db, lib.id, admin.id, library_scope.topology(db, admin.id)):
+        raise HTTPException(status_code=409, detail="Connections or permissions changed. Review the policy again.")
+    return {"status": job.status, "stage": job.stage, "entries": job.progress_current,
+            "report": json.loads(job.result_json) if job.status == "completed" else None,
+            "error": "Review failed. Check access and retry." if job.status == "failed" else None}
 
 
 @router.post("/{library_id}/discovery-policy/apply", dependencies=[Depends(_guard_source_change)])
@@ -649,8 +818,10 @@ def confirm_discovery_policy(
 ):
     lib, principal = _review_subject(db, library_id, admin, request)
     config = _validated_discovery_config("automatic", body.discovery_config)
+    state, _ = _existing_scope(db, lib, admin.id, lib.root_path, lib.unc_path, "automatic", config)
+    _validate_folder_rules(lib.root_path, config, db, lib.id)
     try:
-        review = review_policy(db, lib, admin.id, config)
+        review = review_policy(db, lib, admin.id, config, ownership=state)
         apply_policy(db, lib, admin.id, principal, review, body.confirmation)
     except DiscoveryPolicyError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -687,6 +858,17 @@ def trigger_scan(
     lib = db.get(Library, library_id)
     if lib is None:
         raise HTTPException(status_code=404, detail="Library not found")
+    selection = {}
+    if body.subtree is not None:
+        if not db.scalar(select(library_access(lib.id, admin.id, Operation.ADMIN))):
+            raise HTTPException(status_code=404, detail="Connection unavailable")
+        try:
+            folder, stamp = scoped_scan(db, lib, body.subtree)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        selection = {"subtree": folder, "scope_stamp": stamp}
+    db.rollback()
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
     existing = db.scalar(
         select(BackgroundJob)
         .where(
@@ -697,12 +879,16 @@ def trigger_scan(
         .limit(1)
     )
     if existing is not None:
+        running = json.loads(existing.payload_json or "{}")
+        if running.get("subtree") != selection.get("subtree") or running.get("scope_stamp") != selection.get("scope_stamp"):
+            raise HTTPException(status_code=409, detail="A different scan scope is already queued for this connection.")
         return {"job_id": existing.id, "status": existing.status, "already_running": True}
     job = enqueue_job(
         db,
         "scan_library",
         library_id=lib.id,
         payload={
+            **selection,
             "force": body.force,
             "compute_dir_sizes": bool(body.compute_dir_sizes) if body.compute_dir_sizes is not None else False,
             "allow_empty_root": body.allow_empty_root,
@@ -772,7 +958,12 @@ def relocate_preview(
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    _validate_source_root(body.new_root_path, body.new_unc_path)
+    _validate_source_root(body.new_root_path)
+    lib = db.get(Library, library_id)
+    if lib is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    _existing_scope(db, lib, _admin.id, body.new_root_path, body.new_unc_path, lib.library_type,
+                    json.loads(lib.discovery_config_json))
     try:
         return preview_library_relocation(db, library_id, body.new_root_path)
     except ValueError as exc:
@@ -787,7 +978,10 @@ def relocate_apply(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    _validate_source_root(body.new_root_path, body.new_unc_path)
+    _validate_source_root(body.new_root_path)
+    lib = db.get(Library, library_id)
+    state, _ = _existing_scope(db, lib, admin.id, body.new_root_path, body.new_unc_path, lib.library_type,
+                            json.loads(lib.discovery_config_json))
     try:
         result = apply_library_relocation(
             db,
@@ -795,6 +989,7 @@ def relocate_apply(
             new_root_path=body.new_root_path,
             new_unc_path=body.new_unc_path,
             performed_by=admin.id,
+            before_write=lambda: _lock_scope(db, admin.id, state),
         )
         log_audit(
             db,

@@ -270,6 +270,38 @@ def test_phase6_mcp_stdio_wire_pagination_budgets_parity_and_product_matrix(live
         tools_resp, _ = mcp.request_raw("tools/list", {})
         ctx_tool = next(t for t in tools_resp["result"]["tools"] if t["name"] == "search_asset_context")
         assert "result_mode" in ctx_tool["inputSchema"]["properties"]
+        from app.models.library_sets import LibrarySet, LibrarySetMember
+        from app.models.user import User
+
+        with factory() as db:
+            actor_id = db.scalar(select(User.id).where(User.username == "mcp_artist"))
+            db.add(LibrarySet(id="wire-set", owner_id=actor_id, name="Wire Catalog",
+                              request_id="wire-request", request_digest="fixture"))
+            db.flush()
+            db.add(LibrarySetMember(set_id="wire-set", library_id=lib_stock_id, position=0))
+            asset_id = db.scalar(select(Asset.id).where(Asset.library_id == lib_nine_id,
+                                                        Asset.original_name == "Chair.blend"))
+            db.commit()
+        set_list, _ = mcp.call_tool("list_library_sets")
+        assert [row["id"] for row in set_list["items"]] == ["wire-set"]
+        assert [row["library_id"] for row in set_list["items"][0]["members"]] == [lib_stock_id]
+        scoped, _ = mcp.call_tool("search_assets", {"library_set_id": "wire-set", "limit": 1})
+        assert scoped["total"] == 200 and len(scoped["assets"]) == 1
+        preview, _ = mcp.call_tool("preview_item_delivery", {"item_id": asset_id, "scope": "direct_file"})
+        assert preview["item_id"] == asset_id and preview["eligible"], preview
+        assert preview["entries"][0]["occurrence_id"] == asset_id
+        request = preview["request"]
+        assert request["method"] == "POST" and request["url"] == f"{base_url}/api/items/{asset_id}/deliver"
+        delivered = httpx.post(request["url"], json=request["body"],
+                               headers={"Authorization": f"Bearer {info['full_tok']}"})
+        assert delivered.status_code == 200, delivered.text
+        assert delivered.content.startswith(b"BLENDER-v305") and len(delivered.content) == preview["source_bytes_total"]
+        denied = _StdioMcpClient(base_url=base_url, token=info["search_only_tok"], mode="http")
+        try:
+            refusal, _ = denied.call_tool("preview_item_delivery", {"item_id": asset_id, "scope": "direct_file"})
+            assert ("error" in refusal or not refusal["eligible"]) and "request" not in refusal
+        finally:
+            denied.close()
 
         # 1. Traverse all 200 stock records at 24/page (including page 6!) with zero duplicates or skips
         seen_ids: list[str] = []

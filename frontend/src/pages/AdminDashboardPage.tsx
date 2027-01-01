@@ -14,8 +14,10 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { AccessMode, accessModes, getAccessMode } from '../accessModes';
 import { api, formatBytes, formatFormatLabel, formatJobType, formatRelativeTime } from '../api';
 import { useAuth } from '../AuthContext';
+import { AccessModePicker } from '../components/AccessModePicker';
 import { ConfirmDialog, PasswordResetModal, RenameModal } from '../components/Modal';
 import { PhotoReviewQueue } from '../components/PhotoReviewQueue';
 import { AiHostsPanel } from '../components/AiHostsPanel';
@@ -36,7 +38,13 @@ const VALID_ADMIN_TABS: AdminTab[] = ['overview', 'jobs', 'issues', 'taxonomy', 
 const PORT_PRESETS = [8000, 8080, 8888, 3000];
 
 export const AdminDashboardPage: React.FC = () => {
-  const { user, authRequired, noLoginRole, allowSelfRegistration, refreshAuthConfig, refreshUser, notify } = useAuth();
+  const {
+    user, authRequired, noLoginRole, allowSelfRegistration, allowGuestCollectionEditing,
+    refreshAuthConfig, refreshUser, notify,
+  } = useAuth();
+  const activeAccessMode = getAccessMode(authRequired, noLoginRole, allowGuestCollectionEditing);
+  const [accessModeDraft, setAccessModeDraft] = useState<AccessMode | null>(null);
+  const [savingAccessMode, setSavingAccessMode] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const [tab, setTab] = useState<AdminTab>(() => {
     const t = searchParams.get('tab') as AdminTab | null;
@@ -481,39 +489,22 @@ export const AdminDashboardPage: React.FC = () => {
     }
   };
 
-  const toggleRequireLogin = async (nextRequired: boolean) => {
+  const saveAccessMode = async () => {
+    if (!accessModeDraft) return;
+    const mode = accessModes[accessModeDraft];
+    setSavingAccessMode(true);
     try {
       await api('/api/auth/access-settings', {
         method: 'PATCH',
-        body: JSON.stringify({ auth_required: nextRequired }),
+        body: JSON.stringify(mode.settings),
       });
-      await refreshAuthConfig();
       await refreshUser();
-      notify(
-        nextRequired ? 'Login is now required' : 'No-Login Mode enabled',
-        nextRequired ? 'success' : 'info'
-      );
+      setAccessModeDraft(null);
+      notify(`${mode.label} enabled`, 'success');
     } catch (err: any) {
-      notify(err.message || 'Failed updating access setting', 'error');
-    }
-  };
-
-  const setNoLoginRoleSetting = async (nextRole: 'user' | 'admin') => {
-    try {
-      await api('/api/auth/access-settings', {
-        method: 'PATCH',
-        body: JSON.stringify({ no_login_role: nextRole }),
-      });
-      await refreshAuthConfig();
-      await refreshUser();
-      notify(
-        nextRole === 'user'
-          ? 'Visitors are now read-only; Admin stays unlocked in this browser session'
-          : 'Open Admin enabled for solo/single-user No-Login Mode',
-        nextRole === 'user' ? 'success' : 'info'
-      );
-    } catch (err: any) {
-      notify(err.message || 'Failed updating visitor access level', 'error');
+      notify(err.message || 'Failed updating access mode', 'error');
+    } finally {
+      setSavingAccessMode(false);
     }
   };
 
@@ -529,6 +520,7 @@ export const AdminDashboardPage: React.FC = () => {
           <p className="page-subtitle">Catalog health, background indexing jobs, cache limits, and security audit logs.</p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <Link to="/admin/source-review" className="btn btn-sm">Enrichment Center</Link>
           <a href="/api/admin/export?fmt=json" className="btn btn-sm">
             <Download size={13} /> Export JSON
           </a>
@@ -1377,108 +1369,26 @@ export const AdminDashboardPage: React.FC = () => {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <h2 style={{ margin: 0, fontSize: 16 }}>Access &amp; Sign-In Policy</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
-              <div
-                style={{
-                  padding: '14px 16px',
-                  background: 'var(--bg-input)',
-                  border: `1px solid ${authRequired ? 'var(--border-default)' : 'rgba(245, 158, 11, 0.45)'}`,
-                  borderRadius: 'var(--radius-sm)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 14,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ flex: '1 1 180px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
-                    <span style={{ fontWeight: 600, fontSize: 13.5 }}>Require Login</span>
-                    <span className={`badge ${authRequired ? 'badge-success' : 'badge-accent'}`}>
-                      {authRequired ? 'Required' : 'No-Login Mode'}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                    {authRequired
-                      ? 'Users must sign in with an account or Bearer token to browse or download.'
-                      : 'Depot opens straight into the Library for everyone on this network.'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${authRequired ? '' : 'btn-primary'}`}
-                  onClick={() => {
-                    if (authRequired) {
-                      if (noLoginRole === 'admin') {
-                        setConfirmState({
-                          title: 'Enable Open Admin No-Login Mode?',
-                          message:
-                            'No-Login Visitor Access is currently set to Open Admin. Anyone who can reach Depot will have full Administrator access without signing in.',
-                          confirmLabel: 'Enable No-Login Mode',
-                          danger: true,
-                          onConfirm: () => toggleRequireLogin(false),
-                        });
-                      } else {
-                        toggleRequireLogin(false);
-                      }
-                    } else {
-                      toggleRequireLogin(true);
-                    }
-                  }}
-                >
-                  {authRequired ? 'Switch to No-Login' : 'Require Login'}
-                </button>
-              </div>
-
-              <div
-                style={{
-                  padding: '14px 16px',
-                  background: 'var(--bg-input)',
-                  border: `1px solid ${!authRequired && noLoginRole === 'admin' ? 'rgba(245, 158, 11, 0.45)' : 'var(--border-default)'}`,
-                  borderRadius: 'var(--radius-sm)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 14,
-                  flexWrap: 'wrap',
-                  opacity: authRequired ? 0.72 : 1,
-                }}
-              >
-                <div style={{ flex: '1 1 180px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
-                    <span style={{ fontWeight: 600, fontSize: 13.5 }}>No-Login Visitor Access</span>
-                    <span className={`badge ${noLoginRole === 'admin' ? 'badge-accent' : 'badge-cyan'}`}>
-                      {noLoginRole === 'admin' ? 'Open Admin (Solo)' : 'Read-Only Visitors'}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                    {noLoginRole === 'user'
-                      ? 'Visitors can browse and download only. Editing, collections, and backend options stay hidden behind the Admin password.'
-                      : 'Solo convenience mode: anyone on the network opens straight into full Admin without signing in.'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${noLoginRole === 'admin' ? 'btn-primary' : ''}`}
-                  onClick={() => {
-                    if (noLoginRole === 'user') {
-                      setConfirmState({
-                        title: 'Switch to Open Admin?',
-                        message:
-                          'In Open Admin mode, every visitor who reaches Depot in No-Login Mode gets full Administrator privileges (including Storage, Settings, and User Management) without entering a password. Only use this for a solo single-user setup.',
-                        confirmLabel: 'Enable Open Admin',
-                        danger: true,
-                        onConfirm: () => setNoLoginRoleSetting('admin'),
-                      });
-                    } else {
-                      setNoLoginRoleSetting('user');
-                    }
-                  }}
-                >
-                  {noLoginRole === 'admin' ? 'Lock Behind Admin Pass' : 'Switch to Open Admin'}
-                </button>
-              </div>
-
+            {activeAccessMode === null && (
+              <p style={{ margin: 0, color: 'var(--accent)', fontSize: 13 }}>
+                Legacy Open Admin is active. Anyone who can reach Depot has administrator access. Select an access mode to replace it.
+              </p>
+            )}
+            <AccessModePicker
+              value={accessModeDraft ?? activeAccessMode}
+              onChange={setAccessModeDraft}
+              disabled={savingAccessMode}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ alignSelf: 'flex-start' }}
+              disabled={savingAccessMode || !accessModeDraft || accessModeDraft === activeAccessMode}
+              onClick={saveAccessMode}
+            >
+              {savingAccessMode ? 'Saving…' : 'Apply Access Mode'}
+            </button>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))', gap: 14 }}>
               <div
                 style={{
                   padding: '14px 16px',

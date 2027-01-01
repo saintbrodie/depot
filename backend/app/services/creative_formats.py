@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import re
-from dataclasses import dataclass
+import time
+import zlib
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Callable
+from xml.parsers import expat
+
+from app.services.workflow_formats import WORKFLOW_REVISION, inspect_workflow
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,11 +26,24 @@ class Classification:
     applications: tuple[str, ...]
     evidence: str
     confidence: str
+    container: str | None = None
+    adapter_id: str | None = None
+    revision: str = "1"
+    details: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationProbe:
+    adapter_id: str
+    revision: str
+    extensions: frozenset[str]
+    containers: frozenset[str]
+    inspect: Callable[[str, str | None, bytes, bool, float], Classification | None]
 
 
 # Application names describe typical consumers, with the evidence kept alongside them.
 _FAMILIES = (
-    ("image", "jpg jpeg png webp bmp tif tiff heic heif avif", ()),
+    ("image", "jpg jpeg png gif webp bmp tif tiff heic heif avif", ()),
     ("camera_original", "cr2 cr3 nef arw dng raf orf rw2", ()),
     ("sidecar", "xmp", ("adobe-lightroom", "adobe-photoshop")),
     ("archive", "zip 7z rar tar gz tgz tar.gz", ()),
@@ -40,6 +57,7 @@ _FAMILIES = (
     ("model", "max", ("3dsmax",)),
     ("model", "hip hipnc", ("houdini",)),
     ("model", "fbx obj mtl gltf glb usd usda usdc usdz abc stl", ("blender", "maya")),
+    ("vector", "dxf", ()),
     ("video", "mov mp4 mxf mkv avi webm", ()),
     ("audio", "wav aif aiff flac mp3 ogg m4a", ()),
     ("texture", "exr hdr tga dds", ()),
@@ -54,6 +72,7 @@ _FAMILIES = (
     ("material_project", "spp", ("substance-3d-painter",)),
     ("video_project", "drp dra drt drfx", ("davinci-resolve",)),
     ("motion_project", "comp setting", ("davinci-resolve", "fusion")),
+    ("preset", "drx", ("davinci-resolve",)),
     ("font", "otf ttf ttc woff woff2 eot", ()),
     ("lut", "cube 3dl look", ()),
     ("preset", "ffx", ("adobe-after-effects",)),
@@ -72,32 +91,13 @@ _FORMATS = {
     for kind, extensions, applications in _FAMILIES
     for extension in extensions.split()
 }
+_PDF_MAGIC = b"%PDF-"
+_GZIP_MAGIC = b"\x1f\x8b"
 
 
 def file_extension(filename: str) -> str:
     lower = filename.casefold()
     return "tar.gz" if lower.endswith(".tar.gz") else PurePosixPath(lower).suffix.removeprefix(".")
-
-
-def _workflow_json(sample: bytes) -> bool:
-    try:
-        value = json.loads(sample)
-    except (ValueError, UnicodeError, RecursionError):
-        return False
-    if not isinstance(value, dict) or not value:
-        return False
-    nodes = value.get("nodes")
-    if isinstance(nodes, list) and nodes and isinstance(value.get("links"), list):
-        return all(
-            isinstance(node, dict) and isinstance(node.get("id"), (int, str))
-            and isinstance(node.get("type"), str) and bool(node["type"])
-            for node in nodes
-        )
-    return all(
-        key.isdecimal() and isinstance(node, dict)
-        and isinstance(node.get("class_type"), str) and isinstance(node.get("inputs"), dict)
-        for key, node in value.items()
-    )
 
 
 def _signature(sample: bytes) -> str | None:
@@ -117,27 +117,197 @@ def _signature(sample: bytes) -> str | None:
     if sample[:2] == b"BM" and len(sample) >= 14 and sample[6:10] == b"\x00\x00\x00\x00":
         return "bmp"
     signatures = (
-        (b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpg"), (b"%PDF-", "pdf"),
+        (b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpg"), (_PDF_MAGIC, "pdf"),
+        (b"GIF87a", "gif"), (b"GIF89a", "gif"),
         (b"\x37\x7a\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"),
         (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"BLENDER", "blend"),
         (b"glTF", "glb"), (b"#usda ", "usda"), (b"PXR-USDC", "usdc"),
         (b"Kaydara FBX Binary  \x00", "fbx"), (b"#?RADIANCE", "hdr"),
         (b"OTTO", "otf"), (b"wOFF", "woff"), (b"wOF2", "woff2"), (b"ttcf", "ttc"),
         (b"fLaC", "flac"), (b"OggS", "ogg"), (b"ID3", "mp3"),
-        (b"\x1a\x45\xdf\xa3", "mkv"), (b"\x1f\x8b", "gz"),
+        (b"\x1a\x45\xdf\xa3", "mkv"), (_GZIP_MAGIC, "gz"),
         (b"DDS ", "dds"), (b"\x76\x2f\x31\x01", "exr"),
+        (b"AutoCAD Binary DXF\r\n\x1a\0", "dxf"),
     )
     return next((format_name for header, format_name in signatures if sample.startswith(header)), None)
 
 
-def classify_file(filename: str, sample: bytes, *, complete: bool = False) -> Classification:
-    extension = file_extension(filename)
-    if extension == "json" and complete and _workflow_json(sample):
-        return Classification("json", "workflow", ("comfyui",), "workflow_structure", "high")
+_PDF_HEADER = re.compile(rb"%PDF-[0-9]\.[0-9](?=[\r\n])")
+_ILLUSTRATOR_PRIVATE_DATA = re.compile(
+    rb"/AI(?:PDF)?PrivateData[0-9]*[ \t\r\n]+(?:[0-9]+[ \t\r\n]+[0-9]+[ \t\r\n]+R\b|<<)"
+)
+_APPLICATION_PROBE_BYTES = 64 * 1024
+_PREMIERE_MAX_XML_BYTES = 2 * 1024 * 1024
+_PREMIERE_MAX_INFLATION_RATIO = 128
+_PREMIERE_MAX_XML_DEPTH = 64
+_PREMIERE_PROBE_SECONDS = 0.25
+_GZIP_FORMATS = frozenset({"tar.gz", "tgz", "unitypackage"})
 
+
+def _illustrator_pdf(
+    extension: str, container: str | None, sample: bytes, complete: bool, _deadline: float,
+) -> Classification | None:
+    if container != "pdf":
+        return None
+    if not _PDF_HEADER.match(sample):
+        return Classification("pdf", "document", (), "pdf_header_invalid", "tentative", "pdf")
+    if _ILLUSTRATOR_PRIVATE_DATA.search(sample):
+        if complete and not sample.rstrip().endswith(b"%%EOF"):
+            return Classification("pdf", "document", (), "pdf_truncated", "tentative", "pdf")
+        if extension == "pdf":
+            return Classification("pdf", "document", ("adobe-illustrator",), "illustrator_private_data", "high", "pdf")
+        return Classification("ai", "vector", ("adobe-illustrator",), "illustrator_private_data", "high", "pdf")
+    if extension == "ai":
+        return Classification("ai", "vector", ("adobe-illustrator",), "pdf_container_extension_only", "tentative", "pdf")
+    return None
+
+
+class _PremiereProbeStopped(Exception):
+    pass
+
+
+def _is_application_xml(payload: bytes, deadline: float, *, premiere: bool) -> bool:
+    depth = 0
+    root_matches = False
+    project_found = False
+    parser = expat.ParserCreate()
+
+    def start(name, attrs):
+        nonlocal depth, root_matches, project_found
+        depth += 1
+        if depth > _PREMIERE_MAX_XML_DEPTH:
+            raise _PremiereProbeStopped("premiere_depth_limit")
+        if depth == 1:
+            root_matches = (name == "PremiereData" and attrs.get("Version", "").isdigit()) if premiere else (
+                name == "resolve_davinci_resolve"
+            )
+        if premiere and depth == 2 and root_matches and name == "Project":
+            project_found |= bool(
+                attrs.get("Version", "").isdigit() and (attrs.get("ObjectID", "").isdigit() or attrs.get("ObjectUID"))
+            )
+        elif not premiere and root_matches and depth == 2 and name == "grade":
+            project_found = True
+
+    def end(_name):
+        nonlocal depth
+        depth -= 1
+
+    def disallow_doctype(*_args):
+        raise _PremiereProbeStopped("premiere_doctype")
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.StartDoctypeDeclHandler = disallow_doctype
+    parser.ExternalEntityRefHandler = lambda *_args: 0
+    for start_byte in range(0, len(payload), 8192):
+        if time.monotonic() >= deadline:
+            raise _PremiereProbeStopped("premiere_time_limit")
+        parser.Parse(payload[start_byte:start_byte + 8192], False)
+    parser.Parse(b"", True)
+    if time.monotonic() >= deadline:
+        raise _PremiereProbeStopped("premiere_time_limit")
+    return root_matches and project_found
+
+
+def _premiere_project(
+    extension: str, container: str | None, sample: bytes, complete: bool, deadline: float,
+) -> Classification | None:
+    if extension in _GZIP_FORMATS or (container is not None and container != "gz"):
+        return None
+    if container is None and not sample.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
+        return None
+    fallback = ("gz", "archive") if container == "gz" else ("unknown", "unknown")
+    try:
+        if not complete:
+            raise _PremiereProbeStopped("premiere_input_limit")
+        if time.monotonic() >= deadline:
+            raise _PremiereProbeStopped("premiere_time_limit")
+        if container == "gz":
+            limit = min(_PREMIERE_MAX_XML_BYTES, len(sample) * _PREMIERE_MAX_INFLATION_RATIO)
+            inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            payload = inflater.decompress(sample, limit + 1)
+            if len(payload) > limit:
+                raise _PremiereProbeStopped("premiere_inflation_limit")
+            if not inflater.eof or inflater.unused_data:
+                raise _PremiereProbeStopped("premiere_invalid_gzip")
+        else:
+            payload = sample
+        if _is_application_xml(payload, deadline, premiere=True):
+            return Classification("prproj", "video_project", ("adobe-premiere-pro",),
+                                  "premiere_project_structure", "high", container or "xml")
+    except _PremiereProbeStopped as exc:
+        reason = str(exc)
+    except (expat.ExpatError, zlib.error, LookupError):
+        reason = "premiere_invalid_input"
+    else:
+        reason = "premiere_structure_unconfirmed"
+    if extension != "prproj" and container == "gz":
+        return None
+    return Classification(*fallback, (), reason, "high" if container == "gz" else "unknown", container)
+
+
+# Automatic runs these bounded probes before resolving generic container signatures.
+_APPLICATION_PROBES = (
+    ApplicationProbe("illustrator-pdf", "2", frozenset({"ai"}), frozenset({"pdf"}), _illustrator_pdf),
+    ApplicationProbe("premiere-project", "2", frozenset({"prproj"}), frozenset({"gz"}), _premiere_project),
+)
+_PROBE_EXTENSIONS = frozenset().union(*(probe.extensions for probe in _APPLICATION_PROBES))
+if (
+    len({probe.adapter_id for probe in _APPLICATION_PROBES}) != len(_APPLICATION_PROBES)
+    or sum(len(probe.extensions) for probe in _APPLICATION_PROBES)
+    != len(_PROBE_EXTENSIONS)
+    or sum(len(probe.containers) for probe in _APPLICATION_PROBES)
+    != len(set().union(*(probe.containers for probe in _APPLICATION_PROBES)))
+):
+    raise ValueError("Application format probes have overlapping claims")
+
+
+def needs_application_sample(extension: str, header: bytes = b"") -> bool:
+    return extension not in _GZIP_FORMATS and (
+        extension in _PROBE_EXTENSIONS or header.startswith((_PDF_MAGIC, _GZIP_MAGIC))
+    )
+
+
+def classify_file(
+    filename: str, sample: bytes, *, complete: bool = False, timeout_seconds: float | None = None,
+) -> Classification:
+    extension = file_extension(filename)
     # A ZIP, TIFF, Matroska or gzip signature also fronts several container formats.
     # Extension evidence keeps them separate until an adapter verifies their internals.
-    observed = _signature(sample)
+    container = observed = _signature(sample)
+    if observed is None and extension == "json" and (complete or sample):
+        workflow = inspect_workflow(sample, complete=complete)
+        if workflow["status"] == "recognized":
+            return Classification("json", "workflow", ("comfyui",), "workflow_structure", "high", "json",
+                                  "comfyui", WORKFLOW_REVISION, workflow)
+        return Classification("json", "data", (), "extension_only", "tentative", None,
+                              "comfyui", WORKFLOW_REVISION, workflow)
+    if observed is None and extension == "dxf" and re.match(rb"\s*0\s*\r?\n\s*SECTION\s*\r?\n\s*2\s*\r?\n\s*(HEADER|ENTITIES)\b", sample):
+        return Classification("dxf", "vector", (), "dxf_section_structure", "high", "dxf", "dxf", "1")
+    if observed is None and sample.startswith(b"\0\x01\0\0") and len(sample) >= 12:
+        tables = int.from_bytes(sample[4:6], "big")
+        if 1 <= tables <= 256 and int.from_bytes(sample[6:8], "big") == (1 << (tables.bit_length() - 1)) * 16:
+            return Classification("ttf", "font", (), "sfnt_header", "high", "sfnt", "font", "2")
+    if observed is None and extension == "atn" and _action_set_header(sample):
+        return Classification("atn", "preset", ("adobe-photoshop",), "action_set_header", "high", None, "photoshop-actions")
+    if observed is None and extension == "cube" and _CUBE_SIZE.search(sample):
+        return Classification("cube", "lut", (), "lut_size_declaration", "high", None, "cube-lut")
+    if observed is None and extension == "drx" and complete and len(sample) <= _APPLICATION_PROBE_BYTES:
+        try:
+            grade = _is_application_xml(sample, time.monotonic() + _PREMIERE_PROBE_SECONDS, premiere=False)
+        except (expat.ExpatError, LookupError, _PremiereProbeStopped):
+            grade = False
+        if grade:
+            return Classification("drx", "preset", ("davinci-resolve",), "resolve_grade_structure", "high", "xml", "resolve-grade")
+    for probe in _APPLICATION_PROBES:
+        if extension in probe.extensions or observed in probe.containers:
+            deadline = time.monotonic() + min(timeout_seconds or _PREMIERE_PROBE_SECONDS, _PREMIERE_PROBE_SECONDS)
+            match = probe.inspect(
+                extension, observed, sample[:_APPLICATION_PROBE_BYTES],
+                complete and len(sample) <= _APPLICATION_PROBE_BYTES, deadline,
+            )
+            if match is not None:
+                return replace(match, adapter_id=probe.adapter_id, revision=probe.revision)
     if observed == "zip" and extension in {"pptx", "potx", "docx", "idml", "usdz", "mogrt", "drfx"}:
         observed = None
     elif observed == "tif" and extension in {"tiff", "dng", "cr2", "nef", "arw", "orf", "rw2"}:
@@ -146,17 +316,19 @@ def classify_file(filename: str, sample: bytes, *, complete: bool = False) -> Cl
         observed = "aif"
     elif observed == "mkv" and extension == "webm":
         observed = "webm"
-    elif observed == "gz" and extension in {"tar.gz", "tgz", "unitypackage"}:
+    elif observed == "gz" and extension in _GZIP_FORMATS:
         observed = extension
     elif observed == "jpg" and extension == "jpeg":
         observed = "jpeg"
     if observed is not None:
         format_info = _FORMATS[observed]
         evidence = "signature" if observed == extension else "signature_overrides_extension"
-        return Classification(observed, format_info.kind, format_info.applications, evidence, "high")
+        if observed == "gif":
+            return Classification("gif", "image", (), evidence, "high", "gif", "gif", "2")
+        return Classification(observed, format_info.kind, format_info.applications, evidence, "high", container)
     if extension in _FORMATS:
         info = _FORMATS[extension]
-        return Classification(extension, info.kind, info.applications, "extension_only", "tentative")
+        return Classification(extension, info.kind, info.applications, "extension_only", "tentative", container)
     return Classification("unknown", "unknown", (), "unrecognized_format", "unknown")
 
 
@@ -165,7 +337,24 @@ def software_extension(filename: str) -> bool:
     return info is not None and info.kind == "software"
 
 
-_IMAGE_EXTS = frozenset({"jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif"})
+_CUBE_SIZE = re.compile(rb"^LUT_(?:1D|3D)_SIZE[ \t]+(?:[2-9]|[1-9][0-9]{1,3})[ \t]*(?:\r?$|#)", re.MULTILINE)
+
+
+def _action_set_header(sample: bytes) -> bool:
+    if len(sample) < 16 or sample[:4] != b"\0\0\0\x10":
+        return False
+    name_length = int.from_bytes(sample[4:8], "big")
+    end = 8 + name_length * 2
+    if not 1 <= name_length <= 128 or end + 4 > len(sample):
+        return False
+    try:
+        name = sample[8:end].decode("utf-16-be").rstrip("\x00")
+    except UnicodeDecodeError:
+        return False
+    return bool(name) and name.isprintable() and 1 <= int.from_bytes(sample[end:end + 4], "big") <= 4096
+
+
+_IMAGE_EXTS = frozenset({"jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif"})
 _CAMERA_EXIF_KEYS = frozenset({"make", "model", "lens", "iso", "exposure_seconds", "f_number", "focal_length_mm"})
 
 _FOLDER_CATEGORY_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (

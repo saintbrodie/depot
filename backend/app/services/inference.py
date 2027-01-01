@@ -292,6 +292,10 @@ def _host_ops(host: InferenceHost) -> list[str]:
         return []
 
 
+def _job_uses_current_model(job: InferenceJob, host: InferenceHost) -> bool:
+    return job.operation in _host_ops(host) and job.model == str(_host_models(host).get(job.operation) or "").strip()
+
+
 def _host_per_op_limits(host: InferenceHost) -> dict[str, int]:
     try:
         data = json.loads(host.per_op_limits_json or "{}")
@@ -338,11 +342,21 @@ def build_safe_text_input(
     ).all())) if include_metadata else []
     tech = json.loads(asset.technical_metadata_json or "{}")
     media = tech.get("media", {}) if isinstance(tech.get("media"), dict) else {}
+    title, description = asset.title, asset.description
+    if include_metadata and tech.get("source_review_revision"):
+        from app.services.catalog import resolve_product_field
+
+        item_id = item.id if item else asset.id
+        overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
+        if "title" not in overrides:
+            title, _ = resolve_product_field(db, item_id, "title", fallback=title)
+        if "description" not in overrides:
+            description, _ = resolve_product_field(db, item_id, "description", fallback=description)
 
     payload: dict[str, Any] = {
-        "title": (asset.title or "").strip()[:200] if include_metadata else "",
+        "title": (title or "").strip()[:200] if include_metadata else "",
         "filename": os.path.basename(asset.original_name or "")[:160],
-        "description": (asset.description or "").strip()[:1000] if include_metadata else "",
+        "description": (description or "").strip()[:1000] if include_metadata else "",
         "category": cat_name[:80],
         "tags": tags[:24],
         "kind": item.kind if item else "",
@@ -444,15 +458,24 @@ def build_safe_image_input(
         source, occurrence_id = preview_source(db, prev, asset)
         if source is None or not _asset_inference_allowed(db, source):
             continue
-        if source.id == asset.id and prev.source_relative_path not in (None, asset.relative_path) and (
-            not occurrence_id or db.scalar(select(CatalogOccurrence.id).where(
+        if source.library_id != asset.library_id:
+            source_policy = get_library_ai_policy_record(db, source.library_id)
+            if not (
+                source_policy["allow_inference"] and source_policy["input_scope"]["derivatives"]
+                and host_allows_library(host, source.library_id)
+            ):
+                continue
+        needs_member = source.id == asset.id and prev.source_relative_path not in (None, asset.relative_path)
+        if needs_member and occurrence_id is None:
+            continue
+        if occurrence_id:
+            occurrence = db.scalar(select(CatalogOccurrence).where(
                 CatalogOccurrence.id == occurrence_id,
-                CatalogOccurrence.member_key != "",
                 occurrence_access(CatalogOccurrence, Operation.ANALYZE),
                 occurrence_access(CatalogOccurrence, Operation.PREVIEW),
-            )) is None
-        ):
-            continue
+            ))
+            if occurrence is None or (needs_member and not occurrence.member_key):
+                continue
         if db.scalar(select(CatalogOccurrence.id).where(
             CatalogOccurrence.container_asset_id == source.id,
             CatalogOccurrence.member_key == "",
@@ -733,10 +756,11 @@ def probe_host_capabilities(
         raise ReviewConflictError("Inference host not found", 404)
     now_str = _iso()
     adapter = get_adapter(host.provider)
+    timeout = float(host.timeout_seconds)
     capabilities: dict[str, dict[str, Any]] = {}
     try:
         result = adapter.probe(
-            host.endpoint_url, timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
+            host.endpoint_url, timeout=timeout, secret_ref=host.secret_ref,
         )
         models = _host_models(host)
         ops = _host_ops(host)
@@ -751,14 +775,14 @@ def probe_host_capabilities(
                     if op == "text_embed":
                         vec = adapter.embed_text(
                             host.endpoint_url, model, "depot capability probe",
-                            timeout=min(15.0, float(host.timeout_seconds)), secret_ref=host.secret_ref,
+                            timeout=timeout, secret_ref=host.secret_ref,
                         )
                         capabilities[op] = {"supported": True, "model": model, "dimensions": len(vec)}
                     elif op == "image_embed":
                         tiny_b64 = tiny_b64 or _tiny_probe_webp_b64()
                         vec = adapter.embed_image(
                             host.endpoint_url, model, tiny_b64,
-                            timeout=min(15.0, float(host.timeout_seconds)), secret_ref=host.secret_ref,
+                            timeout=timeout, secret_ref=host.secret_ref,
                         )
                         capabilities[op] = {"supported": True, "model": model, "dimensions": len(vec)}
                     elif op == "vision":
@@ -766,14 +790,14 @@ def probe_host_capabilities(
                         raw = adapter.vision_describe(
                             host.endpoint_url, model, tiny_b64,
                             'Return ONLY JSON: {"short_description":"probe","confidence":0.5}',
-                            timeout=min(15.0, float(host.timeout_seconds)), secret_ref=host.secret_ref,
+                            timeout=timeout, secret_ref=host.secret_ref,
                         )
                         capabilities[op] = {"supported": bool(raw), "model": model}
                     elif op == "text_generate":
                         raw = adapter.generate_text(
                             host.endpoint_url, model,
                             'Return ONLY JSON: {"short_description":"probe","confidence":0.5}',
-                            timeout=min(15.0, float(host.timeout_seconds)), secret_ref=host.secret_ref,
+                            timeout=timeout, secret_ref=host.secret_ref,
                         )
                         capabilities[op] = {"supported": bool(raw), "model": model}
                 except (InferencePolicyError, InferenceUnavailableError, ValueError) as op_exc:
@@ -997,6 +1021,14 @@ def dispatch_host_jobs(
         db.refresh(host)
         if not host.enabled or host.paused:
             break
+        if not _job_uses_current_model(job, host):
+            job.status = "cancelled"
+            job.next_retry_at = None
+            job.last_error = "Model assignment changed before dispatch"
+            job.updated_at = current_iso
+            cancelled += 1
+            db.commit()
+            continue
         op_cap = per_op_limits.get(job.operation)
         if op_cap is not None and active_by_op.get(job.operation, 0) >= op_cap:
             continue
@@ -1052,6 +1084,8 @@ def dispatch_host_jobs(
             fresh_pol = get_library_ai_policy_record(db, asset.library_id)
             if not host.enabled or not host_allows_library(host, asset.library_id):
                 return False, "Host disabled or library revoked before publication"
+            if not _job_uses_current_model(job, host):
+                return False, "Model assignment changed before publication"
             if not fresh_pol["allow_inference"] or int(fresh_pol["policy_revision"]) != int(job.policy_revision or 1):
                 return False, "Library AI policy revoked or changed before publication"
             if not _asset_inference_allowed(db, asset):
@@ -1496,7 +1530,7 @@ def compute_library_hashes(db: Session, library_id: str) -> dict[str, Any]:
     if library is None:
         return {"status": "not_found", "hashed": 0, "skipped": 0}
     try:
-        reader = library_reader(library.id, library.root_path)
+        reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
     except (OSError, PathSecurityError, CatalogSchemaError):
         return {"status": "offline", "hashed": 0, "skipped": 0}
 

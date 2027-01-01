@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, or_, select
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
     get_client_ip,
-    include_sequence_search_cards,
+    include_virtual_search_cards,
     require_admin,
     require_asset,
+    require_collection_editor,
     require_non_guest,
     require_search,
-    serialize_sequence_cards,
+    require_shared_collection_for_guest,
+    serialize_virtual_cards,
     serialize_visible_assets,
     token_allows,
 )
@@ -28,7 +31,7 @@ from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
-from app.models.catalog import CatalogGroup, CatalogItem
+from app.models.catalog import CatalogGroup, CatalogItem, CatalogMembership, CatalogOccurrence, CatalogProductChild
 from app.models.taxonomy import (
     AssetNote,
     AssetTag,
@@ -40,10 +43,11 @@ from app.models.taxonomy import (
 )
 from app.models.universal import SmartCollection
 from app.models.user import User
-from app.services.catalog import resolve_catalog_item, resolve_item_id_for_asset
+from app.services.catalog import CREATIVE_GROUP_KINDS, resolve_catalog_item, resolve_item_id_for_asset
 from app.services.catalog_access import Operation, asset_access, library_access
 from app.services.descriptors import slugify
 from app.services.photo_groups import photo_membership
+from app.services.library_sets import SetUnavailable, member_scope
 from app.services.search import search_assets, sync_asset_fts
 
 router = APIRouter(prefix="/api", tags=["organization"])
@@ -62,12 +66,21 @@ class TagRequest(BaseModel):
     color: str = "#64748b"
 
 
+CollectionName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=140)]
+
+
 class CollectionCreateRequest(BaseModel):
-    name: str = Field(min_length=2, max_length=140)
+    name: CollectionName
     description: str = ""
     scope: str = Field(default="team", pattern="^(personal|team|project)$")
     project_code: str | None = None
     color: str = "#f59e0b"
+
+
+class CollectionUpdateRequest(BaseModel):
+    name: CollectionName | None = None
+    description: str | None = None
+    project_code: str | None = Field(default=None, max_length=64)
 
 
 class CollectionAssetRequest(BaseModel):
@@ -192,9 +205,23 @@ def delete_tag(tag_id: str, _admin: User = Depends(require_admin), db: Session =
 
 # ---- Collections ----
 
-def _visible_sequence_ids(user_id: str):
+def _visible_virtual_ids(user_id: str):
+    from app.services.catalog_access import occurrence_access
+
+    children = select(CatalogProductChild.child_item_id).where(
+        CatalogProductChild.parent_item_id == CatalogGroup.item_id, CatalogProductChild.state == "active",
+    ).correlate(CatalogGroup)
+    sources = select(CatalogOccurrence.id).select_from(CatalogMembership).join(
+        CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id,
+    ).join(Asset, Asset.id == CatalogOccurrence.container_asset_id).where(
+        or_(CatalogMembership.parent_item_id == CatalogGroup.item_id, CatalogMembership.parent_item_id.in_(children)),
+        CatalogMembership.state != "missing", CatalogOccurrence.state == "available",
+        occurrence_access(CatalogOccurrence, Operation.SEARCH), asset_access(user_id),
+    ).correlate(CatalogGroup)
     return select(CatalogGroup.item_id).where(
-        CatalogGroup.group_kind == "sequence", library_access(CatalogGroup.library_id, user_id),
+        or_(CatalogGroup.group_kind == "sequence",
+            and_(CatalogGroup.group_kind.in_(CREATIVE_GROUP_KINDS), sources.exists())),
+        library_access(CatalogGroup.library_id, user_id),
     )
 
 
@@ -204,7 +231,7 @@ def _require_collection_item(db: Session, target_id: str, user: User) -> tuple[C
         if asset is not None:
             require_asset(db, asset.id, user)
             return item, asset
-        if db.scalar(_visible_sequence_ids(user.id).where(CatalogGroup.item_id == item.id)):
+        if db.scalar(_visible_virtual_ids(user.id).where(CatalogGroup.item_id == item.id)):
             return item, None
     raise HTTPException(status_code=404, detail="Item not found")
 
@@ -229,7 +256,7 @@ def list_collections(user: User = Depends(require_search), db: Session = Depends
                 CollectionAsset.collection_id == c.id,
                 CollectionAsset.asset_id.is_(None),
                 or_(CollectionAsset.item_id.in_(select(membership.c.group_id)),
-                    CollectionAsset.item_id.in_(_visible_sequence_ids(user.id))),
+                    CollectionAsset.item_id.in_(_visible_virtual_ids(user.id))),
             )
         ) or 0
         items.append(
@@ -253,11 +280,12 @@ def list_collections(user: User = Depends(require_search), db: Session = Depends
 @router.post("/collections", status_code=201)
 def create_collection(
     body: CollectionCreateRequest,
-    user: User = Depends(require_non_guest),
+    user: User = Depends(require_collection_editor),
     db: Session = Depends(get_db),
 ):
+    require_shared_collection_for_guest(user, body.scope)
     col = Collection(
-        name=body.name.strip(),
+        name=body.name,
         slug=slugify(body.name),
         description=body.description,
         scope=body.scope,
@@ -277,6 +305,33 @@ def create_collection(
         "project_code": col.project_code,
         "color": col.color,
         "asset_count": 0,
+    }
+
+
+@router.patch("/collections/{collection_id}")
+def update_collection(
+    collection_id: str,
+    body: CollectionUpdateRequest,
+    user: User = Depends(require_collection_editor),
+    db: Session = Depends(get_db),
+):
+    col = db.get(Collection, collection_id)
+    if col is None:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    require_shared_collection_for_guest(user, col.scope)
+    if user.auth_provider != "guest" and col.owner_id != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Permission denied")
+    if body.name is not None:
+        col.name = body.name
+        col.slug = slugify(body.name)
+    if body.description is not None:
+        col.description = body.description
+    if "project_code" in body.model_fields_set:
+        col.project_code = (body.project_code or "").strip() or None
+    db.commit()
+    return {
+        "id": col.id, "name": col.name, "slug": col.slug, "description": col.description,
+        "scope": col.scope, "project_code": col.project_code, "color": col.color, "owner_id": col.owner_id,
     }
 
 
@@ -309,11 +364,11 @@ def get_collection(
         ).order_by(CollectionAsset.item_id),
     ).all()
     items.extend(_photo_cards(db, group_ids, user, request))
-    sequence_ids = db.scalars(select(CollectionAsset.item_id).where(
+    virtual_ids = db.scalars(select(CollectionAsset.item_id).where(
         CollectionAsset.collection_id == col.id,
-        CollectionAsset.item_id.in_(_visible_sequence_ids(user.id)),
+        CollectionAsset.item_id.in_(_visible_virtual_ids(user.id)),
     )).all()
-    items.extend(serialize_sequence_cards(db, list(sequence_ids), user, request))
+    items.extend(serialize_virtual_cards(db, list(virtual_ids), user, request))
     return {
         "id": col.id,
         "name": col.name,
@@ -346,24 +401,20 @@ def delete_collection(
 def add_asset_to_collection(
     collection_id: str,
     body: CollectionAssetRequest,
-    user: User = Depends(require_non_guest),
+    user: User = Depends(require_collection_editor),
     db: Session = Depends(get_db),
 ):
     col = db.get(Collection, collection_id)
     if col is None:
         raise HTTPException(status_code=404, detail="Collection not found")
+    require_shared_collection_for_guest(user, col.scope)
     if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
     item, asset = _require_collection_item(db, body.asset_id, user)
-    item_id = item.id
-    existing = db.scalar(
-        select(CollectionAsset).where(
-            CollectionAsset.collection_id == col.id, CollectionAsset.item_id == item_id
-        )
-    )
-    if existing is None:
-        db.add(CollectionAsset(collection_id=col.id, item_id=item_id, asset_id=asset.id if asset else None, added_by=user.id))
-        db.commit()
+    db.execute(insert(CollectionAsset).values(
+        collection_id=col.id, item_id=item.id, asset_id=asset.id if asset else None, added_by=user.id,
+    ).on_conflict_do_nothing(index_elements=[CollectionAsset.collection_id, CollectionAsset.item_id]))
+    db.commit()
     return {"status": "added"}
 
 
@@ -371,25 +422,21 @@ def add_asset_to_collection(
 def remove_asset_from_collection(
     collection_id: str,
     asset_id: str,
-    user: User = Depends(require_non_guest),
+    user: User = Depends(require_collection_editor),
     db: Session = Depends(get_db),
 ):
     col = db.get(Collection, collection_id)
     if col is None:
         raise HTTPException(status_code=404, detail="Collection not found")
+    require_shared_collection_for_guest(user, col.scope)
     if col.scope == "personal" and col.owner_id != user.id and user.role != "admin":
         raise HTTPException(status_code=403, detail="Permission denied")
     item, _ = _require_collection_item(db, asset_id, user)
-    item_id = item.id
-    existing = db.scalar(
-        select(CollectionAsset).where(
-            CollectionAsset.collection_id == col.id,
-            or_(CollectionAsset.item_id == item_id, CollectionAsset.asset_id == asset_id),
-        )
-    )
-    if existing:
-        db.delete(existing)
-        db.commit()
+    db.execute(delete(CollectionAsset).where(
+        CollectionAsset.collection_id == col.id,
+        or_(CollectionAsset.item_id == item.id, CollectionAsset.asset_id == asset_id),
+    ))
+    db.commit()
     return {"status": "removed"}
 
 
@@ -427,10 +474,10 @@ def list_favorites(
             Favorite.item_id.in_(select(membership.c.group_id)),
         )))
         items.extend(_photo_cards(db, ids, user, request))
-    sequence_ids = db.scalars(select(Favorite.item_id).where(
-        Favorite.user_id == user.id, Favorite.item_id.in_(_visible_sequence_ids(user.id)),
+    virtual_ids = db.scalars(select(Favorite.item_id).where(
+        Favorite.user_id == user.id, Favorite.item_id.in_(_visible_virtual_ids(user.id)),
     )).all()
-    items.extend(serialize_sequence_cards(db, list(sequence_ids), user, request))
+    items.extend(serialize_virtual_cards(db, list(virtual_ids), user, request))
     return {"items": items}
 
 
@@ -578,6 +625,7 @@ class SmartCollectionDefinition(BaseModel):
     query_version: Literal["1"] = "1"
     q: str | None = Field(default=None, max_length=500)
     library_id: str | None = None
+    library_set_id: str | None = None
     category: str | None = None
     kind: str | None = Field(default=None, max_length=48)
     application: str | None = Field(default=None, max_length=96)
@@ -622,6 +670,12 @@ def _parse_definition(raw: str | None) -> dict:
 
 
 def _run_smart_query(db: Session, definition: dict, user: User, request: Request, *, page: int = 1, page_size: int = 36, group_photos: bool = True) -> dict:
+    if definition.get("library_set_id"):
+        try:
+            member_scope(db, definition["library_set_id"], user.id)
+        except SetUnavailable:
+            return {"items": [], "total": 0, "page": page, "page_size": page_size, "total_pages": 0,
+                    "search_mode_actual": "keyword", "fallback_reason": "set_unavailable"}
     folder = definition.get("folder")
     if folder:
         try:
@@ -641,6 +695,7 @@ def _run_smart_query(db: Session, definition: dict, user: User, request: Request
         db,
         q=q,
         library_id=definition.get("library_id") or None,
+        library_set_id=definition.get("library_set_id") or None,
         category_slug=definition.get("category") or None,
         kind=definition.get("kind") or None,
         application=definition.get("application") or None,
@@ -708,6 +763,7 @@ def create_smart_collection(
     db: Session = Depends(get_db),
 ):
     defn = body.definition.model_dump()
+    member_scope(db, defn.get("library_set_id"), user.id)
     if defn.get("folder"):
         try:
             defn["folder"] = normalize_relative_path(defn["folder"])
@@ -765,7 +821,7 @@ def get_smart_collection(
     items = serialize_visible_assets(db, res["items"], user, request, favorite_ids=favs)
     payload = _serialize_smart_collection(sc, int(res["total"]))
     payload.update({
-        "items": include_sequence_search_cards(db, res, items, user, request),
+        "items": include_virtual_search_cards(db, res, items, user, request),
         "total": res["total"],
         "page": res["page"],
         "page_size": res["page_size"],
@@ -802,6 +858,7 @@ def update_smart_collection(
         sc.color = body.color
     if body.definition is not None:
         defn = body.definition.model_dump()
+        member_scope(db, defn.get("library_set_id"), user.id)
         if defn.get("folder"):
             try:
                 defn["folder"] = normalize_relative_path(defn["folder"])

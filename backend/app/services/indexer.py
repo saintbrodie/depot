@@ -36,6 +36,7 @@ from app.services.catalog import (
     sync_zip_member_items,
 )
 from app.services.discovery import DiscoveredAsset
+from app.services.format_inspection import queue_format_inspection
 from app.services.handler_contracts import CoverageGap, DiscoveryRequest, ResourceLimits, ScanCoverage, ScanStatus
 from app.services.handlers import library_reader, observe_library
 from app.services.media_inspectors import (
@@ -43,6 +44,7 @@ from app.services.media_inspectors import (
     _inspect_psd,
     _inspect_texture,
     extract_video_poster_webp,
+    inspect_gif,
     sanitize_svg_bytes,
 )
 from app.core.managed_cache import stage_preview
@@ -50,6 +52,8 @@ from app.services.photo_groups import sync_photo_groups
 from app.services.photography import PhotographyHandler, render_photo_preview
 from app.services.search import sync_asset_fts
 from app.services.source_observations import SourceObservations
+from app.services.scope_rules import scope_visible
+from app.services.catalog_access import refresh_scope_projection
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +74,13 @@ def _generate_local_thumbnail(
     out_file = out_dir / f"{preview_id}.webp"
     try:
         Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
+        if source_path.suffix.casefold() == ".gif":
+            poster = next(iter(inspect_gif(source_path).outputs), None)
+            if not poster or not poster.content_bytes:
+                return None, None, None
+            with stage_preview(out_file) as output:
+                output.write(poster.content_bytes)
+            return f"{asset_id}/{preview_id}.webp", poster.width, poster.height
         with Image.open(source_path) as img:
             w, h = img.size
             if w <= 0 or h <= 0 or w * h > settings.max_image_pixels:
@@ -105,7 +116,7 @@ def _refresh_photo_preview(
     dimensions = None
     if disc.previews:
         try:
-            source = library_reader(library.id, library.root_path).resolve_path(disc.relative_path)
+            source = library_reader(library.id, library.root_path, policy=library.discovery_config_json).resolve_path(disc.relative_path)
             dimensions = render_photo_preview(source, safe_resolve_under_root(str(cache_root), cached_path))
         except (OSError, ValueError):
             logger.info("Photo preview unavailable for %s", asset.id)
@@ -145,6 +156,8 @@ def _ensure_quick_local_preview(
                 try:
                     cached = safe_resolve_under_root(str(settings.thumbnails_dir), existing.cached_filename)
                     if cached.is_file():
+                        if "/quick-" in existing.cached_filename and existing.source_revision != disc.content_fingerprint:
+                            break
                         # Upgrade legacy Pillow-rasterized SVG WebPs to crisp sanitized native SVG previews
                         if fmt == "svg" and existing.mime_type != "image/svg+xml":
                             break
@@ -236,6 +249,7 @@ def _ensure_quick_local_preview(
             media_type="image",
             origin=origin,
             cached_filename=rel_cache,
+            source_revision=disc.content_fingerprint,
             mime_type=mime_type,
             width=width,
             height=height,
@@ -296,6 +310,31 @@ def _upsert_discovered_asset(
 
     is_new = existing is None
     if existing is not None:
+        has_deferred_format = disc.package_format == "gif" or "workflow" in disc.technical_metadata
+        if has_deferred_format:
+            stored = json.loads(existing.technical_metadata_json or "{}")
+            if existing.content_fingerprint == disc.content_fingerprint:
+                observed_workflow = disc.technical_metadata.get("workflow", {})
+                prior_workflow = stored.get("workflow", {})
+                if observed_workflow.get("status") == "pending" and prior_workflow.get("status") not in (None, "pending"):
+                    updates = {"workflow": prior_workflow}
+                    if prior_workflow["status"] == "recognized":
+                        updates.update(creative=stored["creative"], discovery_reason="workflow_structure")
+                    disc = replace(
+                        disc, kind="workflow" if prior_workflow["status"] == "recognized" else disc.kind,
+                        applications=("comfyui",) if prior_workflow["status"] == "recognized" else disc.applications,
+                        technical_metadata={**disc.technical_metadata, **updates},
+                    )
+                if not force:
+                    queue_format_inspection(db, existing, stored)
+            elif existing.package_format == "gif":
+                for preview in existing.previews:
+                    if preview.origin in {"derivative_gif", "derivative_proxy"}:
+                        preview.state = "stale"
+        elif existing.package_format == "gif":
+            for preview in existing.previews:
+                if preview.origin in {"derivative_gif", "derivative_proxy"}:
+                    preview.state = "stale"
         # Phase 1A: Preserve pre-existing legacy image_sequence anchors occupying a frame's path;
         # skip conflicting frame overwrites with a review warning instead of destroying history.
         if disc.kind != "image_sequence" and _is_legacy_sequence_anchor(db, existing, sequence_assets):
@@ -413,11 +452,15 @@ def _upsert_discovered_asset(
         existing.total_size_bytes = disc.total_size_bytes
         existing.file_count = disc.file_count
         existing.source_mtime = disc.source_mtime
+        source_changed = existing.content_fingerprint != disc.content_fingerprint
         existing.content_fingerprint = disc.content_fingerprint
         if "ue_versions" not in overrides:
             existing.ue_versions_json = json.dumps(disc.ue_versions)
         # Preserve enriched technical metadata keys
         merged_meta = json.loads(existing.technical_metadata_json or "{}")
+        if source_changed and merged_meta.get("creative", {}).get("adapter") in {"gif", "comfyui"}:
+            merged_meta.pop("workflow", None)
+            merged_meta.pop("media", None)
         merged_meta.update(disc.technical_metadata)
         existing.technical_metadata_json = json.dumps(merged_meta)
         existing.availability_status = "available"
@@ -503,7 +546,8 @@ def _upsert_discovered_asset(
         _reconcile_versions(asset, seen_ver_paths, coverage)
 
     # A complete specialist observation can retire a local shortcut without losing its ID or review history.
-    if disc.links or library.library_type == "unreal" or disc.handler_id == "unreal":
+    if (disc.links or library.library_type == "unreal" or disc.handler_id == "unreal"
+            or (not is_new and disc.technical_metadata.get("platform"))):
         existing_links = {} if is_new else {link.normalized_url: link for link in asset.links}
         observed_urls = set()
         active_links: list[AssetLink] = []
@@ -532,6 +576,8 @@ def _upsert_discovered_asset(
                 link.http_status = None
                 link.last_error = "Shortcut title suggests listing is no longer found" if dl.suspected_dead else None
                 link.last_checked_at = None
+                active_links.append(link)
+            else:
                 active_links.append(link)
         retired_ids = []
         if coverage is not None and coverage.can_reconcile and coverage.covers(disc.relative_path):
@@ -562,6 +608,8 @@ def _upsert_discovered_asset(
     if not disc.previews:
         _ensure_quick_local_preview(db, library, asset, disc, is_new=is_new)
 
+    if disc.package_format == "gif" or "workflow" in disc.technical_metadata:
+        queue_format_inspection(db, asset, json.loads(asset.technical_metadata_json or "{}"))
     sync_asset_fts(
         db, asset.id, is_new=is_new, asset=asset, cat_name=cat_name, version_paths=version_paths,
     )
@@ -579,7 +627,7 @@ def _refresh_discovered_previews(
     for index, candidate in enumerate(disc.previews):
         saved = existing.pop(candidate.relative_path, None)
         try:
-            path = library_reader(library.id, library.root_path).resolve_path(candidate.relative_path)
+            path = library_reader(library.id, library.root_path, policy=library.discovery_config_json).resolve_path(candidate.relative_path)
             revision = f"local-file:{regular_file_revision(path)}"
         except (OSError, BundleError, PathSecurityError):
             if saved is not None and saved.state != "stale":
@@ -636,12 +684,19 @@ def _sync_item_observation(
     verified_items: dict | None = None, known_applications: dict | None = None,
 ) -> bool:
     applications = disc.applications if library.library_type == "automatic" else None
+    handler_revision = disc.technical_metadata.get("creative", {}).get("revision", "1")
     capabilities = None
     if disc.handler_id == "automatic":
         capabilities = {
             "cataloging": "available", "metadata": "unsupported",
             "preview": "unsupported", "native_export": "unsupported",
         }
+        if disc.kind == "workflow":
+            capabilities["metadata"] = "available"
+        if disc.package_format == "gif":
+            media = json.loads(asset.technical_metadata_json or "{}").get("media", {})
+            if media.get("provenance", {}).get("asset_revision") == disc.content_fingerprint:
+                capabilities.update(media.get("capabilities", {}))
     elif disc.handler_id == "photography":
         data = disc.technical_metadata["photography"]
         capabilities = {
@@ -653,7 +708,7 @@ def _sync_item_observation(
     if verified_items is not None and (record := verified_items.get(asset.id)) is not None:
         handler = disc.handler_id or ("unreal" if library.library_type == "unreal" else "legacy")
         expected = (
-            disc.kind, asset.package_format, handler, "1",
+            disc.kind, asset.package_format, handler, handler_revision,
             json.dumps(capabilities or {"cataloging": "available", "native_export": "unsupported"}),
             asset.content_fingerprint or "", asset.availability_status or "available", asset.total_size_bytes,
         )
@@ -672,7 +727,7 @@ def _sync_item_observation(
             return False
     sync_physical_item(
         db, library, asset, kind=disc.kind, handler_id=disc.handler_id,
-        applications=applications, is_new=is_new, capabilities=capabilities,
+        handler_revision=handler_revision, applications=applications, is_new=is_new, capabilities=capabilities,
     )
     return True
 
@@ -704,6 +759,58 @@ def _read_mount_sentinel(library: Library) -> str | None:
     return sentinel.strip() if isinstance(sentinel, str) and sentinel.strip() else None
 
 
+def _check_scan_root(library: Library, root: str, sentinel: str | None):
+    from app.services.scope_rules import compiled_scope
+
+    policy = library.discovery_config_json or "{}"
+    if '"scope_version"' in policy and compiled_scope(policy).mode == "selected":
+        return check_library_accessibility(root, mount_sentinel=sentinel, count_entries=False)
+    return check_library_accessibility(root, mount_sentinel=sentinel)
+
+
+def _selected_catalog_assets(library: Library, assets):
+    policy = library.discovery_config_json or "{}"
+    if '"scope_version"' in policy:
+        return [a for a in assets if scope_visible(policy, a.relative_path)]
+    return assets
+
+
+def _load_scan_batch(db: Session, library: Library, paths: list[str]):
+    scan_assets = {asset.relative_path: asset for asset in db.scalars(
+        select(Asset).where(Asset.library_id == library.id, Asset.relative_path.in_(paths))
+        .options(selectinload(Asset.versions), selectinload(Asset.previews))
+    )}
+    if not scan_assets:
+        return scan_assets, {}, {}
+    ids = [asset.id for asset in scan_assets.values()]
+    verified_items = {
+        row.asset_id: row for row in db.execute(
+            select(
+                CatalogItem.asset_id, CatalogItem.id.label("item_id"), CatalogItem.kind, CatalogItem.format,
+                CatalogItem.handler_id, CatalogItem.handler_revision, CatalogItem.capability_json,
+                CatalogOccurrence.source_revision, CatalogOccurrence.state, CatalogOccurrence.observed_size_bytes,
+            )
+            .join(CatalogOccurrence, and_(
+                CatalogOccurrence.item_id == CatalogItem.id,
+                CatalogOccurrence.container_asset_id == CatalogItem.asset_id, CatalogOccurrence.member_key == "",
+            ))
+            .join(CatalogProduct, CatalogProduct.item_id == CatalogItem.id)
+            .join(CatalogLegacyMapping, and_(
+                CatalogLegacyMapping.legacy_kind == "asset", CatalogLegacyMapping.legacy_id == CatalogItem.asset_id,
+                CatalogLegacyMapping.item_id == CatalogItem.id, CatalogLegacyMapping.occurrence_id == CatalogOccurrence.id,
+            ))
+            .where(CatalogItem.asset_id.in_(ids))
+        )
+    }
+    known_applications: dict[str, dict[str, str]] = {}
+    for item_id, name, evidence in db.execute(
+        select(CatalogApplication.item_id, CatalogApplication.application, CatalogApplication.evidence)
+        .where(CatalogApplication.item_id.in_([r.item_id for r in verified_items.values()]), CatalogApplication.version == "")
+    ):
+        known_applications.setdefault(item_id, {})[name] = evidence
+    return scan_assets, verified_items, known_applications
+
+
 def scan_library(
     db: Session,
     library_id: str,
@@ -714,12 +821,22 @@ def scan_library(
     limits: ResourceLimits | None = None,
     allow_empty_root: bool = False,
     details_cb: Callable[[dict[str, Any]], None] | None = None,
+    subtree: str | None = None,
+    scope_stamp: str | None = None,
+    job_id: str | None = None,
 ) -> dict[str, Any]:
     """Perform an incremental, offline-safe, non-destructive scan of a library."""
     library = db.get(Library, library_id)
     if library is None:
         raise ValueError(f"Library not found: {library_id}")
 
+    if subtree is not None:
+        from app.services.scan_scope import scoped_scan
+
+        subtree, current_stamp = scoped_scan(db, library, subtree)
+        if scope_stamp and current_stamp != scope_stamp:
+            raise ValueError("The reviewed scan folder, mount or policy changed. Request a fresh scan.")
+        scope_stamp = current_stamp
     if details_cb:
         details_cb({"phase": "checking", "phase_label": "Checking storage"})
     if progress_cb:
@@ -727,17 +844,22 @@ def scan_library(
 
     reader = library_reader(library.id, library.root_path)
     mount_sentinel = _read_mount_sentinel(library)
-    access = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
+    access = _check_scan_root(library, str(reader.configured_root), mount_sentinel)
     if access.resolved_unc and not library.unc_path:
         library.unc_path = access.resolved_unc
 
+    if subtree and (not access.accessible or access.entry_count == 0):
+        coverage = ScanCoverage(ScanStatus.OFFLINE, subtree, (CoverageGap(subtree, "mount_unavailable"),))
+        _record_scan_coverage(db, library, coverage)
+        db.commit()
+        return {"status": "offline", "coverage": asdict(coverage), "marked_missing": 0}
     if not access.accessible:
         library.last_health_check_at = _utcnow()
         # CRITICAL: Never delete catalog records when a network share goes offline!
         library.health_status = "offline"
         library.last_error = access.error
         existing_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
-        for a in existing_assets:
+        for a in _selected_catalog_assets(library, existing_assets):
             a.availability_status = "offline"
         _record_scan_coverage(db, library, ScanCoverage(ScanStatus.OFFLINE))
         db.commit()
@@ -770,7 +892,7 @@ def scan_library(
             library.health_status = "offline"
             library.last_error = guard_msg
             existing_assets = db.scalars(select(Asset).where(Asset.library_id == library.id)).all()
-            for a in existing_assets:
+            for a in _selected_catalog_assets(library, existing_assets):
                 a.availability_status = "offline"
             guard_coverage = ScanCoverage(
                 ScanStatus.OFFLINE,
@@ -835,61 +957,79 @@ def scan_library(
             progress_cb(0, 0, stage)
 
     source_observations = SourceObservations(reader.configured_root, reuse=not force)
+    from app.services.scan_checkpoint import ScanCheckpoint, scan_binding
+
+    scan_limits = limits or ResourceLimits()
+    binding = scan_binding(library, reader, override, subtree, scan_limits)
+    checkpoint = ScanCheckpoint(db, job_id, library, binding, subtree) if job_id else None
+    cat_map = {c.slug: c for c in db.scalars(select(Category)).all()}
+    early_paths: set[str] = set()
+
+    def publish_inventory(batch, closed, pending):
+        if cancelled():
+            return
+        # Publish only newly discovered stand-alone files during traversal.
+        # Package decisions, changed inputs and negative observations wait for
+        # the handler's final coverage. An interrupted batch rolls back whole.
+        loose = [disc for disc in batch if disc.handler_id == "automatic" and disc.file_count == 1
+                 and disc.kind not in {"archive", "package", "image_sequence"} and not disc.links
+                 and disc.package_format != "zip"]
+        if loose:
+            existing = set(db.scalars(select(Asset.relative_path).where(
+                Asset.library_id == library.id, Asset.relative_path.in_([d.relative_path for d in loose]),
+            )))
+            for disc in loose:
+                if disc.relative_path in existing:
+                    continue
+                _upsert_discovered_asset(db, library, cat_map, disc, coverage=ScanCoverage(ScanStatus.PARTIAL),
+                                         reconcile_versions=False, scan_assets={}, source_observations=source_observations)
+                existing.add(disc.relative_path)
+                early_paths.add(disc.relative_path)
+        checkpoint.record(len(batch), closed, pending)
+        db.commit()
+        if details_cb:
+            details_cb({"phase": "inventory", "phase_label": "Publishing inventory",
+                        "run_id": job_id, "recovery": checkpoint.state["recovery"],
+                        "dirs_scanned": len(checkpoint.closed), "pending_dirs": len(pending),
+                        "assets_found": checkpoint.state["observed"], "added": len(early_paths)})
+        if progress_cb:
+            progress_cb(checkpoint.state["observed"], 0, "Publishing inventory")
+
+    if checkpoint:
+        checkpoint.save()
+        db.commit()
     result = observe_library(
         library,
         DiscoveryRequest(
-            limits=limits or ResourceLimits(),
+            subtree=subtree or "",
+            limits=scan_limits,
             cancelled=cancelled,
             on_progress=_on_discovery_progress if (details_cb or progress_cb) else None,
             source_observations=source_observations,
+            on_inventory=publish_inventory if checkpoint and library.library_type == "automatic" else None,
+            resume_pending=checkpoint.resume_pending if checkpoint else frozenset(),
         ),
         options=override,
     )
     discovered, warnings, coverage = result.assets, list(result.warnings), result.coverage
     total = len(discovered)
+    if checkpoint and checkpoint.state["recovery"] == "replan" and coverage.can_reconcile:
+        coverage = replace(coverage, status=ScanStatus.PARTIAL,
+                           gaps=(*coverage.gaps, CoverageGap(subtree or "", "checkpoint_changed")))
+        warnings.append("The mount, policy or handler changed since interruption. Run a fresh scan to reconcile missing files.")
 
-    cat_map = {c.slug: c for c in db.scalars(select(Category)).all()}
-    added = 0
+    added = len(early_paths)
     updated = 0
     skipped = 0
     seen_rel_paths: set[str] = set()
     index_started = time.monotonic()
     last_index_report = 0.0
     recent_indexed: deque[str] = deque(maxlen=8)
-    scan_assets = {asset.relative_path: asset for asset in db.scalars(
-        select(Asset).where(Asset.library_id == library.id)
-        .options(selectinload(Asset.versions), selectinload(Asset.previews))
-    )}
     sequence_assets = set(db.scalars(select(CatalogItem.asset_id).where(
         CatalogItem.library_id == library.id,
         CatalogItem.kind == "image_sequence",
         CatalogItem.asset_id.is_not(None),
     )))
-    verified_items = {
-        row.asset_id: row for row in db.execute(
-            select(
-                CatalogItem.asset_id, CatalogItem.id.label("item_id"), CatalogItem.kind, CatalogItem.format,
-                CatalogItem.handler_id, CatalogItem.handler_revision, CatalogItem.capability_json,
-                CatalogOccurrence.source_revision, CatalogOccurrence.state, CatalogOccurrence.observed_size_bytes,
-            )
-            .join(CatalogOccurrence, and_(
-                CatalogOccurrence.item_id == CatalogItem.id,
-                CatalogOccurrence.container_asset_id == CatalogItem.asset_id, CatalogOccurrence.member_key == "",
-            ))
-            .join(CatalogProduct, CatalogProduct.item_id == CatalogItem.id)
-            .join(CatalogLegacyMapping, and_(
-                CatalogLegacyMapping.legacy_kind == "asset", CatalogLegacyMapping.legacy_id == CatalogItem.asset_id,
-                CatalogLegacyMapping.item_id == CatalogItem.id, CatalogLegacyMapping.occurrence_id == CatalogOccurrence.id,
-            ))
-            .where(CatalogItem.library_id == library.id)
-        )
-    }
-    known_applications: dict[str, dict[str, str]] = {}
-    for item_id, name, evidence in db.execute(
-        select(CatalogApplication.item_id, CatalogApplication.application, CatalogApplication.evidence)
-        .join(CatalogItem).where(CatalogItem.library_id == library.id, CatalogApplication.version == "")
-    ):
-        known_applications.setdefault(item_id, {})[name] = evidence
 
     # Commit positive observations first. No version reconciliation runs during this pass.
     if coverage.status == ScanStatus.CANCELLED:
@@ -898,7 +1038,12 @@ def scan_library(
         if cancelled():
             coverage = replace(coverage, status=ScanStatus.CANCELLED)
             break
+        if (idx - 1) % 100 == 0:
+            paths = [item.relative_path for item in discovered[idx - 1:idx + 99]]
+            scan_assets, verified_items, known_applications = _load_scan_batch(db, library, paths)
         seen_rel_paths.add(disc.relative_path)
+        if disc.relative_path in early_paths:
+            continue
         res = _upsert_discovered_asset(
             db, library, cat_map, disc, force=force, coverage=coverage,
             reconcile_versions=False, warnings=warnings, scan_assets=scan_assets, sequence_assets=sequence_assets,
@@ -914,7 +1059,7 @@ def scan_library(
         recent_indexed.append(disc.relative_path[:140])
 
         now = time.monotonic()
-        if idx == 1 or idx % 200 == 0 or idx == total or (now - last_index_report >= 1.2):
+        if idx == 1 or idx % 100 == 0 or idx == total or (now - last_index_report >= 1.2):
             last_index_report = now
             elapsed = max(0.01, now - index_started)
             rate = round(idx / elapsed, 1)
@@ -941,13 +1086,28 @@ def scan_library(
     if cancelled():
         coverage = replace(coverage, status=ScanStatus.CANCELLED)
     elif coverage.can_reconcile:
-        checked = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
+        checked = _check_scan_root(library, str(reader.configured_root), mount_sentinel)
         if not checked.accessible or checked.entry_count != access.entry_count:
             coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(CoverageGap("", "root_changed_during_scan"),))
+        else:
+            try:
+                current_binding = scan_binding(library, reader, override, subtree, scan_limits)
+            except (ValueError, OSError):
+                current_binding = None
+            if current_binding != binding:
+                coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(CoverageGap(subtree or "", "mount_changed"),))
+        if coverage.can_reconcile and subtree:
+            try:
+                _, final_stamp = scoped_scan(db, library, subtree)
+            except (OSError, ValueError):
+                final_stamp = None
+            if final_stamp != scope_stamp:
+                coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(CoverageGap(subtree, "scan_scope_changed"),))
     # Only complete coverage can mark an unseen version or asset missing.
     marked_missing = 0
-    all_lib_assets = scan_assets.values()
-    if (total > 0 or all_lib_assets) and not cancelled():
+    scope_query = select(Asset).where(Asset.library_id == library.id)
+    has_assets = total > 0 or db.scalar(scope_query.with_only_columns(Asset.id).limit(1)) is not None
+    if has_assets and not cancelled():
         if details_cb:
             details_cb({
                 "phase": "reconciling",
@@ -1009,7 +1169,7 @@ def scan_library(
 
     confirmed_absent: set[str] = set()
     boundary_conflicts: list[str] = []
-    for a in all_lib_assets:
+    for a in db.execute(scope_query.with_only_columns(Asset.relative_path, Asset.is_demo)):
         if a.is_demo or a.relative_path in seen_rel_paths or not coverage.covers(a.relative_path):
             continue
         try:
@@ -1033,7 +1193,7 @@ def scan_library(
             f"Preserved {len(boundary_conflicts)} existing record(s) under changed boundaries (review required): "
             + ", ".join(boundary_conflicts[:5])
         )
-    if coverage.can_reconcile and library.library_type in {"automatic", "photography", "mixed"} and (total > 0 or all_lib_assets):
+    if coverage.can_reconcile and library.library_type in {"automatic", "photography", "mixed"} and has_assets:
         if details_cb:
             details_cb({
                 "phase": "grouping",
@@ -1052,7 +1212,8 @@ def scan_library(
     # the last committed progress update so membership and generation stay atomic.
     if cancelled():
         coverage = replace(coverage, status=ScanStatus.CANCELLED)
-    for a in all_lib_assets:
+    reconcile_query = scope_query.options(selectinload(Asset.versions)).execution_options(yield_per=100)
+    for a in db.scalars(reconcile_query) if coverage.can_reconcile else ():
         if not coverage.covers(a.relative_path) or a.is_demo:
             continue
         if a.relative_path in confirmed_absent:
@@ -1074,7 +1235,11 @@ def scan_library(
 
     event.listen(db, "before_flush", detect_changes)
     try:
-        if coverage.can_reconcile and library.library_type == "automatic":
+        if subtree:
+            # An enclosing product or photograph may have members outside this
+            # inventory. Keep its last complete membership until a full scan.
+            pass
+        elif coverage.can_reconcile and library.library_type == "automatic":
             from app.services.automatic_discovery import AutomaticDiscoveryHandler
 
             group = AutomaticDiscoveryHandler(override, None).group(tuple(discovered))
@@ -1091,7 +1256,7 @@ def scan_library(
         event.remove(db, "before_flush", detect_changes)
 
     # Recompute rollup stats without double-counting nested packages and members
-    if (total > 0 or all_lib_assets) and not cancelled():
+    if has_assets and not cancelled():
         if details_cb:
             details_cb({
                 "phase": "finalizing",
@@ -1111,11 +1276,11 @@ def scan_library(
         coverage = replace(coverage, status=ScanStatus.CANCELLED)
         marked_missing = 0
         changed = bool(added or updated)
-    if coverage.can_reconcile:
+    if coverage.can_reconcile and not subtree:
         library.last_scan_at = _utcnow()
     library.last_health_check_at = _utcnow()
     if not reconciliation_cancelled:
-        library_rows = [(a.library_id, a.relative_path, a.total_size_bytes) for a in all_lib_assets]
+        library_rows = db.execute(scope_query.with_only_columns(Asset.library_id, Asset.relative_path, Asset.total_size_bytes)).all()
         library.asset_count = len(library_rows)
         library.total_size_bytes = deduplicated_storage_bytes(library_rows)
     _record_scan_coverage(db, library, coverage)
@@ -1125,6 +1290,9 @@ def scan_library(
         rebuild_folder_index(db, library.id)
     if changed:
         bump_catalog_generation(db)
+    refresh_scope_projection(db, library)
+    if checkpoint:
+        checkpoint.finish(coverage.status.value)
     db.commit()
 
     # Phase 5: Bounded automatic AI queue refill when library opted into automatic processing
@@ -1141,6 +1309,7 @@ def scan_library(
         "status": "completed" if coverage.can_reconcile else coverage.status.value,
         "coverage": asdict(coverage),
         "discovered": total,
+        "grouping_deferred": bool(subtree),
         "added": added,
         "updated": updated,
         "skipped": skipped,
@@ -1163,14 +1332,18 @@ def reindex_single_asset(
     if library is None:
         raise ValueError("Library not found")
 
+    policy = library.discovery_config_json or "{}"
+    if '"scope_version"' in policy and not scope_visible(policy, asset.relative_path):
+        return {"status": "partial", "warnings": ["Outside the current folder selection."]}
+
     if cancelled():
         return {"status": "cancelled"}
     reader = library_reader(library.id, library.root_path)
     mount_sentinel = _read_mount_sentinel(library)
-    access = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
+    access = _check_scan_root(library, str(reader.configured_root), mount_sentinel)
     if cancelled():
         return {"status": "cancelled"}
-    if not access.accessible or not access.entry_count:
+    if not access.accessible or access.entry_count == 0:
         error = access.error or "Library root is empty while a cataloged asset exists."
         asset.availability_status = "offline"
         library.health_status = "offline"
@@ -1179,12 +1352,12 @@ def reindex_single_asset(
         return {"status": "offline", "error": error}
 
     def root_is_current() -> bool:
-        checked = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
+        checked = _check_scan_root(library, str(reader.configured_root), mount_sentinel)
         return checked.accessible and checked.entry_count == access.entry_count
 
     request = DiscoveryRequest(subtree=asset.relative_path, cancelled=cancelled)
     item = db.get(CatalogItem, asset.id)
-    if item and item.handler_id == "photography":
+    if item and item.handler_id == "photography" and '"scope_version"' not in policy:
         return _reindex_photo_folder(db, library, asset, cancelled, root_is_current)
     observation = observe_library(library, request, target=asset.relative_path)
     if cancelled():
@@ -1267,7 +1440,7 @@ def _compare_relocation_samples(library: Library, new_reader, existing_assets, o
     from app.services.schema import CatalogSchemaError
 
     try:
-        old_reader = library_reader(library.id, library.root_path)
+        old_reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
         if not old_reader.configured_root.is_dir():
             return 0, []
     except (OSError, PathSecurityError, CatalogSchemaError):
@@ -1327,9 +1500,9 @@ def _compare_relocation_samples(library: Library, new_reader, existing_assets, o
 
 def _inspect_relocation(db: Session, library: Library, new_root_path: str):
     """Verify a proposed new library root path and reconcile against existing relative paths."""
-    reader = library_reader(library.id, new_root_path)
+    reader = library_reader(library.id, new_root_path, policy=library.discovery_config_json)
     mount_sentinel = _read_mount_sentinel(library)
-    access = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
+    access = _check_scan_root(library, str(reader.configured_root), mount_sentinel)
     if not access.accessible:
         return {
             "accessible": False,
@@ -1346,6 +1519,7 @@ def _inspect_relocation(db: Session, library: Library, new_root_path: str):
     existing_assets = db.scalars(
         select(Asset).where(Asset.library_id == library.id).options(selectinload(Asset.versions)),
     ).all()
+    existing_assets = _selected_catalog_assets(library, existing_assets)
     if access.entry_count == 0 and any(not a.is_demo and a.availability_status != "missing" for a in existing_assets):
         return {
             "accessible": False,
@@ -1369,7 +1543,7 @@ def _inspect_relocation(db: Session, library: Library, new_root_path: str):
     observation = observe_library(library, DiscoveryRequest(), root=new_root_path, options=cfg)
     observed = {item.relative_path: item for item in observation.assets}
     coverage = observation.coverage
-    checked = check_library_accessibility(str(reader.configured_root), mount_sentinel=mount_sentinel)
+    checked = _check_scan_root(library, str(reader.configured_root), mount_sentinel)
     if not checked.accessible or checked.entry_count != access.entry_count:
         coverage = replace(coverage, status=ScanStatus.PARTIAL, gaps=(*coverage.gaps, CoverageGap("", "root_changed_during_scan")))
     missing: list[str] = []
@@ -1426,6 +1600,7 @@ def apply_library_relocation(
     new_root_path: str,
     new_unc_path: str | None = None,
     performed_by: str | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Relocate a library root in-place, preserving 100% of asset IDs, tags, collections, previews & history."""
     library = db.get(Library, library_id)
@@ -1440,6 +1615,8 @@ def apply_library_relocation(
     if preview["changed_samples"]:
         raise ValueError("Relocation sample contains changed files. Verify the target root before switching.")
 
+    if before_write is not None:
+        before_write()
     old_root = library.root_path
     old_unc = library.unc_path
     final_unc = (new_unc_path or "").strip() or preview.get("resolved_unc")

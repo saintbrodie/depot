@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
@@ -14,6 +15,7 @@ from app.api.deps import (
     get_current_user,
     get_no_login_role,
     get_optional_user,
+    guest_collection_editing_enabled,
     is_auth_required,
     is_self_registration_allowed,
     require_admin,
@@ -55,7 +57,8 @@ class RegisterRequest(BaseModel):
 class AccessSettingsRequest(BaseModel):
     auth_required: bool | None = None
     allow_self_registration: bool | None = None
-    no_login_role: str | None = Field(default=None, pattern="^(user|admin)$")
+    no_login_role: Literal["user", "local", "admin"] | None = None
+    allow_guest_collection_editing: bool | None = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -85,9 +88,7 @@ class UpdateUserRequest(BaseModel):
     password: str | None = Field(default=None, min_length=8)
 
 
-class SetupCompleteRequest(BaseModel):
-    auth_required: bool | None = None
-    no_login_role: str | None = Field(default=None, pattern="^(user|admin)$")
+class SetupCompleteRequest(AccessSettingsRequest):
     enrich_enabled: bool | None = None
     current_password: str | None = None
     new_password: str | None = Field(default=None, min_length=8)
@@ -100,6 +101,19 @@ def _upsert_setting(db: Session, key: str, value: object, description: str = "")
         row.value_json = json.dumps(value)
     else:
         db.add(AppSetting(key=key, value_json=json.dumps(value), description=description))
+
+
+def _save_access_settings(db: Session, body: AccessSettingsRequest) -> None:
+    descriptions = {
+        "auth_required": "Require login to access Depot",
+        "allow_self_registration": "Allow self-registration",
+        "no_login_role": "No-login access policy: visitors, local solo use, or legacy open admin",
+        "allow_guest_collection_editing": "Allow no-login visitors to edit shared collections",
+    }
+    for key, description in descriptions.items():
+        value = getattr(body, key)
+        if value is not None:
+            _upsert_setting(db, key, value, description)
 
 
 def is_setup_needed(db: Session) -> bool:
@@ -121,6 +135,7 @@ def get_auth_config(db: Session = Depends(get_db)):
         "auth_required": is_auth_required(db),
         "allow_self_registration": is_self_registration_allowed(db),
         "no_login_role": get_no_login_role(db),
+        "allow_guest_collection_editing": guest_collection_editing_enabled(db),
         "needs_setup": is_setup_needed(db),
     }
 
@@ -133,6 +148,7 @@ def get_setup_status(db: Session = Depends(get_db)):
         "has_libraries": lib_count > 0,
         "auth_required": is_auth_required(db),
         "no_login_role": get_no_login_role(db),
+        "allow_guest_collection_editing": guest_collection_editing_enabled(db),
     }
 
 
@@ -149,10 +165,7 @@ def complete_setup(
         admin.password_hash = hash_password(body.new_password)
         admin.must_change_password = False
 
-    if body.auth_required is not None:
-        _upsert_setting(db, "auth_required", bool(body.auth_required), "Require login to access Depot")
-    if body.no_login_role is not None:
-        _upsert_setting(db, "no_login_role", body.no_login_role, "Visitor access level in No-Login Mode: 'user' or 'admin'")
+    _save_access_settings(db, body)
     if body.enrich_enabled is not None:
         _upsert_setting(db, "enrich_enabled", bool(body.enrich_enabled), "Auto-fetch public store metadata for Unreal packs")
 
@@ -204,39 +217,24 @@ def update_access_settings(
     opt_user: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ):
-    if body.auth_required is not None:
-        row = db.get(AppSetting, "auth_required")
-        if row:
-            row.value_json = json.dumps(bool(body.auth_required))
-        else:
-            db.add(AppSetting(key="auth_required", value_json=json.dumps(bool(body.auth_required)), description="Require login to access Depot"))
-    if body.allow_self_registration is not None:
-        row = db.get(AppSetting, "allow_self_registration")
-        if row:
-            row.value_json = json.dumps(bool(body.allow_self_registration))
-        else:
-            db.add(AppSetting(key="allow_self_registration", value_json=json.dumps(bool(body.allow_self_registration)), description="Allow self-registration"))
-    if body.no_login_role is not None:
-        row = db.get(AppSetting, "no_login_role")
-        if row:
-            row.value_json = json.dumps(body.no_login_role)
-        else:
-            db.add(
-                AppSetting(
-                    key="no_login_role",
-                    value_json=json.dumps(body.no_login_role),
-                    description="Visitor access level in No-Login Mode: 'user' or 'admin'",
-                )
-            )
+    was_legacy_open_admin = not is_auth_required(db) and get_no_login_role(db) == "admin"
+    _save_access_settings(db, body)
     db.commit()
     new_cfg = {
         "auth_required": is_auth_required(db),
         "allow_self_registration": is_self_registration_allowed(db),
         "no_login_role": get_no_login_role(db),
+        "allow_guest_collection_editing": guest_collection_editing_enabled(db),
     }
 
-    # Keep the current admin unlocked when switching Open Admin -> Read-Only Visitors
-    if not new_cfg["auth_required"] and new_cfg["no_login_role"] == "user" and opt_user is None:
+    # Preserve the existing session handoff for legacy clients switching to read-only visitors.
+    if (
+        was_legacy_open_admin
+        and opt_user is None
+        and not new_cfg["auth_required"]
+        and new_cfg["no_login_role"] == "user"
+        and not new_cfg["allow_guest_collection_editing"]
+    ):
         settings = get_settings()
         raw_token, _sess = create_user_session(
             db,
@@ -352,6 +350,7 @@ def me(
         "auth_required": is_auth_required(db),
         "allow_self_registration": is_self_registration_allowed(db),
         "no_login_role": get_no_login_role(db),
+        "allow_guest_collection_editing": guest_collection_editing_enabled(db),
         "is_authenticated_session": opt_user is not None,
         "needs_setup": is_setup_needed(db),
     }

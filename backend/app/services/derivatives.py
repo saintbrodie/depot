@@ -19,11 +19,13 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.services.playback import PLAYBACK_PROFILE, playback_revision
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, safe_resolve_under_root
 from app.models.asset import Asset, AssetPreview
 from app.models.catalog import CatalogItem
 from app.models.library import Library
+from app.services.catalog_access import discovery_path_access
 from app.services.folder_delivery import regular_file_revision
 from app.services.handlers import library_reader
 from app.services.media_inspectors import (
@@ -34,6 +36,7 @@ from app.services.media_inspectors import (
 )
 from app.services.schema import CatalogSchemaError
 from app.services.search import sync_asset_fts
+from app.services.source_observations import SourceObservations
 
 DERIVATIVE_JOB_TYPES = frozenset({"generate_derivatives", "generate_library_derivatives"})
 _SCRATCH_NAME = ".scratch"
@@ -115,13 +118,17 @@ def generate_asset_derivatives(
     asset_id: str,
     *,
     include_video_proxy: bool | None = None,
+    expected_revision: str | None = None,
+    observations: SourceObservations | None = None,
     cancelled: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any]:
     """Generate bounded, metadata-free derivatives for one cataloged asset."""
     settings = get_settings()
-    asset = db.get(Asset, asset_id)
+    asset = db.scalar(select(Asset).where(Asset.id == asset_id, discovery_path_access()))
     if asset is None:
         return {"status": "not_found"}
+    if expected_revision is not None and expected_revision != asset.content_fingerprint:
+        return {"status": "stale"}
     library = db.get(Library, asset.library_id)
     if library is None:
         return {"status": "not_found"}
@@ -133,7 +140,7 @@ def generate_asset_derivatives(
         return {"status": "unsupported", "reason": "software_executable"}
 
     try:
-        reader = library_reader(library.id, library.root_path)
+        reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
         source = reader.resolve_path(asset.relative_path)
         before_rev = regular_file_revision(source)
     except (OSError, PathSecurityError, CatalogSchemaError, ValueError):
@@ -144,6 +151,37 @@ def generate_asset_derivatives(
         return {"status": "input_limit"}
 
     proxy_enabled = settings.video_proxy_enabled if include_video_proxy is None else bool(include_video_proxy)
+    cache_key = revision = None
+    if observations and ext in {"wav", "flac", "mp3", "mp4", "mov", "webm", "mkv", "avi", "m4a"}:
+        try:
+            revision = observations.revision(source, source.stat())
+        except OSError:
+            return {"status": "stale"}
+        if revision is not None:
+            tools = []
+            for binary in (settings.resolved_ffmpeg_path, settings.resolved_ffprobe_path):
+                if binary:
+                    try:
+                        info = Path(binary).stat()
+                    except OSError:
+                        continue
+                    tools.append((binary, info.st_size, info.st_mtime_ns))
+            cache_key = ("derivatives", asset.id, source, ext, PLAYBACK_PROFILE, proxy_enabled,
+                         settings.optional_decoders_enabled, tuple(tools))
+            cached = observations.lookup(cache_key, revision)
+            if cached:
+                preview_ids, summary = cached
+                previews = db.scalars(select(AssetPreview).where(
+                    AssetPreview.id.in_(preview_ids), AssetPreview.asset_id == asset.id, AssetPreview.state == "ready",
+                )).all()
+                try:
+                    intact = len(previews) == len(preview_ids) and all(
+                        row.cached_filename and safe_resolve_under_root(str(settings.thumbnails_dir), row.cached_filename).is_file()
+                        for row in previews)
+                except (PathSecurityError, OSError):
+                    intact = False
+                if intact:
+                    return {**summary, "reused": True}
     scratch = _scratch_dir()
     scratch.mkdir(parents=True, exist_ok=True)
 
@@ -169,11 +207,12 @@ def generate_asset_derivatives(
             after_rev = regular_file_revision(source)
         except (OSError, PathSecurityError, ValueError):
             return {"status": "stale"}
-        if after_rev != before_rev:
+        if after_rev != before_rev or not db.scalar(select(Asset.id).where(Asset.id == asset.id, discovery_path_access())):
             return {"status": "stale"}
 
+        renderer = result.tool_version or "unsupported"
         rev_hash = hashlib.sha256(
-            f"{asset.id}:{before_rev}:{proxy_enabled}".encode("ascii")
+            f"{asset.id}:{before_rev}:{proxy_enabled}:{renderer}".encode()
         ).hexdigest()[:16]
         out_dir = settings.thumbnails_dir / asset.id
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -220,6 +259,7 @@ def generate_asset_derivatives(
                 finally:
                     tmp_path.unlink(missing_ok=True)
                 published_paths.append(dest)
+                timed = out.media_type in {"audio", "video"}
                 new_preview_rows.append(AssetPreview(
                     asset_id=asset.id,
                     item_id=item_id_val,
@@ -232,9 +272,9 @@ def generate_asset_derivatives(
                     height=out.height,
                     is_primary=out.is_primary,
                     sort_order=out.sort_order,
-                    source_revision=rev_hash,
-                    profile=out.origin,
-                    generator_revision=result.tool_version[:64],
+                    source_revision=playback_revision(asset.id, before_rev) if timed or out.origin == "derivative_gif" else rev_hash,
+                    profile=PLAYBACK_PROFILE if timed else out.origin,
+                    generator_revision=renderer[:64],
                     state="ready",
                 ))
 
@@ -264,10 +304,14 @@ def generate_asset_derivatives(
 
         tech = json.loads(asset.technical_metadata_json or "{}")
         media_entry = dict(result.metadata)
+        if ext == "gif":
+            media_entry["capabilities"] = result.capabilities
         media_entry["provenance"] = {
-            "tool_version": result.tool_version,
+            "tool_version": renderer,
             "extracted_at": datetime.now(timezone.utc).isoformat(),
             "source_revision": rev_hash,
+            "asset_revision": asset.content_fingerprint,
+            "decoder_enabled": settings.optional_decoders_enabled,
         }
         if result.warnings:
             media_entry["warnings"] = result.warnings[:20]
@@ -303,13 +347,21 @@ def generate_asset_derivatives(
                     db.commit()
         except Exception:
             logger.debug("Skipped post-derivative automatic inference enqueue for %s", asset.id, exc_info=True)
-        return {
+        summary = {
             "status": "completed",
             "asset_id": asset.id,
             "outputs": len(new_preview_rows),
             "preview_status": result.capabilities.get("preview", "unsupported"),
             "warnings": result.warnings[:10],
         }
+        if observations and cache_key and new_preview_rows and not result.warnings:
+            try:
+                unchanged = revision == observations.revision(source, source.stat())
+            except OSError:
+                unchanged = False
+            if unchanged:
+                observations.remember(cache_key, revision, (tuple(row.id for row in new_preview_rows), summary))
+        return summary
     except DerivativeCancelled:
         return {"status": "cancelled", "asset_id": asset.id}
     except DerivativeTimeout as exc:
@@ -339,8 +391,9 @@ def generate_library_derivatives(
     """Generate derivatives for eligible available assets in one library."""
     rows = list(db.execute(
         select(Asset.id, Asset.relative_path)
-        .where(Asset.library_id == library_id, Asset.availability_status == "available")
-        .order_by(Asset.relative_path)
+        .where(Asset.library_id == library_id, Asset.availability_status == "available", discovery_path_access())
+        .order_by(Asset.last_viewed_at.desc().nullslast(), Asset.previews.any(AssetPreview.is_primary.is_(True)),
+                  Asset.relative_path, Asset.id)
     ).all())
     total = len(rows)
     counts = {"status": "completed", "total": total, "completed": 0, "unsupported": 0, "failed": 0, "stale": 0}
@@ -349,13 +402,15 @@ def generate_library_derivatives(
             progress_cb(0, 0, "No eligible assets")
         return counts
     started = time.monotonic()
+    library = db.get(Library, library_id)
+    observations = SourceObservations(Path(library.root_path).resolve(), reuse=True)
     recent_items: deque[str] = deque(maxlen=8)
     for idx, (aid, rel_path) in enumerate(rows, start=1):
         if cancelled():
             counts["status"] = "cancelled"
             return counts
         res = generate_asset_derivatives(
-            db, aid, include_video_proxy=include_video_proxy, cancelled=cancelled,
+            db, aid, include_video_proxy=include_video_proxy, cancelled=cancelled, observations=observations,
         )
         st = res.get("status")
         if st == "cancelled":

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Protocol
 
-from sqlalchemy import Select, and_, asc, case, column, desc, exists, func, literal_column, or_, select, table, text, true
+from sqlalchemy import Select, and_, asc, case, column, desc, exists, func, literal, literal_column, or_, select, table, text, true
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.models.asset import Asset, AssetLink, AssetPreview, AssetVersion
@@ -24,13 +24,15 @@ from app.models.catalog import (
     CatalogMembership,
     CatalogOccurrence,
     CatalogProduct,
+    CatalogProductChild,
     CatalogProductSource,
 )
 from app.models.library import Library
 from app.models.photography import PhotoCollection, PhotoFavorite, PhotoLink, PhotoTag
 from app.models.taxonomy import AssetNote, AssetTag, Category, CollectionAsset, Favorite, Tag
+from app.services.library_sets import member_scope
 from app.services.catalog_access import (
-    Operation, _library_case_sensitive_sql, asset_access, library_access, occurrence_access, permission_revision,
+    Operation, _library_case_sensitive_sql, asset_access, bulk_search_access, library_access, occurrence_access, permission_revision,
 )
 
 
@@ -39,21 +41,23 @@ class CursorMismatchError(ValueError):
 
 
 @dataclass(frozen=True)
-class _SequenceSearchHit:
+class _VirtualSearchHit:
     id: str
     library_id: str
     title: str
     package_format: str
+    kind: str
     relative_path: str
     indexed_at: datetime | None
     source_mtime: float | None
     total_size_bytes: int
-    matched_frame_ids: tuple[str, ...]
+    member_asset_ids: tuple[str, ...]
     view_count: int = 0
     download_count: int = 0
 
 
 _FILENAME_EXT_RE = re.compile(r"^[\w .()/+@-]+\.[A-Za-z0-9]{2,8}$")
+_PIXELS_RE = re.compile(r"(?<!\w)([1-9]\d{0,4})(?:\s*[x×]\s*([1-9]\d{0,4})\b|\s*(?:px|pixels?)\b)", re.IGNORECASE)
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _PRODUCT_PHRASE_TOKENS = frozenset({
     "pack", "packs", "collection", "collections", "kit", "kits", "environment", "environments",
@@ -155,6 +159,15 @@ def classify_query_intent(
     ):
         return "file", "component_query"
     return "broad", "broad_query"
+
+
+def _safe_embedding_query(query: str) -> bool:
+    from app.services.source_evidence import normalize_reviewed_terms
+
+    try:
+        return len(query) <= 280 and bool(normalize_reviewed_terms(query))
+    except ValueError:
+        return False
 
 
 def _filters_fingerprint(params: dict[str, Any]) -> str:
@@ -480,6 +493,14 @@ def sync_asset_fts(
     tech = json.loads(asset.technical_metadata_json or "{}")
     creative = tech.get("creative", {})
     media = tech.get("media", {}) if isinstance(tech.get("media"), dict) else {}
+    reviewed_text = []
+    if tech.get("source_review_revision"):
+        from app.services.catalog import resolve_item_id_for_asset, resolve_product_field
+
+        reviewed_item = resolve_item_id_for_asset(db, asset.id) or asset.id
+        overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
+        reviewed_text = [str(resolve_product_field(db, reviewed_item, key)[0] or "")
+                         for key in ("title", "publisher", "description") if key not in overrides]
     tech_parts = [
         " ".join(json.loads(asset.ue_versions_json or "[]")),
         asset.package_format,
@@ -494,6 +515,7 @@ def sync_asset_fts(
         str(media.get("font_family") or ""),
         str(media.get("map_role") or ""),
         str(media.get("title") or ""),
+        *reviewed_text,
         str(media.get("text_excerpt") or "")[:1000],
         str((tech.get("local_product_evidence") or {}).get("local_product_id") or ""),
         str((tech.get("platform") or {}).get("engine_version") or ""),
@@ -593,6 +615,10 @@ def sync_item_fts(db: Session, item_id: str) -> None:
         sync_asset_fts(db, item.asset_id)
         return
     prod = db.get(CatalogProduct, item.id)
+    from app.services.catalog import resolve_product_field
+
+    description, _ = resolve_product_field(db, item.id, "description",
+                                           fallback=prod.description_override if prod else "")
     grp = db.get(CatalogGroup, item.id)
     tags = list(
         db.scalars(select(Tag.name).join(AssetTag, AssetTag.tag_id == Tag.id).where(AssetTag.item_id == item.id)).all()
@@ -601,14 +627,16 @@ def sync_item_fts(db: Session, item_id: str) -> None:
         db.scalars(select(AssetNote.content).where(AssetNote.item_id == item.id, AssetNote.visibility == "team")).all()
     )
     title = (prod.title_override if prod and prod.title_override else None) or (grp.boundary_key if grp else item.id)
+    title, _ = resolve_product_field(db, item.id, "title", fallback=title)
+    publisher, _ = resolve_product_field(db, item.id, "publisher", fallback=prod.original_publisher if prod else "")
     _write_item_search_document(
         db, item_id,
         {
             "lid": item.library_id,
             "title": title,
             "original_name": grp.boundary_key if grp else title,
-            "description": prod.description_override if prod and prod.description_override else "",
-            "publisher": prod.original_publisher if prod and prod.original_publisher else "",
+            "description": description or "",
+            "publisher": publisher or "",
             "creator_credits": prod.creator_credits_json if prod else "",
             "category_name": "",
             "subcategory": "",
@@ -635,6 +663,7 @@ def search_assets(
     *,
     q: str | None = None,
     library_id: str | None = None,
+    library_set_id: str | None = None,
     category_slug: str | None = None,
     subcategory: str | None = None,
     tag_slugs: list[str] | None = None,
@@ -671,22 +700,32 @@ def search_assets(
     page = max(1, page)
     page_size = max(1, min(120, page_size))
     requested_result_mode = result_mode if result_mode in ("combined", "packs", "files") else "combined"
+    requested_query = q
+    dimensions = None
+    if q and (pixels := _PIXELS_RE.search(q)):
+        dimensions = (int(pixels[1]), int(pixels[2]) if pixels[2] else None)
+        q = re.sub(r"\braster\b", "", q[:pixels.start()] + " " + q[pixels.end():], flags=re.IGNORECASE).strip()
     if catalog_facets is None:
         catalog_facets = requested_result_mode == "combined"
     intent, intent_reason = classify_query_intent(
         q, kind=kind, package_format=package_format, application=application, result_mode=requested_result_mode,
     )
+    if dimensions and requested_result_mode != "packs":
+        intent, intent_reason = "file", "dimensions"
     generation = get_catalog_generation(db)
+    member_ids = member_scope(db, library_set_id, viewer_id, library_id)
     policy_hash = None
 
     def current_policy_hash() -> str:
         nonlocal policy_hash
         if policy_hash is None:
-            policy_hash = permission_revision(db, viewer_id or "", library_id, frozenset({Operation.SEARCH}))
+            policy_hash = permission_revision(db, viewer_id or "", library_id, frozenset({Operation.SEARCH}), member_ids)
         return policy_hash
     filters_hash = _filters_fingerprint({
-        "q": (q or "").strip(),
+        "q": (requested_query or "").strip(),
         "library_id": library_id,
+        "library_set_id": library_set_id,
+        "member_ids": member_ids,
         "category_slug": category_slug,
         "subcategory": subcategory,
         "tag_slugs": sorted(tag_slugs) if tag_slugs else None,
@@ -735,7 +774,9 @@ def search_assets(
 
     conditions = []
     if viewer_id is not None:
-        conditions.append(asset_access(viewer_id))
+        conditions.append(bulk_search_access(viewer_id))
+    if dimensions:
+        conditions.append(_dimensions_match(dimensions))
     has_photo_links = (
         viewer_id is not None
         and group_photos
@@ -750,6 +791,8 @@ def search_assets(
         ) is not None
     )
     membership = photo_membership(viewer_id).cte("photo_membership_cte") if has_photo_links else None
+    if member_ids is not None:
+        conditions.append(Asset.library_id.in_(member_ids))
     if library_id:
         conditions.append(Asset.library_id == library_id)
     if kind:
@@ -855,6 +898,7 @@ def search_assets(
         eligible = stmt.with_only_columns(Asset.id)
         fts_expr = _build_fts_match_expr(q)
         keyword_ranked: list[str] = []
+        exact_filenames: set[str] = set()
         if fts_expr:
             fts = table("assets_fts", column("asset_id"))
             score = literal_column("bm25(assets_fts, 10.0, 6.0, 3.0, 4.0, 3.0, 2.0, 5.0, 3.0, 2.0, 1.0)").label("rank")
@@ -867,6 +911,8 @@ def search_assets(
                 func.lower(Asset.relative_path) == q_clean,
                 func.lower(Asset.title) == q_clean,
             ))
+            if member_ids is not None:
+                exact = exact.where(Asset.library_id.in_(member_ids))
             if library_id:
                 exact = exact.where(Asset.library_id == library_id)
             candidates = select(matches.c.asset_id).union(exact)
@@ -883,11 +929,12 @@ def search_assets(
                     rank_map[aid] = float(score)
                 if (orig_name or "").casefold() == q_clean or (rel_p or "").casefold() == q_clean:
                     rank_map[aid] = min(rank_map.get(aid, 0.0), -1000.0)
+                    exact_filenames.add(aid)
                 elif (ttl or "").casefold() == q_clean:
                     rank_map[aid] = min(rank_map.get(aid, 0.0), -500.0)
                 if score is None and aid in rank_map:
                     exact_only.append(aid)
-            keyword_ranked = exact_only + keyword_ranked
+            keyword_ranked = sorted(exact_only + keyword_ranked, key=lambda aid: rank_map[aid])
 
         from app.models.ai import AiLibraryPolicy
         from app.services.retrieval import (
@@ -907,7 +954,11 @@ def search_assets(
                         rank_map[aid] = 0.0
                         keyword_ranked.append(aid)
 
-        if mode in {"semantic", "hybrid"}:
+        if mode in {"semantic", "hybrid"} and (exact_filenames or intent_reason == "exact_filename"):
+            fallback_reason = "precise_filename_uses_keyword"
+        elif mode in {"semantic", "hybrid"} and not _safe_embedding_query(q):
+            fallback_reason = "query_contains_local_or_sensitive_text"
+        elif mode in {"semantic", "hybrid"}:
             if eligible_ids is None:
                 eligible_ids = set(db.scalars(eligible).all())
 
@@ -955,7 +1006,7 @@ def search_assets(
                     sem_hits = search_compatible_vectors(
                         db, query_vec,
                         modality="text", provider=host.provider, model=model,
-                        model_revision="default", eligible_ids=eligible_ids, limit=200,
+                        model_revision="default", host_id=host.id, eligible_ids=eligible_ids, limit=200,
                     )
                     if not sem_hits:
                         fallback_reason = "empty_vector_index"
@@ -977,26 +1028,28 @@ def search_assets(
         .join(CatalogItem, CatalogItem.id == CatalogMembership.parent_item_id)
         .where(CatalogMembership.state == "active", CatalogItem.asset_id.is_not(None))
     )
+    if member_ids is not None:
+        visible_group_query = visible_group_query.where(CatalogItem.library_id.in_(member_ids))
     if library_id:
         visible_group_query = visible_group_query.where(CatalogItem.library_id == library_id)
     if viewer_id:
         visible_group_query = visible_group_query.where(library_access(CatalogItem.library_id, viewer_id))
     has_pack_graph = db.scalar(visible_group_query.limit(1)) is not None
-    sequence_hits = []
+    virtual_hits = []
     if (
         include_sequences and requested_result_mode != "files"
-        and (intent != "file" or kind == "image_sequence")
-        and kind in (None, "image_sequence")
+        and (intent != "file" or kind in {"image_sequence", "variant", "variant_kit", "font_family", "material_set"})
+        and kind in (None, "image_sequence", "variant", "variant_kit", "font_family", "material_set")
         and not any((category_slug, subcategory, publisher, ue_version, application, has_link, has_preview is not None))
         and availability in (None, "available")
         and search_mode_actual != "semantic"
     ):
-        sequence_hits = _search_sequences(
-            db, q=q, viewer_id=viewer_id, library_id=library_id, folder=folder,
-            folder_recursive=folder_recursive, package_format=package_format, collection_id=collection_id,
+        virtual_hits = _search_virtual_groups(
+            db, q=q, viewer_id=viewer_id, library_id=library_id, member_ids=member_ids, folder=folder, kind=kind,
+            folder_recursive=folder_recursive, package_format=package_format, dimensions=dimensions, collection_id=collection_id,
             favorites_user_id=favorites_user_id, tag_slugs=tag_slugs, min_size=min_size, max_size=max_size,
         )
-    needs_mode_projection = has_pack_graph or bool(sequence_hits) or requested_result_mode in ("packs", "files")
+    needs_mode_projection = has_pack_graph or bool(virtual_hits) or requested_result_mode in ("packs", "files")
     if membership is not None and not needs_mode_projection:
         items, group_ids, matches, total, has_more, winning_ids = _grouped_page(
             db, stmt, membership, sort, rank_map, effective_offset, page_size, anchor,
@@ -1006,7 +1059,7 @@ def search_assets(
             "total": total, "page": page, "page_size": page_size,
             "total_pages": (total + page_size - 1) // page_size,
             "facets": _compute_facets(
-                db, viewer_id, group_photos=True, library_id=library_id,
+                db, viewer_id, group_photos=True, library_id=library_id, member_ids=member_ids,
                 projected_ids=None if catalog_facets else winning_ids,
             ) if include_facets else {},
             "search_mode_actual": search_mode_actual,
@@ -1039,7 +1092,8 @@ def search_assets(
             viewer_id=viewer_id,
             group_photos=group_photos,
             photo_membership_cte=membership if requested_result_mode == "combined" else None,
-            sequence_hits=sequence_hits,
+            virtual_hits=virtual_hits,
+            member_ids=member_ids,
             library_id=library_id,
             package_format=package_format,
             kind=kind,
@@ -1098,7 +1152,7 @@ def search_assets(
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
         "facets": _compute_facets(
-            db, viewer_id, group_photos=group_photos, library_id=library_id, projected_ids=facet_ids,
+            db, viewer_id, group_photos=group_photos, library_id=library_id, member_ids=member_ids, projected_ids=facet_ids,
         ) if include_facets else {},
         "search_mode_actual": search_mode_actual,
         "fallback_reason": fallback_reason,
@@ -1128,33 +1182,60 @@ def _is_incidental_sidecar(asset, member_roles: set[str]) -> bool:
     return False
 
 
-def _search_sequences(
+def _dimensions_match(dimensions: tuple[int, int | None]):
+    width, height = dimensions
+    config = case((func.json_valid(Asset.technical_metadata_json) == 1, Asset.technical_metadata_json), else_="{}")
+    actual_width = func.coalesce(*(func.json_extract(config, key) for key in
+        ("$.photography.width", "$.media.width", "$.creative.declared_dimensions[0]")))
+    actual_height = func.coalesce(*(func.json_extract(config, key) for key in
+        ("$.photography.height", "$.media.height", "$.creative.declared_dimensions[1]")))
+    return or_(actual_width == width, actual_height == width) if height is None else and_(
+        actual_width == width, actual_height == height,
+    )
+
+
+def _search_virtual_groups(
     db: Session, *, q: str | None, viewer_id: str | None, library_id: str | None,
-    folder: str | None, folder_recursive: bool, package_format: str | None,
-    collection_id: str | None, favorites_user_id: str | None, tag_slugs: list[str] | None,
+    member_ids: tuple[str, ...] | None,
+    folder: str | None, folder_recursive: bool, package_format: str | None, kind: str | None,
+    dimensions: tuple[int, int | None] | None, collection_id: str | None,
+    favorites_user_id: str | None, tag_slugs: list[str] | None,
     min_size: int | None, max_size: int | None,
-) -> list[_SequenceSearchHit]:
+) -> list[_VirtualSearchHit]:
+    active = select(CatalogMembership.parent_item_id.label("parent_id"), CatalogMembership.occurrence_id).where(
+        CatalogMembership.state == "active",
+    )
+    nested = select(CatalogProductChild.parent_item_id, CatalogMembership.occurrence_id).join(
+        CatalogMembership, CatalogMembership.parent_item_id == CatalogProductChild.child_item_id,
+    ).where(CatalogProductChild.state == "active", CatalogMembership.state == "active")
+    eligible = active.union(nested).subquery()
     stmt = (
         select(
             CatalogGroup.item_id, CatalogGroup.library_id, CatalogGroup.boundary_key,
-            CatalogProduct.title_override, CatalogItem.format,
-            Asset.id.label("frame_id"), Asset.indexed_at, Asset.source_mtime,
+            CatalogProduct.title_override, CatalogItem.format, CatalogItem.kind,
+            Asset.id.label("asset_id"), Asset.indexed_at, Asset.source_mtime,
             func.coalesce(CatalogOccurrence.observed_size_bytes, Asset.total_size_bytes).label("size"),
         )
         .join(CatalogItem, CatalogItem.id == CatalogGroup.item_id)
         .join(CatalogProduct, CatalogProduct.item_id == CatalogGroup.item_id)
-        .join(CatalogMembership, CatalogMembership.parent_item_id == CatalogGroup.item_id)
-        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .join(eligible, eligible.c.parent_id == CatalogGroup.item_id)
+        .join(CatalogOccurrence, CatalogOccurrence.id == eligible.c.occurrence_id)
         .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
         .where(
-            CatalogGroup.group_kind == "sequence", CatalogItem.asset_id.is_(None),
-            CatalogMembership.state == "active", CatalogMembership.role == "frame",
+            CatalogGroup.group_kind.in_(("sequence", "variant", "variant_kit", "font_family", "material_set")),
+            CatalogItem.asset_id.is_(None),
             CatalogOccurrence.state == "available", Asset.availability_status == "available",
             Asset.library_id == CatalogGroup.library_id,
         )
     )
     if viewer_id is not None:
         stmt = stmt.where(asset_access(viewer_id), occurrence_access(CatalogOccurrence, Operation.SEARCH))
+    if kind:
+        stmt = stmt.where(CatalogItem.kind == kind)
+    if dimensions:
+        stmt = stmt.where(_dimensions_match(dimensions))
+    if member_ids is not None:
+        stmt = stmt.where(CatalogGroup.library_id.in_(member_ids))
     if library_id:
         stmt = stmt.where(CatalogGroup.library_id == library_id)
     if q and q.strip():
@@ -1171,7 +1252,8 @@ def _search_sequences(
     elif not folder_recursive:
         stmt = stmt.where(func.instr(Asset.relative_path, "/") == 0)
     if package_format:
-        stmt = stmt.where(CatalogItem.format == package_format)
+        stmt = stmt.where(or_(CatalogItem.format == package_format,
+                              and_(CatalogGroup.group_kind != "sequence", Asset.package_format == package_format)))
     if collection_id:
         stmt = stmt.where(CatalogGroup.item_id.in_(select(CollectionAsset.item_id).where(
             CollectionAsset.collection_id == collection_id,
@@ -1192,16 +1274,17 @@ def _search_sequences(
         size = sum(row.size or 0 for row in members)
         if (min_size is not None and size < min_size) or (max_size is not None and size > max_size):
             continue
-        matches.append(_SequenceSearchHit(
+        matches.append(_VirtualSearchHit(
             id=item_id,
             title=first.title_override or PurePosixPath(first.boundary_key).name,
             library_id=first.library_id,
             package_format=first.format,
+            kind=first.kind,
             relative_path=first.boundary_key,
             total_size_bytes=size,
             indexed_at=max((row.indexed_at for row in members if row.indexed_at), default=None),
             source_mtime=max((row.source_mtime for row in members if row.source_mtime), default=None),
-            matched_frame_ids=tuple(row.frame_id for row in members),
+            member_asset_ids=tuple(row.asset_id for row in members),
         ))
     return matches
 
@@ -1223,7 +1306,8 @@ def _execute_product_aware_search(
     viewer_id: str | None,
     group_photos: bool,
     photo_membership_cte,
-    sequence_hits: list[_SequenceSearchHit],
+    virtual_hits: list[_VirtualSearchHit],
+    member_ids: tuple[str, ...] | None,
     library_id: str | None,
     package_format: str | None,
     kind: str | None,
@@ -1307,6 +1391,8 @@ def _execute_product_aware_search(
         p_stmt = select(Asset).where(Asset.id.in_(_id_values(candidate_parent_ids)))
         if viewer_id is not None:
             p_stmt = p_stmt.where(asset_access(viewer_id, Operation.SEARCH))
+        if member_ids is not None:
+            p_stmt = p_stmt.where(Asset.library_id.in_(member_ids))
         if library_id:
             p_stmt = p_stmt.where(Asset.library_id == library_id)
         visible_parents = {a.id: a for a in db.execute(project(p_stmt))}
@@ -1452,16 +1538,16 @@ def _execute_product_aware_search(
                 photo_ids[asset.id] = gid
             visible.append(asset)
         ordered = visible
-    if sequence_hits and requested_result_mode == "combined":
-        grouped_frames = {aid for sequence in sequence_hits for aid in sequence.matched_frame_ids}
+    if virtual_hits and requested_result_mode == "combined":
+        grouped_frames = {aid for sequence in virtual_hits for aid in sequence.member_asset_ids}
         ordered = [asset for asset in ordered if asset.id not in grouped_frames]
-    for sequence in sequence_hits:
-        eff_rank[sequence.id] = min((eff_rank.get(aid, 0.0) for aid in sequence.matched_frame_ids), default=0.0) - 0.1
-    projected = sorted([*ordered, *sequence_hits], key=_sort_key) if sequence_hits else ordered
+    for sequence in virtual_hits:
+        eff_rank[sequence.id] = min((eff_rank.get(aid, 0.0) for aid in sequence.member_asset_ids), default=0.0) - 0.1
+    projected = sorted([*ordered, *virtual_hits], key=_sort_key) if virtual_hits else ordered
     total = len(projected)
     effective_offset = _anchor_offset((row.id for row in projected), anchor, effective_offset)
     page_rows = projected[effective_offset : effective_offset + page_size]
-    physical_page = [row for row in page_rows if not isinstance(row, _SequenceSearchHit)]
+    physical_page = [row for row in page_rows if not isinstance(row, _VirtualSearchHit)]
     page_items = []
     if physical_page:
         hydrated = {asset.id: asset for asset in db.scalars(select(Asset).where(
@@ -1528,7 +1614,7 @@ def _execute_product_aware_search(
 
     return {
         "items": page_items,
-        "sequence_ids": [row.id for row in page_rows if isinstance(row, _SequenceSearchHit)],
+        "virtual_ids": [row.id for row in page_rows if isinstance(row, _VirtualSearchHit)],
         "page_order": [row.id for row in page_rows],
         "photo_group_ids": photo_ids,
         "photo_group_matches": photo_matches,
@@ -1537,9 +1623,9 @@ def _execute_product_aware_search(
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
         "facets": _compute_facets(
-            db, viewer_id, group_photos=group_photos, library_id=library_id,
+            db, viewer_id, group_photos=group_photos, library_id=library_id, member_ids=member_ids,
             projected_ids=None if catalog_facets else [asset.id for asset in ordered],
-            sequences=[] if catalog_facets else sequence_hits,
+            sequences=[] if catalog_facets else virtual_hits,
         ) if include_facets else {},
         "search_mode_actual": search_mode_actual,
         "fallback_reason": fallback_reason,
@@ -1617,6 +1703,7 @@ def search_components(
     *,
     q: str | None = None,
     library_id: str | None = None,
+    library_set_id: str | None = None,
     folder: str | None = None,
     folder_recursive: bool = True,
     kind: str | None = None,
@@ -1652,6 +1739,9 @@ def search_components(
             asset_access(viewer_id, Operation.SEARCH),
             occurrence_access(CatalogOccurrence, Operation.SEARCH),
         )
+    member_ids = member_scope(db, library_set_id, viewer_id, library_id)
+    if member_ids is not None:
+        stmt = stmt.where(Asset.library_id.in_(member_ids))
     if library_id:
         stmt = stmt.where(Asset.library_id == library_id)
     if folder:
@@ -1721,10 +1811,76 @@ def _ue_version_sort(pair: tuple[str, int]) -> tuple[int, int]:
         return 0, 0
 
 
+def _counted_facets(db: Session, stmt, visible_library, library_id):
+    """Aggregate ordinary file facets in SQLite without retaining one Python record per visible file."""
+    rows = stmt.cte().prefix_with("MATERIALIZED")
+    scoped = select(rows)
+    if library_id:
+        scoped = scoped.where(rows.c.library_id == library_id)
+    members = scoped.cte().prefix_with("MATERIALIZED")
+    directory = func.rtrim(func.rtrim(members.c.relative_path, func.replace(members.c.relative_path, "/", "")), "/")
+
+    def counts(label, value):
+        return select(literal(label), value, func.count()).where(value.is_not(None)).group_by(value)
+
+    statement = counts("libraries", rows.c.library_id).union_all(
+        counts("categories", members.c.category_id), counts("formats", members.c.package_format),
+        counts("kinds", members.c.kind), counts("publishers", members.c.publisher),
+        counts("versions", members.c.ue_versions_json), counts("directories", directory),
+        select(literal("applications"), CatalogApplication.application, func.count(func.distinct(members.c.id)))
+        .select_from(members).join(CatalogItem, CatalogItem.asset_id == members.c.id)
+        .join(CatalogApplication, CatalogApplication.item_id == CatalogItem.id).group_by(CatalogApplication.application),
+        select(literal("tags"), AssetTag.tag_id, func.count()).select_from(members)
+        .join(AssetTag, AssetTag.asset_id == members.c.id).group_by(AssetTag.tag_id),
+    )
+    grouped = defaultdict(Counter)
+    for label, key, count in db.execute(statement):
+        if key:
+            grouped[label][key] = count
+    folders = Counter()
+    for folder, count in grouped["directories"].items():
+        while folder:
+            folders[folder] += count
+            folder = folder.rpartition("/")[0]
+    versions = Counter()
+    for raw, count in grouped["versions"].items():
+        try:
+            for version in json.loads(raw):
+                versions[version] += count
+        except (TypeError, ValueError):
+            continue
+    tags = []
+    if grouped["tags"]:
+        tags = [(slug, name, color, grouped["tags"][tid]) for tid, slug, name, color in db.execute(
+            select(Tag.id, Tag.slug, Tag.name, Tag.color).where(Tag.id.in_(_id_values(grouped["tags"])))
+        )]
+        tags.sort(key=lambda row: (-row[3], row[1]))
+
+    def values(pairs):
+        return [{"value": key, "count": count} for key, count in pairs]
+
+    by_count = lambda pair: (-pair[1], pair[0])
+    return {
+        "categories": [{"slug": slug, "name": name, "color": color, "count": grouped["categories"][cid]}
+                       for cid, slug, name, color in db.execute(select(Category.id, Category.slug, Category.name,
+                       Category.color).order_by(Category.sort_order, Category.name))],
+        "libraries": [{"id": lid, "name": name, "health_status": health, "count": grouped["libraries"][lid]}
+                      for lid, name, health in db.execute(select(Library.id, Library.name, Library.health_status)
+                      .where(visible_library).order_by(Library.name))],
+        "formats": values(sorted(grouped["formats"].items(), key=by_count)),
+        "publishers": values(sorted(grouped["publishers"].items(), key=by_count)[:40]),
+        "folders": values((key, folders[key]) for key in sorted(folders, key=str.casefold)[:100]),
+        "kinds": values(sorted(grouped["kinds"].items())),
+        "applications": values(sorted(grouped["applications"].items())),
+        "ue_versions": values(sorted(versions.items(), key=_ue_version_sort, reverse=True)),
+        "tags": [{"slug": slug, "name": name, "color": color, "count": n} for slug, name, color, n in tags[:50]],
+    }
+
+
 def _physical_facets(
     db: Session, visible, visible_library, library_id: str | None,
     group_photos: bool, projected_ids: Select | list[str] | None,
-    sequences: list[_SequenceSearchHit],
+    sequences: list[_VirtualSearchHit],
     photo_cards: dict[str, set[str]],
 ) -> dict[str, Any]:
     """Read each visible physical facet row once and reuse its authorization for tags and applications."""
@@ -1740,7 +1896,9 @@ def _physical_facets(
     else:
         stmt = stmt.where(visible)
 
-    rows = db.execute(stmt).all()
+    if not group_photos and not sequences:
+        return _counted_facets(db, stmt, visible_library, library_id)
+    rows = db.execute(stmt.execution_options(yield_per=256))
     library_cards: dict[str, set[str]] = defaultdict(set)
     categories: dict[str, set[str]] = defaultdict(set)
     formats: Counter[str] = Counter()
@@ -1752,44 +1910,44 @@ def _physical_facets(
     card_ids: dict[str, str] = {}
     folder_cards: dict[str, set[str]] = defaultdict(set)
     visible_groups: set[str] = set()
-    for row in rows:
-        is_card = not group_photos or row.kind != "photo_sidecar" or projected_ids is not None
-        groups = photo_cards.get(row.id, set())
-        card_id = next(iter(groups)) if len(groups) == 1 else row.id
+    for asset_id, lib_id, category_id, fmt, publisher, ue_versions, path, kind in rows:
+        is_card = not group_photos or kind != "photo_sidecar" or projected_ids is not None
+        groups = photo_cards.get(asset_id, ())
+        card_id = next(iter(groups)) if len(groups) == 1 else asset_id
         if is_card:
-            library_cards[row.library_id].add(card_id)
-        if library_id and row.library_id != library_id:
+            library_cards[lib_id].add(card_id)
+        if library_id and lib_id != library_id:
             continue
-        asset_ids.append(row.id)
+        asset_ids.append(asset_id)
         visible_groups.update(groups)
         if is_card:
-            card_ids[row.id] = card_id
+            card_ids[asset_id] = card_id
             if photo_cards:
-                path = row.relative_path
                 if path:
                     pos = path.rfind("/")
                     while pos > 0:
                         folder_cards[path[:pos]].add(card_id)
                         pos = path.rfind("/", 0, pos)
             else:
-                paths.append((row.relative_path,))
-            if row.category_id:
-                categories[row.category_id].add(card_id)
-            if row.kind:
-                kinds[row.kind].add(card_id)
-        if row.package_format:
-            formats[row.package_format] += 1
-        if row.publisher:
-            publishers[row.publisher] += 1
-        try:
-            versions.update(json.loads(row.ue_versions_json or "[]"))
-        except (TypeError, ValueError):
-            pass
+                paths.append((path,))
+            if category_id:
+                categories[category_id].add(card_id)
+            if kind:
+                kinds[kind].add(card_id)
+        if fmt:
+            formats[fmt] += 1
+        if publisher:
+            publishers[publisher] += 1
+        if ue_versions and ue_versions != "[]":
+            try:
+                versions.update(json.loads(ue_versions))
+            except (TypeError, ValueError):
+                pass
     for sequence in sequences:
         library_cards[sequence.library_id].add(sequence.id)
         if library_id and sequence.library_id != library_id:
             continue
-        kinds["image_sequence"].add(sequence.id)
+        kinds[sequence.kind].add(sequence.id)
         formats[sequence.package_format] += 1
         if photo_cards:
             prefix = sequence.relative_path.rpartition("/")[0]
@@ -1873,11 +2031,15 @@ def _compute_facets(
     *,
     group_photos: bool = False,
     library_id: str | None = None,
+    member_ids: tuple[str, ...] | None = None,
     projected_ids: Select | list[str] | None = None,
-    sequences: list[_SequenceSearchHit] | None = None,
+    sequences: list[_VirtualSearchHit] | None = None,
 ) -> dict[str, Any]:
-    visible = asset_access(viewer_id) if viewer_id is not None else true()
+    visible = bulk_search_access(viewer_id) if viewer_id is not None else true()
     visible_library = library_access(Library.id, viewer_id) if viewer_id is not None else true()
+    if member_ids is not None:
+        visible = and_(visible, Asset.library_id.in_(member_ids))
+        visible_library = and_(visible_library, Library.id.in_(member_ids))
     photo_cards: dict[str, set[str]] = defaultdict(set)
     if group_photos and viewer_id is not None and projected_ids is None and db.scalar(
         select(PhotoLink.group_id).limit(1)

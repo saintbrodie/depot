@@ -6,15 +6,18 @@ import hashlib
 import json
 import os
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import PurePosixPath
 
-from sqlalchemy import and_, case, exists, func, literal, or_, select
+from sqlalchemy import and_, case, column, exists, func, literal, or_, select, table, text
 from sqlalchemy.orm import Session, aliased
 
 from app.models.asset import Asset, AssetPreview, AssetVersion
 from app.models.catalog import CatalogGroup, CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
 from app.models.library import Library
 from app.services.discovery import MULTIPART_CONT_RE, RAR_PART_CONT_RE
+from app.services.playback import is_playback_preview
+from app.services.scope_rules import scope_visible
 
 
 class Operation(StrEnum):
@@ -26,8 +29,14 @@ class Operation(StrEnum):
     ANALYZE = "analyze"
 
 
+def scope_revision(library_id):
+    history = table("library_scope_history", column("library_id"), column("id"))
+    return select(func.max(history.c.id)).where(history.c.library_id == library_id).correlate_except(history).scalar_subquery()
+
+
 def permission_revision(
     db: Session, user_id: str, library_id: str | None, operations: frozenset[str],
+    member_ids: tuple[str, ...] | None = None,
 ) -> str:
     """Bind a continuation to the live policy inputs for its scope."""
     digest = hashlib.sha256(json.dumps([user_id, sorted(operations)]).encode("utf-8"))
@@ -37,19 +46,24 @@ def permission_revision(
     policies = select(CatalogLibraryPolicy.library_id, CatalogLibraryPolicy.revision).order_by(
         CatalogLibraryPolicy.library_id,
     )
+    scopes = select(Library.id, Library.library_type, Library.discovery_config_json, scope_revision(Library.id)).where(
+        library_access(Library.id, user_id),
+    ).order_by(Library.id)
     overrides = select(
         CatalogOccurrence.id, CatalogOccurrence.allowed_operations_json,
         CatalogOccurrence.license_status, CatalogOccurrence.policy_revision,
     ).where(or_(
         CatalogOccurrence.allowed_operations_json.is_not(None), CatalogOccurrence.license_status == "restricted",
     )).order_by(CatalogOccurrence.id)
-    if library_id:
-        grants = grants.where(CatalogLibraryGrant.library_id == library_id)
-        policies = policies.where(CatalogLibraryPolicy.library_id == library_id)
+    scoped_ids = member_ids if member_ids is not None else ((library_id,) if library_id else None)
+    if scoped_ids is not None:
+        scopes = scopes.where(Library.id.in_(scoped_ids))
+        grants = grants.where(CatalogLibraryGrant.library_id.in_(scoped_ids))
+        policies = policies.where(CatalogLibraryPolicy.library_id.in_(scoped_ids))
         overrides = overrides.join(Asset, Asset.id == CatalogOccurrence.container_asset_id).where(
-            Asset.library_id == library_id,
+            Asset.library_id.in_(scoped_ids),
         )
-    for query in (grants, policies, overrides):
+    for query in (grants, policies, overrides, scopes):
         for row in db.execute(query):
             digest.update(json.dumps(tuple(row), separators=(",", ":")).encode("utf-8"))
             digest.update(b"\0")
@@ -91,11 +105,11 @@ def _operation_in_json(column, operation: Operation):
 
 def occurrence_access(occurrence, operation: Operation):
     allowed = _operation_in_json(occurrence.allowed_operations_json, operation)
+    legacy = occurrence.allowed_operations_json.is_(None)
     if operation == Operation.EXPORT:
         return and_(occurrence.license_status == "known", allowed)
     if operation == Operation.ANALYZE:
-        return and_(occurrence.license_status != "restricted", allowed)
-    legacy = occurrence.allowed_operations_json.is_(None)
+        return and_(occurrence.license_status != "restricted", or_(legacy, allowed))
     if operation == Operation.DOWNLOAD:
         legacy = and_(legacy, occurrence.license_status != "restricted")
     return or_(legacy, allowed)
@@ -224,6 +238,7 @@ def relationship_allows(operation: Operation):
     return or_(allowed.is_(None), _operation_in_json(allowed, operation))
 
 
+@lru_cache(maxsize=len(Operation))
 def _occurrence_and_alias_access(operation: Operation):
     """Live SQL check for direct root occurrence rights plus restricted-alias protection."""
     occurrence = aliased(CatalogOccurrence)
@@ -261,9 +276,10 @@ def _occurrence_and_alias_access(operation: Operation):
     )
 
 
+@lru_cache(maxsize=128)
 def asset_access(user_id: str, operation: Operation = Operation.SEARCH, *, apply_discovery_policy: bool = True):
     """SQL predicate for a physical asset. Apply it before counting or paging."""
-    discovery = _automatic_path_access() if apply_discovery_policy else literal(True)
+    discovery = discovery_path_access() if apply_discovery_policy else literal(True)
     return and_(
         library_access(Asset.library_id, user_id, operation),
         _occurrence_and_alias_access(operation),
@@ -271,25 +287,106 @@ def asset_access(user_id: str, operation: Operation = Operation.SEARCH, *, apply
     )
 
 
-def _automatic_path_access():
+@lru_cache(maxsize=1)
+def _denied_search_ids():
+    """Drive the bulk-search exclusion query from denied occurrences and their ancestors."""
+    source = aliased(Asset)
+    candidate = aliased(Asset)
+    denied = select(source.id, source.library_id, source.relative_path.label("path"),
+                    _library_case_sensitive_sql().label("sensitive")).select_from(CatalogOccurrence).join(
+        source, source.id == CatalogOccurrence.container_asset_id
+    ).join(Library, Library.id == source.library_id).where(
+        CatalogOccurrence.member_key == "", ~occurrence_access(CatalogOccurrence, Operation.SEARCH),
+    ).correlate(None).cte().prefix_with("MATERIALIZED")
+
+    def same_path(column, path, sensitive):
+        return and_(func.lower(column) == func.lower(path), or_(~sensitive, column == path))
+
+    # Keep the small denied set on the driving side so SQLite can use the
+    # expression indexes for each path instead of scanning assets and versions.
+    aliases = select(candidate.id).select_from(denied).outerjoin(candidate, and_(
+        candidate.library_id == denied.c.library_id,
+        same_path(candidate.relative_path, denied.c.path, denied.c.sensitive),
+    )).correlate(None)
+    versions = select(candidate.id).select_from(denied).outerjoin(AssetVersion, same_path(
+        AssetVersion.relative_path, denied.c.path, denied.c.sensitive,
+    )).outerjoin(candidate, and_(candidate.id == AssetVersion.asset_id, candidate.library_id == denied.c.library_id,
+                                 candidate.id != denied.c.id)).correlate(None)
+
+    slash = func.instr(denied.c.path, "/")
+    parents = select(denied.c.library_id, denied.c.sensitive, func.substr(denied.c.path, 1, slash - 1).label("path"),
+                     func.substr(denied.c.path, slash + 1).label("rest")).where(slash > 0).cte(recursive=True)
+    next_slash = func.instr(parents.c.rest, "/")
+    parents = parents.union_all(select(
+        parents.c.library_id, parents.c.sensitive,
+        parents.c.path + literal("/") + func.substr(parents.c.rest, 1, next_slash - 1),
+        func.substr(parents.c.rest, next_slash + 1),
+    ).where(next_slash > 0))
+    grouped = select(CatalogItem.asset_id).join(CatalogGroup, CatalogGroup.item_id == CatalogItem.id).where(
+        CatalogItem.asset_id.is_not(None)).correlate(None)
+    wrappers = select(candidate.id).select_from(parents).outerjoin(candidate, and_(
+        candidate.library_id == parents.c.library_id, candidate.relative_path != "",
+        same_path(candidate.relative_path, parents.c.path, parents.c.sensitive),
+        candidate.id.not_in(grouped),
+    )).correlate(None)
+    denied_ids = select(denied.c.id).union(aliases, versions, wrappers).cte().prefix_with("MATERIALIZED")
+    return select(denied_ids.c.id).where(denied_ids.c.id.is_not(None))
+
+
+@lru_cache(maxsize=128)
+def bulk_search_access(user_id: str):
+    """Live SQL equivalent to the point search check for scans of many catalog rows."""
+    return and_(library_access(Asset.library_id, user_id), discovery_path_access(),
+                Asset.id.not_in(_denied_search_ids()))
+
+
+def refresh_scope_projection(db: Session, library: Library) -> None:
+    policy = library.discovery_config_json or "{}"
+    if library.library_type != "automatic" or '"scope_version"' not in policy:
+        return
+    db.flush()
+    db.execute(text("""
+        INSERT INTO library_scope_visibility (asset_id, library_id, scope_revision, visible)
+        SELECT a.id, a.library_id, (SELECT COALESCE(MAX(id), 0) FROM library_scope_history WHERE library_id = :lib),
+            depot_scope_visible(:policy, a.relative_path)
+            AND (:software OR NOT EXISTS (
+                SELECT 1 FROM catalog_items i WHERE i.asset_id = a.id AND i.kind = 'software'
+            ))
+        FROM assets a WHERE a.library_id = :lib AND NOT EXISTS (
+            SELECT 1 FROM library_scope_visibility cache WHERE cache.asset_id = a.id
+        )
+    """), {"lib": library.id, "policy": policy, "software": json.loads(policy).get("allow_software") is True})
+
+
+@lru_cache(maxsize=1)
+def discovery_path_access():
     lib_check = aliased(Library)
     ci_sw = aliased(CatalogItem)
+    cache = table("library_scope_visibility", column("asset_id"), column("library_id"), column("visible"))
     lib_check_cfg = case(
         (func.json_valid(lib_check.discovery_config_json) == 1, lib_check.discovery_config_json),
         else_="{}",
     )
-    no_active_auto_filters = ~exists(
+    # Both counts use library indexes. An up-to-date projection allows one
+    # uncorrelated lookup of denied IDs for the entire result set.
+    source_count = select(func.count()).select_from(Asset).where(
+        Asset.library_id == lib_check.id).correlate(lib_check).scalar_subquery()
+    cached_count = select(func.count()).select_from(cache).where(
+        cache.c.library_id == lib_check.id).correlate(lib_check).scalar_subquery()
+    legacy_filters = or_(
+        func.json_array_length(lib_check_cfg, "$.exclude_paths") > 0,
+        and_(
+            func.coalesce(func.json_extract(lib_check_cfg, "$.allow_software"), 0) != 1,
+            exists(select(1).select_from(ci_sw).where(ci_sw.kind == "software")),
+        ),
+    )
+    no_live_filters = ~exists(
         select(1)
         .select_from(lib_check)
         .where(
             lib_check.library_type == "automatic",
-            or_(
-                func.json_array_length(lib_check_cfg, "$.exclude_paths") > 0,
-                and_(
-                    func.coalesce(func.json_extract(lib_check_cfg, "$.allow_software"), 0) != 1,
-                    exists(select(1).select_from(ci_sw).where(ci_sw.kind == "software")),
-                ),
-            ),
+            case((func.json_type(lib_check_cfg, "$.scope_version").is_not(None), source_count != cached_count),
+                 else_=legacy_filters),
         )
     )
     config = case((func.json_valid(Library.discovery_config_json) == 1, Library.discovery_config_json), else_="{}")
@@ -317,18 +414,20 @@ def _automatic_path_access():
         select(1).where(CatalogItem.asset_id == Asset.id, CatalogItem.kind == "software").correlate(Asset)
     )
     software_disabled = func.coalesce(func.json_extract(config, "$.allow_software"), 0) != 1
-    return or_(
-        no_active_auto_filters,
-        ~exists(
-            select(1)
-            .where(
-                Library.id == Asset.library_id,
-                Library.library_type == "automatic",
-                or_(matches, and_(software_disabled, software)),
-            )
-            .correlate(Asset)
-        ),
+    projected = select(cache.c.visible).where(cache.c.asset_id == Asset.id).correlate(Asset).scalar_subquery()
+    live = ~exists(
+        select(1)
+        .where(
+            Library.id == Asset.library_id,
+            Library.library_type == "automatic",
+            or_(case((func.json_type(config, "$.scope_version").is_not(None),
+                      func.depot_scope_visible(config, Asset.relative_path) == 0), else_=matches),
+                and_(software_disabled, software)),
+        )
+        .correlate(Asset)
     )
+    denied = select(cache.c.asset_id).where(cache.c.visible == 0)
+    return and_(Asset.id.not_in(denied), or_(no_live_filters, func.coalesce(projected, live) == 1))
 
 
 def visible_asset(db: Session, asset_id: str, user_id: str, operation: Operation = Operation.SEARCH) -> Asset | None:
@@ -338,12 +437,14 @@ def visible_asset(db: Session, asset_id: str, user_id: str, operation: Operation
 def preview_source(db: Session, preview: AssetPreview, parent: Asset | None) -> tuple[Asset | None, str | None]:
     """Resolve a companion against the live catalog, including older parent-bound preview rows."""
     occurrence = db.get(CatalogOccurrence, preview.input_occurrence_id) if preview.input_occurrence_id else None
+    if preview.input_occurrence_id and occurrence is None:
+        return None, None
     if parent is not None and preview.source_relative_path and preview.source_relative_path != parent.relative_path:
         source = db.scalar(select(Asset).where(
             Asset.library_id == parent.library_id, Asset.relative_path == preview.source_relative_path,
         ))
         if source is not None:
-            return source, None  # The exact physical source takes precedence over a legacy parent binding.
+            return source, occurrence.id if occurrence is not None else None
     if occurrence is not None:
         return db.get(Asset, occurrence.container_asset_id), occurrence.id
     return parent, None
@@ -352,12 +453,23 @@ def preview_source(db: Session, preview: AssetPreview, parent: Asset | None) -> 
 def preview_allowed(db: Session, preview: AssetPreview, parent: Asset | None, user_id: str) -> bool:
     if preview.state in ("stale", "revoked"):
         return False
+    if parent is not None and preview.source_relative_path:
+        policy = parent.library.discovery_config_json
+        if policy and '"scope_version"' in policy and not scope_visible(policy, preview.source_relative_path):
+            return False
+    if preview.media_type in {"audio", "video"} and not is_playback_preview(preview):
+        return False
+    if preview.origin == "zip_artwork":
+        return (
+            parent is not None and preview.source_revision == parent.content_fingerprint
+            and intact_container_allowed(db, parent.id, Operation.PREVIEW)
+        )
     # Direct derivatives have already passed the parent's PREVIEW check in the calling projection.
     if parent is not None and not preview.input_occurrence_id and not preview.source_relative_path:
         return True
     source, occurrence_id = preview_source(db, preview, parent)
     if source is None:
-        return not preview.input_occurrence_id
+        return False
     if parent is None or source.id != parent.id:
         if visible_asset(db, source.id, user_id, Operation.PREVIEW) is None:
             return False
@@ -369,12 +481,12 @@ def preview_allowed(db: Session, preview: AssetPreview, parent: Asset | None, us
 
 
 def source_analysis_access():
-    """Library consent never substitutes for affirmative consent on the physical source."""
-    return exists(select(1).where(
+    """Check source restrictions when the library permits analysis."""
+    return and_(discovery_path_access(), exists(select(1).where(
         CatalogOccurrence.container_asset_id == Asset.id,
         CatalogOccurrence.member_key == "",
         occurrence_access(CatalogOccurrence, Operation.ANALYZE),
-    ))
+    )))
 
 
 def intact_container_allowed(db: Session, asset_id: str, operation: Operation) -> bool:

@@ -141,6 +141,15 @@ export const ActiveJobDetailCard: React.FC<ActiveJobDetailCardProps> = ({ job, o
     (indeterminate ? 0 : Math.min(100, Math.round((job.progress_current / job.progress_total) * 100)));
 
   const metrics: { label: string; value: string }[] = [];
+  if (d.recovery === 'recheck' || d.recovery === 'replan') {
+    metrics.push({ label: 'Recovery', value: d.recovery === 'recheck' ? 'Rechecking committed inventory' : 'Reviewing changed scope' });
+  }
+  if (typeof d.pending_dirs === 'number') {
+    metrics.push({ label: 'Folders pending', value: d.pending_dirs.toLocaleString() });
+  }
+  if (d.retryable_gaps) {
+    metrics.push({ label: 'Gaps to recheck', value: d.retryable_gaps.toLocaleString() });
+  }
   if (typeof d.dirs_scanned === 'number' && d.dirs_scanned > 0) {
     metrics.push({ label: 'Folders scanned', value: d.dirs_scanned.toLocaleString() });
   }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowUp, Folder, HardDrive, Loader2 } from 'lucide-react';
 import { api } from '../api';
 import { Modal } from './Modal';
@@ -12,7 +12,8 @@ interface BrowseResponse {
   current_path: string;
   parent_path: string | null;
   entries: BrowseEntry[];
-  truncated: boolean;
+  next_cursor?: string | null;
+  entry_errors?: boolean;
 }
 
 interface Props {
@@ -27,25 +28,32 @@ export const FolderBrowserModal: React.FC<Props> = ({ open, initialPath = '', on
   const [parentPath, setParentPath] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState('');
   const [entries, setEntries] = useState<BrowseEntry[]>([]);
-  const [truncated, setTruncated] = useState(false);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const generation = useRef(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const loadPath = useCallback(async (target: string) => {
+  const loadPath = useCallback(async (target: string, continuation?: string) => {
+    const revision = ++generation.current;
+    setCursor(null);
     setLoading(true);
     setError('');
     try {
-      const qs = target.trim() ? `?path=${encodeURIComponent(target.trim())}` : '';
+      const params = new URLSearchParams({ path: target.trim() });
+      if (continuation) params.set('cursor', continuation);
+      const qs = `?${params}`;
       const res = await api<BrowseResponse>(`/api/libraries/browse${qs}`);
+      if (revision !== generation.current) return;
       setCurrentPath(res.current_path);
       setParentPath(res.parent_path);
       setPathInput(res.current_path);
-      setEntries(res.entries || []);
-      setTruncated(Boolean(res.truncated));
+      setEntries(previous => continuation ? [...previous, ...res.entries] : res.entries);
+      setCursor(res.next_cursor ?? null);
+      if (res.entry_errors) setError('Some entries could not be read.');
     } catch (err: any) {
-      setError(err.message || 'Could not open folder');
+      if (revision === generation.current) setError(err.message || 'Could not open folder');
     } finally {
-      setLoading(false);
+      if (revision === generation.current) setLoading(false);
     }
   }, []);
 
@@ -53,6 +61,7 @@ export const FolderBrowserModal: React.FC<Props> = ({ open, initialPath = '', on
     if (open) {
       loadPath(initialPath || '');
     }
+    return () => { generation.current++; };
   }, [open, initialPath, loadPath]);
 
   const handleGo = (e: React.FormEvent) => {
@@ -178,10 +187,10 @@ export const FolderBrowserModal: React.FC<Props> = ({ open, initialPath = '', on
           )}
         </div>
 
-        {truncated && (
-          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            Showing the first 250 subfolders. Type a path above to jump directly deeper.
-          </div>
+        {cursor && (
+          <button type="button" className="btn" disabled={loading} onClick={() => loadPath(currentPath, cursor)}>
+            Load more folders
+          </button>
         )}
       </div>
     </Modal>

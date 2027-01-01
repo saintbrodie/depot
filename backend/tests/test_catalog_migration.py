@@ -12,7 +12,7 @@ from sqlalchemy import create_engine
 from app.config import get_settings
 from app.services import schema
 
-CURRENT_HEAD = schema.INFERENCE_POLICY
+CURRENT_HEAD = schema.LIBRARY_SETS
 
 _PROTECTED_PROJECTIONS = {
     "asset_tags": "id, asset_id, tag_id, added_by, created_at",
@@ -108,6 +108,29 @@ def _migrate():
     command.upgrade(config, "head")
 
 
+def test_pre_selector_reader_refuses_selected_only_catalog(monkeypatch):
+    """Exercise the startup fence with the schema registry shipped before C2."""
+    engine = create_engine("sqlite://")
+    selector = '{"scope_version":2,"selection_mode":"selected","include_paths":["Graphics"]}'
+    with engine.begin() as connection:
+        raw = connection.connection.driver_connection
+        for revision, filename in schema._SCHEMA_FILES.items():
+            raw.executescript((schema.MIGRATIONS / filename).read_text(encoding="utf-8"))
+            if revision == schema.LIBRARY_SCOPE:
+                break
+        _insert(raw, "libraries", id="selected", library_type="automatic", discovery_config_json=selector)
+        connection.exec_driver_sql("CREATE TABLE alembic_version (version_num TEXT PRIMARY KEY)")
+        connection.exec_driver_sql("INSERT INTO alembic_version VALUES (?)", (schema.LIBRARY_SCOPE,))
+    monkeypatch.delitem(schema._SCHEMA_FILES, schema.LIBRARY_SETS)
+    monkeypatch.delitem(schema._SCHEMA_FILES, schema.LIBRARY_SCOPE)
+    with pytest.raises(schema.CatalogSchemaError, match="unsupported"), engine.begin() as connection:
+        schema.upgrade_sqlite(connection, Path("unused.db"), schema.ASSET_ROUTES,
+                              lambda: pytest.fail("Incompatible reader attempted migration"), allow_existing=False)
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT discovery_config_json FROM libraries").scalar_one() == selector
+        assert connection.exec_driver_sql("SELECT count(*) FROM background_jobs").scalar_one() == 0
+
+
 @pytest.mark.parametrize("versioned", [False, True])
 def test_legacy_upgrade_is_repeatable_and_recovers_offline_catalog(catalog, versioned):
     _legacy(catalog, versioned)
@@ -139,6 +162,26 @@ def test_legacy_upgrade_is_repeatable_and_recovers_offline_catalog(catalog, vers
         assert db.execute("SELECT asset_id FROM assets_fts WHERE assets_fts MATCH 'personal'").fetchall() == []
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_asset_routes_backfill_and_reserve_addresses(catalog):
+    _legacy(catalog, versioned=True)
+    with closing(sqlite3.connect(catalog)) as db, db:
+        _insert(db, "assets", id="asset-2", library_id="library-1", relative_path="ForestExtra", slug="fixture")
+    _migrate()
+
+    with closing(sqlite3.connect(catalog)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        assert db.execute("SELECT slug, asset_id FROM asset_routes ORDER BY slug").fetchall() == [
+            ("fixture", "asset-1"), ("fixture~asset-2", "asset-2"),
+        ]
+        db.execute("UPDATE assets SET slug = 'renamed' WHERE id = 'asset-1'")
+        db.execute("DELETE FROM assets WHERE id = 'asset-2'")
+        _insert(db, "assets", id="asset-3", library_id="library-1", relative_path="ForestNew", slug="fixture")
+        _insert(db, "assets", id="asset-2", library_id="library-1", relative_path="ForestExtra", slug="elsewhere")
+        assert db.execute("SELECT slug, asset_id FROM asset_routes ORDER BY slug").fetchall() == [
+            ("fixture", "asset-1"), ("fixture~asset-2", "asset-2"), ("fixture~asset-3", "asset-3"),
+        ]
 
 
 def test_empty_catalog_schema_and_concurrent_service_lock(catalog):

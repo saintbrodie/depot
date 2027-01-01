@@ -8,15 +8,16 @@ import warnings
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
-from app.api import admin, ai, assets, auth, downloads, exports, libraries, media, organization, photos
+from app.api import admin, ai, assets, auth, capabilities, covers, downloads, exports, libraries, library_sets, media, organization, packages, photos, source_review
 from app.config import PROJECT_ROOT, get_settings
 from app.core.logging import setup_logging
 from app.core.token_activity import token_activity_writer
 from app.database import get_engine, get_session_factory
+from app.services.library_sets import SetUnavailable
 from app.services.jobs import job_worker
 from app.services.schema import catalog_lock, catalog_path
 from app.services.seed import ensure_schema, seed_defaults
@@ -69,8 +70,15 @@ def create_app() -> FastAPI:
         return {"status": "ok", "service": "depot", "version": "0.1.0"}
 
     app.include_router(auth.router)
+    @app.exception_handler(SetUnavailable)
+    async def missing_set(request, exc):
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
     app.include_router(libraries.router)
+    app.include_router(library_sets.router)
     app.include_router(assets.router)
+    app.include_router(covers.router)
+    app.include_router(capabilities.router)
     app.include_router(assets.search_router)
     app.include_router(assets.items_router)
     app.include_router(downloads.router)
@@ -81,6 +89,8 @@ def create_app() -> FastAPI:
     app.include_router(admin.jobs_router)
     app.include_router(admin.health_router)
     app.include_router(exports.router)
+    app.include_router(packages.router)
+    app.include_router(source_review.router)
     app.include_router(ai.router)
 
     # Serve built React SPA if present

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Eye, EyeOff, X } from 'lucide-react';
 
 interface ModalProps {
@@ -21,6 +21,35 @@ export const Modal: React.FC<ModalProps> = ({
   children,
 }) => {
   const titleId = useId();
+  const dialog = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const surface = dialog.current;
+    if (!open || !surface) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusable = () => [...surface.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]',
+    )].filter(element => element.getClientRects().length > 0);
+    (focusable()[0] || surface).focus();
+    const trap = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return;
+      const dialogs = document.querySelectorAll('[aria-modal="true"]');
+      if (dialogs[dialogs.length - 1] !== surface) return;
+      const controls = focusable();
+      const first = controls[0] || surface;
+      const last = controls[controls.length - 1] || surface;
+      if (!surface.contains(document.activeElement) || (event.shiftKey && document.activeElement === first)
+        || (!event.shiftKey && document.activeElement === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+    };
+    document.addEventListener('keydown', trap);
+    return () => {
+      document.removeEventListener('keydown', trap);
+      if (previous?.isConnected) previous.focus();
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -39,6 +68,8 @@ export const Modal: React.FC<ModalProps> = ({
   return (
     <div className="modal-backdrop" onClick={onClose} role="presentation">
       <div
+        ref={dialog}
+        tabIndex={-1}
         className={`modal ${wide ? 'modal-wide' : ''}`}
         style={maxWidth ? { maxWidth } : undefined}
         role="dialog"

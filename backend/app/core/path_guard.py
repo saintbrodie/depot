@@ -197,6 +197,7 @@ def check_library_accessibility(
     root_path: str,
     *,
     mount_sentinel: str | None = None,
+    count_entries: bool = True,
 ) -> AccessibilityResult:
     """Strictly read-only health check: verifies path exists, is a dir, optional sentinel, and is listable."""
     t0 = time.perf_counter()
@@ -251,10 +252,10 @@ def check_library_accessibility(
                     resolved_unc=unc,
                 )
 
-        count = 0
+        count = 0 if count_entries else None
         with os.scandir(str(p)) as it:
-            for _ in it:
-                count += 1
+            if count_entries:
+                count = sum(1 for _ in it)
         latency_ms = int((time.perf_counter() - t0) * 1000)
         status = "degraded" if latency_ms > 5000 else "online"
         return AccessibilityResult(
@@ -263,7 +264,7 @@ def check_library_accessibility(
             latency_ms=latency_ms,
             entry_count=count,
             resolved_unc=unc,
-            case_sensitive=probe_filesystem_case_sensitivity(root_path),
+            case_sensitive=probe_filesystem_case_sensitivity(root_path) if count_entries else None,
         )
     except PermissionError as exc:
         return AccessibilityResult(

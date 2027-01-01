@@ -11,6 +11,7 @@ import {
   FolderPlus,
   FolderTree as FolderTreeIcon,
   Heart,
+  ImageIcon,
   Layers,
   LayoutGrid,
   List,
@@ -24,10 +25,13 @@ import {
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api, formatBytes, formatDate, formatFormatLabel, STREAMABLE_AUDIO_FORMATS } from '../api';
+import { assetPagePath } from '../assetLinks';
+import { claimPlayback } from '../mediaPlayback';
 import { useAuth } from '../AuthContext';
 import { AssetCard } from '../components/AssetCard';
 import { FolderCard } from '../components/FolderCard';
 import { FolderTree } from '../components/FolderTree';
+import { ImageSearchDialog } from '../components/ImageSearchDialog';
 import { Modal } from '../components/Modal';
 import {
   AssetSummary,
@@ -80,6 +84,7 @@ interface LibraryPrefs {
   sidebarOpen?: boolean;
   shelf?: Shelf;
   library_id?: string;
+  library_set_id?: string;
   category?: string;
   ue_version?: string;
   package_format?: string;
@@ -133,6 +138,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         next.set('shelf', saved.shelf);
       }
     }
+    if (saved.library_set_id) next.set('library_set_id', saved.library_set_id);
     if (saved.library_id) next.set('library_id', saved.library_id);
     if (saved.category) next.set('category', saved.category);
     if (saved.ue_version) next.set('ue_version', saved.ue_version);
@@ -158,6 +164,14 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   }, []);
 
   const [items, setItems] = useState<AssetSummary[]>([]);
+  const [librarySets, setLibrarySets] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{ items: { id: string; name: string }[] }>('/api/library-sets', { signal: controller.signal })
+      .then(result => setLibrarySets(result.items))
+      .catch(() => { if (!controller.signal.aborted) setLibrarySets([]); });
+    return () => controller.abort();
+  }, [user?.id]);
   const [facets, setFacets] = useState<Facets | null>(null);
   const facetsLoadedRef = useRef(false);
   const facetsLibraryIdRef = useRef<string | null>(null);
@@ -174,6 +188,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const [archiveMembers, setArchiveMembers] = useState<ArchiveMemberResult[]>([]);
   const [archiveTotal, setArchiveTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [imageSearchOpen, setImageSearchOpen] = useState(false);
+  const imageSearchTrigger = useRef<HTMLButtonElement>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(() => {
     if (typeof window === 'undefined') return true;
@@ -234,6 +250,8 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   const pageSize = VALID_PAGE_SIZES.includes(pageSizeRaw) ? pageSizeRaw : 36;
 
   const libraryId = searchParams.get('library_id') || '';
+  const setId = searchParams.get('library_set_id') || '';
+  const scopeKey = setId + '/' + libraryId;
   const category = searchParams.get('category') || '';
   const ueVersion = searchParams.get('ue_version') || '';
   const pkgFormat = searchParams.get('package_format') || '';
@@ -322,6 +340,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       sidebarOpen: isDesktop ? sidebarOpen : prev.sidebarOpen,
       shelf: shelf !== 'all' ? shelf : undefined,
       library_id: libraryId || undefined,
+      library_set_id: setId || undefined,
       category: category || undefined,
       ue_version: ueVersion || undefined,
       package_format: pkgFormat || undefined,
@@ -346,6 +365,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     sidebarOpen,
     shelf,
     libraryId,
+    setId,
     category,
     ueVersion,
     pkgFormat,
@@ -414,8 +434,9 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     if (shelf !== 'all' || effectiveBrowseMode !== 'folders') return;
     let cancelled = false;
     setFolderLoading(true);
-    const needTree = folderTreeLibRef.current !== libraryId;
+    const needTree = folderTreeLibRef.current !== scopeKey;
     const params = new URLSearchParams();
+    if (setId) params.set('library_set_id', setId);
     if (libraryId) params.set('library_id', libraryId);
     if (folder) params.set('folder', folder);
     params.set('include_tree', needTree ? 'true' : 'false');
@@ -426,7 +447,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         setFolderData(res);
         if (needTree) {
           setFolderTree(res.tree || []);
-          folderTreeLibRef.current = libraryId;
+          folderTreeLibRef.current = scopeKey;
         }
       })
       .catch(() => {
@@ -438,7 +459,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     return () => {
       cancelled = true;
     };
-  }, [libraryId, folder, shelf, effectiveBrowseMode, folderRefreshNonce, pendingRestoreParams]);
+  }, [scopeKey, libraryId, setId, folder, shelf, effectiveBrowseMode, folderRefreshNonce, pendingRestoreParams]);
 
   const loadAssets = useCallback(async () => {
     if (!restoredRef.current && pendingRestoreParams) return;
@@ -449,11 +470,14 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
     setLoading(true);
     try {
       if (shelf === 'viewed' || shelf === 'downloaded' || shelf === 'recent') {
+        const scopeParams = new URLSearchParams();
+        if (setId) scopeParams.set('library_set_id', setId);
+        if (libraryId) scopeParams.set('library_id', libraryId);
         const shelves = await api<{
           recently_added: AssetSummary[];
           recently_viewed: AssetSummary[];
           frequently_downloaded: AssetSummary[];
-        }>('/api/assets/shelves', { signal: controller.signal });
+        }>('/api/assets/shelves?' + scopeParams, { signal: controller.signal });
         if (reqId !== searchReqIdRef.current) return;
         const map = {
           recent: shelves.recently_added,
@@ -465,23 +489,24 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
         setArchiveTotal(0);
         setTotal(map[shelf].length);
         setTotalPages(1);
-        if (!facetsLoadedRef.current) {
-          const fRes = await api<{ facets: Facets }>('/api/assets?page_size=1', { signal: controller.signal });
+        if (!facetsLoadedRef.current || facetsLibraryIdRef.current !== scopeKey) {
+          const fRes = await api<{ facets: Facets }>('/api/assets?page_size=1&' + scopeParams, { signal: controller.signal });
           if (reqId !== searchReqIdRef.current) return;
           setFacets(fRes.facets);
           facetsLoadedRef.current = true;
-          facetsLibraryIdRef.current = '';
+          facetsLibraryIdRef.current = scopeKey;
         }
         setLoading(false);
         return;
       }
 
-      const needFacets = !facetsLoadedRef.current || facetsLibraryIdRef.current !== libraryId;
+      const needFacets = !facetsLoadedRef.current || facetsLibraryIdRef.current !== scopeKey;
       const params = new URLSearchParams();
       params.set('group_photos', 'true');
       if (!needFacets) params.set('include_facets', 'false');
       else params.set('facet_scope', 'catalog');
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
+      if (setId) params.set('library_set_id', setId);
       if (libraryId) params.set('library_id', libraryId);
       if (category) params.set('category', category);
       if (ueVersion) params.set('ue_version', ueVersion);
@@ -528,12 +553,14 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       if (needFacets) {
         setFacets(res.facets);
         facetsLoadedRef.current = true;
-        facetsLibraryIdRef.current = libraryId;
+        facetsLibraryIdRef.current = scopeKey;
       }
       setActualMode(res.search_mode_actual || 'keyword');
       setFallbackReason(res.fallback_reason || null);
     } catch (err: any) {
       if (err?.name === 'AbortError' || reqId !== searchReqIdRef.current) return;
+      setItems([]); setFacets(null); setTotal(0); setArchiveMembers([]); setArchiveTotal(0);
+      facetsLoadedRef.current = false;
       notify(err.message || 'Failed loading assets', 'error');
     } finally {
       if (reqId === searchReqIdRef.current) setLoading(false);
@@ -541,6 +568,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
   }, [
     searchQuery,
     libraryId,
+    setId,
     category,
     ueVersion,
     pkgFormat,
@@ -620,8 +648,11 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
       if (audioRef.current) {
         audioRef.current.pause();
       }
-      const el = new Audio(`/api/media/stream/${asset.id}`);
+      if (!asset.audio_preview_url) return;
+      const el = new Audio(asset.audio_preview_url);
       audioRef.current = el;
+      el.onplay = () => claimPlayback(el);
+      el.onpause = () => setPlayingAudioId(cur => cur === asset.id ? null : cur);
       setPlayingAudioId(asset.id);
       el.onended = () => setPlayingAudioId((cur) => (cur === asset.id ? null : cur));
       el.onerror = () => {
@@ -689,6 +720,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
 
   const activeFilterCount = [
     libraryId,
+    setId,
     category,
     ueVersion,
     pkgFormat,
@@ -822,6 +854,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
             query_version: '1',
             q: searchQuery.trim() || null,
             library_id: libraryId || null,
+            library_set_id: setId || null,
             category: category || null,
             kind: assetKind || null,
             application: application || null,
@@ -891,6 +924,16 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
             </div>
           </div>
 
+          {(librarySets.length > 0 || setId) && <label className="filter-section">
+            Library set
+            <select aria-label="Library set" className="select" value={setId} onChange={event => updateParams({
+              library_set_id: event.target.value || null, library_id: null, folder: null,
+            })}>
+              <option value="">All connections</option>
+              {setId && !librarySets.some(set => set.id === setId) && <option value={setId}>Selected set</option>}
+              {librarySets.map(set => <option key={set.id} value={set.id}>{set.name}</option>)}
+            </select>
+          </label>}
           {/* Libraries */}
           {facets && facets.libraries.length > 0 && (
             <div className="filter-section">
@@ -1293,6 +1336,15 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
               <Filter size={13} /> {sidebarOpen ? 'Hide Filters' : 'Filters'}
               {activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
             </button>
+            <button
+              ref={imageSearchTrigger}
+              type="button"
+              className="btn btn-sm"
+              aria-haspopup="dialog"
+              onClick={() => setImageSearchOpen(true)}
+            >
+              <ImageIcon size={14} /> Search by Image
+            </button>
             {shelf === 'all' && !searchQuery.trim() && (
               <div
                 style={{
@@ -1465,8 +1517,10 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
               <option value="semantic">Mode: Semantic</option>
             </select>
             {fallbackReason && searchMode !== 'keyword' && (
-              <span className="badge badge-neutral" title={fallbackReason}>
-                Using {actualMode}
+              <span className="badge badge-neutral">
+                {fallbackReason === 'precise_filename_uses_keyword' ? 'Using filename search' :
+                  fallbackReason === 'query_contains_local_or_sensitive_text' ? 'Using keyword search for local terms' :
+                    `Using ${actualMode}`}
               </span>
             )}
             {!isGuest && (activeFilterCount > 0 || searchQuery.trim()) && (
@@ -1861,7 +1915,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                       )}
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-                          <Link to={`/assets/${a.id}`} className="list-thumb" aria-hidden="true" tabIndex={-1}>
+                          <Link to={assetPagePath(a)} className="list-thumb" aria-hidden="true" tabIndex={-1}>
                             {a.primary_preview_url ? (
                               <img src={a.primary_preview_url} alt="" loading="lazy" />
                             ) : (
@@ -1872,7 +1926,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                             )}
                           </Link>
                           <div style={{ minWidth: 0 }}>
-                            <Link to={`/assets/${a.id}`} style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                            <Link to={assetPagePath(a)} style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
                               {a.title}
                             </Link>
                             <div style={{ fontSize: 11.5, color: 'var(--text-muted)', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -1905,7 +1959,7 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
                         {a.source_mtime ? formatDate(new Date(a.source_mtime * 1000).toISOString()) : '—'}
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        {STREAMABLE_AUDIO_FORMATS.has((a.package_format || '').toLowerCase()) &&
+                        {a.audio_preview_url && STREAMABLE_AUDIO_FORMATS.has((a.package_format || '').toLowerCase()) &&
                           a.availability_status === 'available' && (
                             <button
                               type="button"
@@ -2099,6 +2153,19 @@ export const LibraryPage: React.FC<Props> = ({ searchQuery }) => {
             <X size={14} />
           </button>
         </div>
+      )}
+
+      {imageSearchOpen && (
+        <ImageSearchDialog
+          libraries={facets?.libraries ?? []}
+          initialLibraryId={libraryId}
+          librarySetId={setId}
+          isAdmin={user?.role === 'admin'}
+          onClose={() => {
+            setImageSearchOpen(false);
+            imageSearchTrigger.current?.focus();
+          }}
+        />
       )}
 
       <Modal

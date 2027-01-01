@@ -39,6 +39,13 @@ def detect_marketplace(url: str) -> str:
         return "polyhaven"
     if _host_matches(host, "assetstore.unity.com"):
         return "unity_asset_store"
+    if _host_matches(host, "turbosquid.com"):
+        return "turbosquid"
+    if any(_host_matches(host, domain) for domain in (
+        "envato.com", "themeforest.net", "codecanyon.net", "videohive.net", "audiojungle.net",
+        "graphicriver.net", "photodune.net", "3docean.net",
+    )):
+        return "envato"
     if _host_matches(host, "unrealengine.com") and "marketplace" in path:
         return "ue_marketplace"
     if _host_matches(host, "syntystore.com") or _host_matches(host, "syntystudios.com"):

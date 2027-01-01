@@ -53,12 +53,19 @@ class Settings(BaseSettings):
     archive_cache_max_gb: float = Field(default=20.0, ge=0.5)
     archive_compression_level: int = Field(default=1, ge=0, le=9)
     max_concurrent_compressions: int = Field(default=2, ge=1, le=8)
-    scan_concurrency: int = Field(default=4, ge=1, le=16)
+    scan_concurrency: int = Field(default=2, ge=1, le=16)
     compute_dir_sizes: bool = True
     dir_size_timeout_sec: float = Field(default=2.5, ge=0.2)
     max_manifest_entries: int = Field(default=2500, ge=100, le=20000)
     folder_bundle_max_mib: int = Field(default=128, ge=1, le=1024)
     folder_bundle_timeout_seconds: float = Field(default=30, gt=0, le=120)
+    prepared_package_max_mib: int = Field(default=2048, ge=1, le=16384)
+    prepared_package_cache_mib: int = Field(default=8192, ge=1, le=65536)
+    prepared_package_max_files: int = Field(default=20000, ge=1, le=20000)
+    prepared_package_timeout_seconds: float = Field(default=900, gt=0, le=7200)
+    prepared_package_ttl_seconds: int = Field(default=86400, ge=1, le=604800)
+    prepared_package_user_limit: int = Field(default=2, ge=1, le=16)
+    client_mapping_user_ids: str = ""
     zip_manifest_max_mib: int = Field(default=2048, ge=1, le=4096)
     zip_export_max_mib: int = Field(default=128, ge=1, le=1024)
     zip_export_timeout_seconds: float = Field(default=45, gt=0, le=300)
@@ -80,7 +87,7 @@ class Settings(BaseSettings):
     blender_path: str = ""
     blender_render_enabled: bool = False
     video_proxy_enabled: bool = False
-    derivative_max_concurrency: int = Field(default=2, ge=1, le=8)
+    derivative_max_concurrency: int = Field(default=1, ge=1, le=8)
     derivative_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     derivative_cache_max_mib: int = Field(default=512, ge=1, le=16384)
     derivative_max_input_mib: int = Field(default=512, ge=1, le=8192)

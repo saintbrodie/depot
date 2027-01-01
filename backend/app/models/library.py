@@ -37,7 +37,7 @@ class Library(Base):
 
     # Scanning settings
     scan_schedule_cron: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    scan_concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    scan_concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     discovery_config_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

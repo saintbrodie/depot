@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -9,12 +9,14 @@ import {
   FileArchive,
   FolderPlus,
   Heart,
+  ImageIcon,
   RefreshCw,
+  Search,
   Settings2,
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   api,
   cleanDisplayText,
@@ -28,25 +30,47 @@ import {
   STREAMABLE_AUDIO_FORMATS,
   STREAMABLE_VIDEO_FORMATS,
 } from '../api';
+import { assetPagePath } from '../assetLinks';
 import { useAuth } from '../AuthContext';
+import { AssetCoverModal } from '../components/AssetCoverModal';
+import { AssetWebSourceModal } from '../components/AssetWebSourceModal';
+import { GroupMemberReview } from '../components/GroupMemberReview';
+import { FontSpecimen } from '../components/FontSpecimen';
 import { ConfirmDialog, Modal } from '../components/Modal';
 import { ModelViewer } from '../components/ModelViewer';
 import { PhotoGroupPanel } from '../components/PhotoGroupPanel';
+import { PreparedPackagePanel } from '../components/PreparedPackagePanel';
+import { TrackListImport } from '../components/TrackListImport';
+import { VariantPicker } from '../components/VariantPicker';
 import ZipExportPanel from '../components/ZipExportPanel';
 import { AssetDetail, CollectionSummary, DeliveryPlan, ProductDetail } from '../types';
 
 type GalleryBackdrop = 'dark' | 'mid' | 'checker';
+const MaterialSphere = lazy(() => import('../components/MaterialSphere').then(m => ({ default: m.MaterialSphere })));
+const UUID_ROUTE = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const GROUP_REASONS: Record<string, string> = {
+  matching_format_folders: 'Matching names across format and size folders.',
+  variant_kit: 'Related format groups from the same kit folder.',
+  matching_font_family: 'Matching family names with distinct style labels.',
+  matching_material_set: 'Matching material names with distinct map roles.',
+};
 
 export const AssetDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { pathname } = location;
   const [searchParams] = useSearchParams();
   const zipMember = searchParams.get('zip') || '';
-  const { user, isGuest, notify } = useAuth();
+  const { user, isGuest, canEditCollections, notify } = useAuth();
   const [asset, setAsset] = useState<AssetDetail | null>(null);
   const [productDetail, setProductDetail] = useState<ProductDetail | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadedPath, setLoadedPath] = useState<string>();
   const assetLoadRevision = useRef(0);
+  const pendingCanonicalPath = useRef<string | null>(null);
   const [activeMediaIdx, setActiveMediaIdx] = useState(0);
+  const [originalPlayback, setOriginalPlayback] = useState<string | null>(null);
   const [backdrop, setBackdrop] = useState<GalleryBackdrop>('dark');
   const [vectorZoom, setVectorZoom] = useState<1 | 2>(1);
   const [tab, setTab] = useState<'overview' | 'contents' | 'sources' | 'manifest' | 'components' | 'notes'>('overview');
@@ -54,6 +78,9 @@ export const AssetDetailPage: React.FC = () => {
   const [memberRoleFilter, setMemberRoleFilter] = useState('');
   const [deliveryPlan, setDeliveryPlan] = useState<DeliveryPlan | null>(null);
   const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const [activeMaterial, setActiveMaterial] = useState<string>();
+  const [trackBatch, setTrackBatch] = useState<{ library: string; id: string }>();
+  const [memberMove, setMemberMove] = useState<{ item: string; id: string }>();
   const lastDecisionId = productDetail?.grouping?.decision_id;
 
   const [manifest, setManifest] = useState<any | null>(null);
@@ -65,9 +92,12 @@ export const AssetDetailPage: React.FC = () => {
   const [noteVis, setNoteVis] = useState<'team' | 'private' | 'admin'>('team');
   const [noteToDelete, setNoteToDelete] = useState<string | null>(null);
   const [collections, setCollections] = useState<CollectionSummary[]>([]);
+  const editableCollections = isGuest ? collections.filter((collection) => collection.scope !== 'personal') : collections;
   const [selectedCol, setSelectedCol] = useState('');
 
   const [manageOpen, setManageOpen] = useState(false);
+  const [coverOpen, setCoverOpen] = useState(false);
+  const [webSourceOpen, setWebSourceOpen] = useState(false);
   const manageRef = useRef<HTMLDivElement>(null);
 
   const [editOpen, setEditOpen] = useState(false);
@@ -83,9 +113,15 @@ export const AssetDetailPage: React.FC = () => {
     const revision = ++assetLoadRevision.current;
     setLoading(true);
     try {
+      const key = encodeURIComponent(id);
+      const assetRequest = api<AssetDetail>(`/api/assets/${key}`);
+      const loadProduct = (itemId: string) => api<ProductDetail>(`/api/items/${encodeURIComponent(itemId)}`);
+      const productRequest = UUID_ROUTE.test(id) || pathname.startsWith('/items/')
+        ? loadProduct(id)
+        : assetRequest.then((detail) => loadProduct(detail.id), () => loadProduct(id));
       const [assetRes, itemRes] = await Promise.allSettled([
-        api<AssetDetail>(`/api/assets/${id}`),
-        api<ProductDetail>(`/api/items/${id}`),
+        assetRequest,
+        productRequest,
       ]);
       if (revision !== assetLoadRevision.current) return;
       const loadedProduct = itemRes.status === 'fulfilled' ? itemRes.value : null;
@@ -104,9 +140,12 @@ export const AssetDetailPage: React.FC = () => {
         notify('Asset not found', 'error');
       }
     } finally {
-      if (revision === assetLoadRevision.current) setLoading(false);
+      if (revision === assetLoadRevision.current) {
+        setLoadedPath(pathname);
+        setLoading(false);
+      }
     }
-  }, [id, notify]);
+  }, [id, pathname, notify]);
 
   // Reset stale manifest / filter / tab whenever switching to another asset
   useEffect(() => {
@@ -114,13 +153,34 @@ export const AssetDetailPage: React.FC = () => {
     setManifestFilter('');
     setTab(zipMember ? 'components' : 'overview');
     setManageOpen(false);
+    setCoverOpen(false);
+    setWebSourceOpen(false);
   }, [id, zipMember]);
 
   useEffect(() => {
+    if (pendingCanonicalPath.current === pathname) {
+      pendingCanonicalPath.current = null;
+      setLoadedPath(pathname);
+      return;
+    }
     loadAsset();
     api<{ items: CollectionSummary[] }>('/api/collections').then((r) => setCollections(r.items)).catch(() => {});
     api<{ items: { slug: string; name: string }[] }>('/api/categories').then((r) => setCategories(r.items)).catch(() => {});
-  }, [loadAsset]);
+  }, [loadAsset, pathname]);
+
+  useEffect(() => {
+    if (loadedPath !== pathname || loading || !asset?.url_slug || !pathname.startsWith('/assets/')) return;
+    const canonicalPath = assetPagePath(asset);
+    if (canonicalPath === pathname) return;
+    pendingCanonicalPath.current = canonicalPath;
+    navigate({ pathname: canonicalPath, search: location.search, hash: location.hash }, { replace: true, state: location.state });
+  }, [asset, loadedPath, loading, location.hash, location.search, location.state, navigate, pathname]);
+
+  const pageTitle = loadedPath === pathname && !loading ? asset?.title ?? productDetail?.title : undefined;
+  useEffect(() => {
+    document.title = pageTitle ? cleanDisplayText(pageTitle) : 'Depot';
+    return () => { document.title = 'Depot'; };
+  }, [pageTitle]);
 
   // Keyboard gallery navigation
   useEffect(() => {
@@ -130,8 +190,10 @@ export const AssetDetailPage: React.FC = () => {
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'ArrowRight') {
+        setOriginalPlayback(null);
         setActiveMediaIdx((i) => (i + 1) % count);
       } else if (e.key === 'ArrowLeft') {
+        setOriginalPlayback(null);
         setActiveMediaIdx((i) => (i - 1 + count) % count);
       }
     };
@@ -158,10 +220,10 @@ export const AssetDetailPage: React.FC = () => {
   }, [manageOpen]);
 
   const loadManifest = async (refresh = false) => {
-    if (!id) return;
+    if (!asset) return;
     setManifestLoading(true);
     try {
-      const data = await api(`/api/assets/${id}/manifest?refresh=${refresh ? 'true' : 'false'}`);
+      const data = await api(`/api/assets/${asset.id}/manifest?refresh=${refresh ? 'true' : 'false'}`);
       setManifest(data);
     } catch (err: any) {
       notify(err.message || 'Could not read package manifest', 'error');
@@ -174,14 +236,14 @@ export const AssetDetailPage: React.FC = () => {
     if (tab === 'manifest' && !manifest && !manifestLoading) {
       loadManifest(false);
     }
-  }, [tab, id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tab, asset?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleGroupDecision = async (action: 'keep_together' | 'show_separately' | 'ignore') => {
     if (!productDetail) return;
     try {
       await api<{ decision_id: string }>(`/api/items/${productDetail.item_id}/decisions`, {
         method: 'POST',
-        body: JSON.stringify({ action, reason: `User selected ${action}` }),
+        body: JSON.stringify({ action, expected_revision: productDetail.grouping?.group_revision }),
       });
       notify(`Updated grouping decision: ${action.replace(/_/g, ' ')}`, 'success');
       loadAsset();
@@ -241,7 +303,7 @@ export const AssetDetailPage: React.FC = () => {
     }
   };
 
-  if (loading || (asset && asset.id !== id && !productDetail)) return <div className="page-container empty-state">Loading asset…</div>;
+  if (loading || loadedPath !== pathname) return <div className="page-container empty-state">Loading asset…</div>;
   if (!asset && productDetail) {
     // Virtual product / image sequence view backed by ProductDetail v1
     const filteredMembers = productDetail.contents.members.filter((m) => {
@@ -267,6 +329,7 @@ export const AssetDetailPage: React.FC = () => {
                 <span className="badge badge-success">{productDetail.availability_status}</span>
               </div>
               <h1 style={{ margin: '4px 0', fontSize: 22 }}>{productDetail.title}</h1>
+              {user?.role === 'admin' && <Link to={`/admin/source-review?item_id=${id}`}>Review sources</Link>}
               {productDetail.original_publisher && (
                 <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>Publisher: {productDetail.original_publisher}</div>
               )}
@@ -302,12 +365,12 @@ export const AssetDetailPage: React.FC = () => {
             <img src={productDetail.gallery[0].url} alt={productDetail.title}
               style={{ maxHeight: 460, objectFit: 'contain', background: 'var(--bg-input)' }} />
           )}
-          {!isGuest && collections.length > 0 && (
+          {canEditCollections && editableCollections.length > 0 && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <select aria-label="Select collection" className="form-select"
                 value={selectedCol} onChange={(event) => setSelectedCol(event.target.value)}>
                 <option value="">Select collection</option>
-                {collections.map((collection) => <option key={collection.id} value={collection.id}>{collection.name}</option>)}
+                {editableCollections.map((collection) => <option key={collection.id} value={collection.id}>{collection.name}</option>)}
               </select>
               <button className="btn" type="button" disabled={!selectedCol} onClick={addToCol}>
                 Add to collection
@@ -318,6 +381,44 @@ export const AssetDetailPage: React.FC = () => {
           {productDetail.description && (
             <p style={{ margin: 0, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>{productDetail.description}</p>
           )}
+          {user?.role === 'admin' && (
+            <details>
+              <summary>Edit product description</summary>
+              <form onSubmit={async event => {
+                event.preventDefault();
+                const description = String(new FormData(event.currentTarget).get('description') ?? '');
+                try {
+                  await api(`/api/items/${productDetail.item_id}/metadata`, {
+                    method: 'PATCH', body: JSON.stringify({ description }),
+                  });
+                  loadAsset();
+                } catch (error) {
+                  notify(error instanceof Error ? error.message : 'Could not save description', 'error');
+                }
+              }}>
+                <label>Description<textarea className="input" name="description" maxLength={12000}
+                  defaultValue={productDetail.description} rows={3} /></label>
+                <button type="submit" className="btn btn-sm">Save description</button>
+              </form>
+            </details>
+          )}
+          {productDetail.kind === 'variant' && <VariantPicker key={productDetail.item_id} members={productDetail.contents.members} />}
+          {!isGuest && (productDetail.grouping?.group_kind === 'sequence'
+            ? <PreparedPackagePanel key={productDetail.item_id} itemId={productDetail.item_id} scope="virtual_sequence" />
+            : <PreparedPackagePanel key={productDetail.item_id} itemId={productDetail.item_id} members={productDetail.contents.members} />)}
+          {productDetail.kind === 'material_set' && (
+            <div>
+              <button className="btn btn-sm" type="button" aria-expanded={activeMaterial === productDetail.item_id}
+                onClick={() => setActiveMaterial(activeMaterial === productDetail.item_id ? undefined : productDetail.item_id)}>
+                {activeMaterial === productDetail.item_id ? 'Close material preview' : 'Preview material on a sphere'}
+              </button>
+              {activeMaterial === productDetail.item_id && (
+                <Suspense fallback={<p role="status">Loading material preview…</p>}>
+                  <MaterialSphere members={productDetail.contents.members} />
+                </Suspense>
+              )}
+            </div>
+          )}
 
           {productDetail.grouping && (
             <div style={{ padding: 12, background: 'var(--bg-input)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
@@ -325,6 +426,15 @@ export const AssetDetailPage: React.FC = () => {
               <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
                 Kind: <strong>{productDetail.grouping.group_kind.replace(/_/g, ' ')}</strong> · State: <strong>{productDetail.grouping.decision}</strong> · Members: <strong>{productDetail.contents.total_authorized_members}</strong>
               </div>
+              {productDetail.grouping.reason && <p>{GROUP_REASONS[productDetail.grouping.reason]}</p>}
+              {!!productDetail.grouping.suggested_members?.length && (
+                <div>
+                  <h3>Suggested members</h3>
+                  <ul>{productDetail.grouping.suggested_members.map(member => (
+                    <li key={member.occurrence_id}>{member.title} · {member.role}</li>
+                  ))}</ul>
+                </div>
+              )}
               {user?.role === 'admin' && (
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <button type="button" className="btn btn-sm" onClick={() => handleGroupDecision('keep_together')}>Keep together</button>
@@ -338,6 +448,21 @@ export const AssetDetailPage: React.FC = () => {
             </div>
           )}
 
+          {productDetail.contents.nested_children.length > 0 && (
+            <section aria-label="Groups in this kit">
+              <h2>Groups in this kit</h2>
+              <ul>{productDetail.contents.nested_children.map(child => (
+                <li key={child.item_id}><Link to={`/items/${child.item_id}`}>{child.title}</Link></li>
+              ))}</ul>
+            </section>
+          )}
+          {user?.role === 'admin' && productDetail.grouping?.reason && productDetail.kind !== 'variant_kit' && (
+            <GroupMemberReview key={productDetail.item_id} itemId={productDetail.item_id}
+              members={productDetail.contents.members}
+              move={memberMove?.item === productDetail.item_id ? memberMove.id : ''}
+              onMove={move => setMemberMove(move ? { item: productDetail.item_id, id: move } : undefined)}
+              onChanged={loadAsset} />
+          )}
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
               <h2 style={{ margin: 0, fontSize: 15 }}>Contents ({productDetail.contents.total_authorized_members})</h2>
@@ -369,7 +494,7 @@ export const AssetDetailPage: React.FC = () => {
                         <Link to={m.asset_id ? `/assets/${m.asset_id}` : `/items/${m.item_id}`}>{m.title}</Link>
                       </td>
                       <td><span className="badge badge-neutral">{m.role}</span></td>
-                      <td>{formatFormatLabel(m.format)}</td>
+                      <td>{formatFormatLabel(m.format)}{m.width && m.height ? ` · ${m.width} × ${m.height}` : ''}</td>
                       <td className="mono">{formatBytes(m.size_bytes)}</td>
                       <td>
                         {m.download_url ? (
@@ -399,7 +524,11 @@ export const AssetDetailPage: React.FC = () => {
   const activeMedia = asset.previews[activeMediaIdx] || null;
   const waveformPreview = asset.previews.find((p) => p.origin === 'derivative_waveform' && p.media_type === 'image') || null;
   const mediaMeta = asset.technical_metadata?.media as Record<string, unknown> | undefined;
+  const workflow = asset.technical_metadata?.workflow as { status?: string; node_types?: string[]; model_names?: string[] } | undefined;
   const previewOriginLabels: Record<string, string> = {
+    uploaded_cover: 'Uploaded artwork',
+    zip_artwork: 'ZIP artwork',
+    uasset_render: 'Unreal editor thumbnail',
     derivative_poster: 'Poster',
     derivative_contact_sheet: 'Contact Sheet',
     derivative_proxy: 'Video Proxy',
@@ -612,6 +741,15 @@ export const AssetDetailPage: React.FC = () => {
       <div className="detail-grid">
         {/* Left: Media Gallery */}
         <div style={{ minWidth: 0 }}>
+          {user?.role === 'admin' && asset.catalog_kind === 'audio' && (
+            <TrackListImport key={asset.library_id} libraryId={asset.library_id}
+              batch={trackBatch?.library === asset.library_id ? trackBatch.id : ''}
+              onBatch={batch => setTrackBatch(batch ? { library: asset.library_id, id: batch } : undefined)}
+              onChanged={loadAsset} />
+          )}
+          {['otf', 'ttf', 'ttc'].includes(asset.package_format) && asset.availability_status === 'available' && (
+            <FontSpecimen key={asset.id} assetId={asset.id} />
+          )}
           {(() => {
             const fmtLower = (asset.package_format || '').toLowerCase();
             const isVectorMedia =
@@ -620,10 +758,14 @@ export const AssetDetailPage: React.FC = () => {
             const hasVideoPreview = asset.previews.some((p) => p.media_type === 'video');
             const hasAudioPreview = asset.previews.some((p) => p.media_type === 'audio');
             const canStreamVideo =
+              originalPlayback === asset.id &&
+              Boolean(asset.original_stream_url) &&
               asset.availability_status === 'available' &&
               STREAMABLE_VIDEO_FORMATS.has(fmtLower) &&
               !hasVideoPreview;
             const canStreamAudio =
+              originalPlayback === asset.id &&
+              Boolean(asset.original_stream_url) &&
               asset.availability_status === 'available' &&
               STREAMABLE_AUDIO_FORMATS.has(fmtLower) &&
               !hasAudioPreview;
@@ -631,20 +773,20 @@ export const AssetDetailPage: React.FC = () => {
 
             return (
               <div className={`gallery-stage bg-${backdrop} ${isVectorMedia && vectorZoom === 2 ? 'vector-zoomed' : ''}`}>
-                {canStreamVideo && (!activeMedia || activeMedia.origin === 'derivative_poster') ? (
+                {canStreamVideo ? (
                   <video
-                    src={`/api/media/stream/${asset.id}`}
+                    src={asset.original_stream_url!}
                     poster={posterUrl}
                     controls
                     playsInline
                     preload="metadata"
                   />
-                ) : canStreamAudio && !activeMedia ? (
+                ) : canStreamAudio ? (
                   <div style={{ width: '100%', padding: 24, display: 'flex', flexDirection: 'column', gap: 14, alignItems: 'center' }}>
                     {waveformPreview && (
                       <img src={waveformPreview.url} alt={`${asset.title} waveform`} style={{ width: '100%', maxHeight: 240, objectFit: 'contain', borderRadius: 'var(--radius-sm)' }} />
                     )}
-                    <audio src={`/api/media/stream/${asset.id}`} controls style={{ width: '100%' }} preload="metadata" />
+                    <audio src={asset.original_stream_url!} controls style={{ width: '100%' }} preload="metadata" />
                   </div>
                 ) : activeMedia ? (
                   activeMedia.media_type === 'video' ? (
@@ -654,7 +796,7 @@ export const AssetDetailPage: React.FC = () => {
                       {waveformPreview && (
                         <img src={waveformPreview.url} alt={`${asset.title} waveform`} style={{ width: '100%', maxHeight: 240, objectFit: 'contain', borderRadius: 'var(--radius-sm)' }} />
                       )}
-                      <audio src={activeMedia.url} controls style={{ width: '100%' }} />
+                      <audio src={activeMedia.url} controls preload="none" aria-label="Audio preview" style={{ width: '100%' }} />
                     </div>
                   ) : activeMedia.media_type === 'model' ? (
                     <ModelViewer url={activeMedia.url} title={asset.title} />
@@ -674,7 +816,9 @@ export const AssetDetailPage: React.FC = () => {
                     <span className="fallback-cat">{asset.category?.name || 'Asset'}</span>
                     <span style={{ fontSize: 18, fontWeight: 600, maxWidth: 420 }}>{asset.title}</span>
                     <span style={{ fontSize: 12, color: 'var(--text-muted)', zIndex: 1 }}>
-                      {asset.capabilities?.preview && asset.capabilities.preview !== 'available'
+                      {(STREAMABLE_AUDIO_FORMATS.has(fmtLower) || STREAMABLE_VIDEO_FORMATS.has(fmtLower))
+                        ? 'Playback preview unavailable.'
+                        : asset.capabilities?.preview && asset.capabilities.preview !== 'available'
                         ? `Preview status: ${asset.capabilities.preview.replace(/_/g, ' ')}`
                         : photo
                           ? 'No compatible preview is available for this file.'
@@ -685,8 +829,34 @@ export const AssetDetailPage: React.FC = () => {
               </div>
             );
           })()}
+          {workflow?.status === 'recognized' && (
+            <section aria-label="Workflow dependencies">
+              <h2>Workflow dependencies</h2>
+              {!!workflow.node_types?.length && <p>Nodes · {workflow.node_types.join(', ')}</p>}
+              {!!workflow.model_names?.length && <p>Model references · {workflow.model_names.join(', ')}</p>}
+            </section>
+          )}
+          {asset.original_stream_url && !asset.previews.some(p => p.media_type === 'audio' || p.media_type === 'video')
+            && originalPlayback !== asset.id && (
+              <button type="button" className="btn" onClick={() => {
+                setOriginalPlayback(asset.id);
+                setActiveMediaIdx(0);
+              }}>Play original file</button>
+          )}
+          {activeMedia && !asset.original_stream_url &&
+            (STREAMABLE_AUDIO_FORMATS.has(asset.package_format) || STREAMABLE_VIDEO_FORMATS.has(asset.package_format)) &&
+            !asset.previews.some(p => p.media_type === 'audio' || p.media_type === 'video') &&
+            <p>Playback preview unavailable.</p>}
           {!activeMedia && photoPreview && (
             <p className="photo-preview-credit">Preview from {photoPreview.original_name}</p>
+          )}
+          {user?.role === 'admin' && (
+            <div style={{ marginTop: 8 }}>
+              <button type="button" className="btn btn-sm" onClick={() => setCoverOpen(true)}>
+                <ImageIcon size={14} /> Cover Image
+              </button>
+              <Link className="btn btn-sm" to={`/admin/source-review?item_id=${asset.id}`}>Review sources</Link>
+            </div>
           )}
 
           {activeMedia && (
@@ -748,7 +918,7 @@ export const AssetDetailPage: React.FC = () => {
                   aria-label={`View preview ${idx + 1} of ${asset.previews.length}${p.media_type !== 'image' ? ` (${p.media_type})` : ''}`}
                   aria-pressed={idx === activeMediaIdx}
                   className={`gallery-thumb ${idx === activeMediaIdx ? 'active' : ''}`}
-                  onClick={() => setActiveMediaIdx(idx)}
+                  onClick={() => { setOriginalPlayback(null); setActiveMediaIdx(idx); }}
                 >
                   {p.media_type === 'video' ? (
                     <div style={{ height: '100%', display: 'grid', placeItems: 'center', fontSize: 11, color: 'var(--accent)' }}>
@@ -911,7 +1081,10 @@ export const AssetDetailPage: React.FC = () => {
 
             {tab === 'sources' && productDetail && (
               <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <h2 style={sectionHeadingStyle}>Product Sources &amp; Marketplace References</h2>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <h2 style={sectionHeadingStyle}>Product Sources &amp; Marketplace References</h2>
+                  <button type="button" className="btn btn-sm" onClick={() => setWebSourceOpen(true)}><Search size={14} /> Find Online</button>
+                </div>
                 <div className="data-table-wrap">
                   <table className="data-table">
                     <thead>
@@ -925,6 +1098,7 @@ export const AssetDetailPage: React.FC = () => {
                           <td><span className="badge badge-neutral">{s.association_state.replace(/_/g, ' ')}</span></td>
                           <td><span className="badge badge-neutral">{s.fetch_status.replace(/_/g, ' ')}</span></td>
                           <td>
+                            {s.summary && <p style={{ maxWidth: '40ch', minWidth: '18ch', marginTop: 0, whiteSpace: 'pre-wrap' }}>{s.summary}</p>}
                             {s.canonical_url ? (
                               <a href={s.canonical_url} target="_blank" rel="noreferrer" className="btn btn-sm">
                                 <ExternalLink size={12} /> Open
@@ -942,7 +1116,10 @@ export const AssetDetailPage: React.FC = () => {
             {tab === 'overview' && (
               <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
                 <div>
-                  <h2 style={sectionHeadingStyle}>Description</h2>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                    <h2 style={{ ...sectionHeadingStyle, margin: 0 }}>Description</h2>
+                    <button type="button" className="btn btn-sm" onClick={() => setWebSourceOpen(true)}><Search size={14} /> Find Online</button>
+                  </div>
                   <p style={{ margin: 0, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
                     {asset.description || (photo ? 'No description' : 'No description available yet. Administrators can edit metadata manually or enrich from the original store link.')}
                   </p>
@@ -1263,6 +1440,9 @@ export const AssetDetailPage: React.FC = () => {
             {(!photo || !asset.photo_group) && <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 6 }}>
               <h2 id="asset-downloads" style={sectionHeadingStyle}>Downloads</h2>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {!isGuest && asset.versions.some(version => version.requires_zip_build && version.download_url) && (
+                  <PreparedPackagePanel key={asset.id} itemId={asset.id} scope="directory_release" />
+                )}
                 {asset.component_bundle_url && (
                   <a href={asset.component_bundle_url} className="btn">
                     <Download size={14} /> Download approved components
@@ -1322,7 +1502,7 @@ export const AssetDetailPage: React.FC = () => {
             </div>}
             {photo && asset.photo_group && (
               <PhotoGroupPanel group={asset.photo_group} selectedId={asset.id} role={asset.photo_role}
-                collections={collections} onChange={loadAsset} />
+                collections={editableCollections} onChange={loadAsset} />
             )}
 
             {/* Network Path */}
@@ -1330,9 +1510,16 @@ export const AssetDetailPage: React.FC = () => {
               <h2 style={sectionHeadingStyle}>Source Location</h2>
               <div className="path-box">
                 <span style={{ fontSize: 11.5 }}>{asset.display_path}</span>
-                <button type="button" className="btn btn-sm" onClick={() => copyText(asset.display_path, 'network path')}>
-                  <Copy size={12} /> Copy
-                </button>
+                {asset.client_location_available && /^Win/i.test(navigator.platform) && (
+                  <button type="button" className="btn btn-sm" onClick={async () => {
+                    try {
+                      const { path } = await api<{ path: string }>(`/api/packages/location/${asset.id}?platform=windows`);
+                      await copyText(path, 'network location');
+                    } catch (error) {
+                      notify(error instanceof Error ? error.message : 'Network location unavailable', 'error');
+                    }
+                  }}><Copy size={12} /> Copy network location</button>
+                )}
               </div>
             </div>}
 
@@ -1426,15 +1613,15 @@ export const AssetDetailPage: React.FC = () => {
             )}
 
             {/* Collections */}
-            {(asset.collections.length > 0 || (!isGuest && collections.length > 0)) && (
+            {(asset.collections.length > 0 || (canEditCollections && editableCollections.length > 0)) && (
               <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, marginTop: 14 }}>
                 <h2 style={sectionHeadingStyle}>{photo && asset.photo_group ? 'File collections' : 'Collections'}</h2>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: isGuest ? 0 : 8 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: canEditCollections ? 8 : 0 }}>
                   {asset.collections.map((c) => (
                     <span key={c.id} className="badge badge-accent">{c.name}</span>
                   ))}
                 </div>
-                {!isGuest && collections.length > 0 && (
+                {canEditCollections && editableCollections.length > 0 && (
                   <div style={{ display: 'flex', gap: 6 }}>
                     <select
                       className="select"
@@ -1444,7 +1631,7 @@ export const AssetDetailPage: React.FC = () => {
                       onChange={(e) => setSelectedCol(e.target.value)}
                     >
                       <option value="">Assign to collection…</option>
-                      {collections.map((c) => (
+                      {editableCollections.map((c) => (
                         <option key={c.id} value={c.id}>{c.name} ({c.scope})</option>
                       ))}
                     </select>
@@ -1465,7 +1652,7 @@ export const AssetDetailPage: React.FC = () => {
           <h2 style={{ margin: '0 0 14px', fontSize: 17 }}>Related Assets</h2>
           <div className="asset-grid size-sm">
             {asset.related_assets.map((r) => (
-              <Link key={r.id} to={`/assets/${r.id}`} className="asset-card">
+              <Link key={r.id} to={assetPagePath(r)} className="asset-card">
                 <div className="asset-thumb">
                   {r.primary_preview_url ? (
                     <img src={r.primary_preview_url} alt={r.title} />
@@ -1536,6 +1723,22 @@ export const AssetDetailPage: React.FC = () => {
           )}
         </form>
       </Modal>
+
+      {user?.role === 'admin' && (
+        <AssetCoverModal key={asset.id} asset={asset} open={coverOpen} onClose={() => setCoverOpen(false)}
+          onChange={(state) => {
+            setAsset((current) => current?.id === asset.id ? { ...current, ...state } : current);
+            setActiveMediaIdx(0);
+          }} />
+      )}
+
+      {webSourceOpen && (
+        <AssetWebSourceModal asset={asset} onClose={() => setWebSourceOpen(false)} onSave={() => {
+          setWebSourceOpen(false);
+          setTab('sources');
+          void loadAsset();
+        }} />
+      )}
 
       <ConfirmDialog
         open={Boolean(noteToDelete)}

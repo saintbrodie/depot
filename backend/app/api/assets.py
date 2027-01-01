@@ -9,13 +9,13 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
     get_client_ip,
-    include_sequence_search_cards,
+    include_virtual_search_cards,
     require_admin,
     require_asset,
     require_download,
@@ -24,6 +24,7 @@ from app.api.deps import (
     require_search,
     request_token,
     serialize_asset_detail,
+    serialize_cover_state,
     serialize_visible_assets,
     token_allows,
 )
@@ -32,7 +33,8 @@ from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.asset import Asset
-from app.models.catalog import CatalogApplication, CatalogItem, CatalogOccurrence, CatalogRelationship, FolderDeliveryManifest
+from app.models.job import BackgroundJob
+from app.models.catalog import AssetRoute, CatalogApplication, CatalogGroup, CatalogItem, CatalogOccurrence, CatalogRelationship, FolderDeliveryManifest
 from app.models.library import Library
 from app.models.taxonomy import AssetNote, AssetTag, Category, Collection, CollectionAsset, Favorite, Tag
 from app.models.universal import BulkChangeBatch
@@ -40,13 +42,17 @@ from app.models.user import User
 from app.services.agent_context import DEFAULT_LIMIT, DEFAULT_MAX_BYTES, MAX_LIMIT, MAX_MAX_BYTES, MIN_MAX_BYTES, build_agent_context
 from app.services.archives import get_or_build_manifest
 from app.services.catalog import (
+    CREATIVE_GROUP_KINDS,
     LEGACY_SEQUENCE_FRAME_PREFIX,
     apply_group_decision,
     build_product_detail,
     get_current_decision,
+    record_web_source,
+    record_product_field,
     resolve_catalog_item,
     resolve_item_id_for_asset,
     undo_catalog_decision,
+    visible_group_members,
 )
 from app.services.catalog_access import (
     Operation, asset_access, check_download_eligibility, intact_container_allowed,
@@ -55,9 +61,12 @@ from app.services.catalog_access import (
 from app.services.descriptors import slugify
 from app.services.folder_context import build_folder_browser
 from app.services.folder_delivery import BundleError, resolve_folder_plan
+from app.services.group_reviews import GroupReviewError, move_member, set_group_cover, undo_member_move
 from app.services.jobs import enqueue_job
 from app.services.photo_groups import photo_membership
+from app.services.library_sets import member_scope
 from app.services.search import CursorMismatchError, bump_catalog_generation, search_assets, search_components, sync_asset_fts, sync_item_fts
+from app.services.track_lists import review_track_list
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 search_router = APIRouter(prefix="/api/search", tags=["search"])
@@ -67,6 +76,7 @@ items_router = APIRouter(prefix="/api/items", tags=["items"])
 class AgentContextRequest(BaseModel):
     query: str | None = Field(default=None, max_length=500)
     task: str | None = Field(default=None, max_length=500)
+    library_set_id: str | None = None
     library_id: str | None = None
     category: str | None = None
     kind: str | None = Field(default=None, max_length=48)
@@ -75,7 +85,7 @@ class AgentContextRequest(BaseModel):
     folder: str | None = Field(default=None, max_length=1024)
     tags: list[str] = Field(default_factory=list, max_length=20)
     availability: str | None = None
-    mode: Literal["keyword", "semantic", "hybrid"] = "hybrid"
+    mode: Literal["keyword", "semantic", "hybrid"] = "keyword"
     include_unreviewed: bool = False
     result_mode: Literal["combined", "packs", "files"] = "combined"
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
@@ -110,6 +120,7 @@ def search_context_endpoint(
             query=body.query,
             task=body.task,
             library_id=body.library_id,
+            library_set_id=body.library_set_id,
             category=body.category,
             kind=body.kind,
             application=body.application,
@@ -144,6 +155,12 @@ class AssetUpdateRequest(BaseModel):
     subcategory: str | None = None
     ue_versions: list[str] | None = None
     clear_overrides: list[MetadataField] = Field(default_factory=list, max_length=6)
+
+
+class AssetWebSourceRequest(BaseModel):
+    url: HttpUrl
+    summary: str = Field(default="", max_length=1200)
+    use_as_description: bool = False
 
 
 class BulkActionRequest(BaseModel):
@@ -213,6 +230,7 @@ def _serialize_components(db: Session, rows, user: User, request: Request) -> li
 def list_assets(
     request: Request,
     q: str | None = Query(default=None),
+    library_set_id: str | None = Query(default=None),
     library_id: str | None = Query(default=None),
     category: str | None = Query(default=None),
     subcategory: str | None = Query(default=None),
@@ -261,6 +279,7 @@ def list_assets(
             db,
             q=q,
             library_id=library_id,
+            library_set_id=library_set_id,
             category_slug=category,
             subcategory=subcategory,
             tag_slugs=tag_slugs,
@@ -334,7 +353,7 @@ def list_assets(
                 None,
             )
     payload = {
-        "items": include_sequence_search_cards(db, result, items, user, request),
+        "items": include_virtual_search_cards(db, result, items, user, request),
         "total": result["total"],
         "page": result["page"],
         "page_size": result["page_size"],
@@ -364,7 +383,7 @@ def list_assets(
             # Archive members have no independent curation, preview or listing in this release.
             container_filters.append(False)
         comp_result = search_components(
-            db, q=q, library_id=library_id, folder=folder, kind=kind,
+            db, q=q, library_id=library_id, library_set_id=library_set_id, folder=folder, kind=kind,
             package_format=package_format, application=application,
             page=page, page_size=page_size, viewer_id=user.id,
             folder_recursive=folder_recursive, container_filters=tuple(container_filters),
@@ -382,6 +401,7 @@ def list_assets(
 @router.get("/folders")
 def list_folders(
     request: Request,
+    library_set_id: str | None = Query(default=None),
     library_id: str | None = Query(default=None),
     folder: str | None = Query(default=None, max_length=1024),
     include_tree: bool = Query(default=True),
@@ -397,6 +417,7 @@ def list_folders(
         db,
         viewer_id=user.id,
         library_id=library_id,
+        library_set_id=library_set_id,
         folder=clean_folder,
         include_tree=include_tree,
         previews_allowed=token_allows(request, Operation.PREVIEW),
@@ -407,6 +428,7 @@ def list_folders(
 def list_components(
     request: Request,
     q: str | None = Query(default=None),
+    library_set_id: str | None = Query(default=None),
     library_id: str | None = Query(default=None),
     folder: str | None = Query(default=None, max_length=1024),
     kind: str | None = Query(default=None, max_length=48),
@@ -422,7 +444,7 @@ def list_components(
     except PathSecurityError as exc:
         raise HTTPException(status_code=422, detail="Folder filter must be source-relative") from exc
     result = search_components(
-        db, q=q, library_id=library_id, folder=folder, kind=kind,
+        db, q=q, library_id=library_id, library_set_id=library_set_id, folder=folder, kind=kind,
         package_format=package_format, application=application,
         page=page, page_size=page_size, viewer_id=user.id,
     )
@@ -436,9 +458,15 @@ def list_components(
 
 
 @router.get("/shelves")
-def get_shelves(request: Request, user: User = Depends(require_search), db: Session = Depends(get_db)):
+def get_shelves(request: Request, library_set_id: str | None = None, library_id: str | None = None,
+                user: User = Depends(require_search), db: Session = Depends(get_db)):
     favs = _favorite_set(db, user.id)
     visible = select(Asset).where(asset_access(user.id))
+    members = member_scope(db, library_set_id, user.id, library_id)
+    if members is not None:
+        visible = visible.where(Asset.library_id.in_(members))
+    elif library_id:
+        visible = visible.where(Asset.library_id == library_id)
     recent_added = db.scalars(visible.order_by(desc(Asset.indexed_at)).limit(8)).all()
     recent_viewed = db.scalars(
         visible.where(Asset.last_viewed_at.is_not(None)).order_by(desc(Asset.last_viewed_at)).limit(8)
@@ -460,7 +488,12 @@ def get_asset_detail(
     user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
-    asset = require_asset(db, asset_id, user)
+    asset = visible_asset(db, asset_id, user.id)
+    if asset is None:
+        route = db.get(AssetRoute, asset_id.lower())
+        if route is None:
+            raise HTTPException(status_code=404, detail="Asset not found")
+        asset = require_asset(db, route.asset_id, user)
 
     asset.view_count = (asset.view_count or 0) + 1
     asset.last_viewed_at = datetime.now(timezone.utc)
@@ -482,14 +515,22 @@ def _visible_detail(db: Session, asset: Asset, user: User, request: Request):
     def allowed(operation: Operation) -> bool:
         return token_allows(request, operation) and visible_asset(db, asset.id, user.id, operation) is not None
 
+    from app.services.playback import stream_type
+
     download = allowed(Operation.DOWNLOAD)
+    can_preview = allowed(Operation.PREVIEW)
     eligible, blocked_reason, _ = check_download_eligibility(db, asset)
     intact_download = download and eligible
     detail = serialize_asset_detail(
         db, asset, user, show_download=download, show_path=download and intact_container_allowed(db, asset.id, Operation.DOWNLOAD) and request_token(request) is None,
-        show_previews=allowed(Operation.PREVIEW),
+        show_previews=can_preview,
     )
     detail["download_url"] = f"/api/downloads/assets/{asset.id}" if intact_download else None
+    detail["original_stream_url"] = (
+        f"/api/media/stream/{asset.id}"
+        if intact_download and can_preview and asset.availability_status == "available"
+        and stream_type(asset.relative_path) and intact_container_allowed(db, asset.id, Operation.PREVIEW) else None
+    )
     detail["download_blocked_reason"] = blocked_reason if (download and not eligible) else None
     if not intact_container_allowed(db, asset.id, Operation.SEARCH):
         detail["manifest_entry_count"] = None
@@ -575,7 +616,14 @@ def update_asset(
     db: Session = Depends(get_db),
 ):
     asset = require_asset(db, asset_id, admin)
+    _apply_asset_metadata(db, asset, body)
+    db.commit()
+    db.refresh(asset)
+    log_audit(db, "asset_edit", "asset", asset.id, user=admin, ip_address=get_client_ip(request))
+    return _visible_detail(db, asset, admin, request)
 
+
+def _apply_asset_metadata(db: Session, asset: Asset, body: AssetUpdateRequest) -> None:
     overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
     tech = json.loads(asset.technical_metadata_json or "{}")
     baseline = tech.get("manual_override_baseline") or {}
@@ -620,10 +668,98 @@ def update_asset(
     asset.manual_override_fields_json = json.dumps(sorted(overrides))
     sync_asset_fts(db, asset.id)
     bump_catalog_generation(db)
+
+
+class TrackListRequest(BaseModel):
+    library_id: str = Field(min_length=1, max_length=36)
+    folder: str = Field(default="", max_length=1024)
+    text: str = Field(min_length=1, max_length=65536)
+
+
+class ApplyTrackListRequest(TrackListRequest):
+    revision: str = Field(min_length=64, max_length=64)
+    selected_asset_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+def _review_track_rows(db: Session, admin: User, body: TrackListRequest) -> dict:
+    try:
+        folder = normalize_relative_path(body.folder) if body.folder else ""
+        return review_track_list(db, admin.id, body.library_id, folder, body.text)
+    except (ValueError, PathSecurityError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/track-list/preview")
+def preview_track_titles(body: TrackListRequest, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return _review_track_rows(db, admin, body)
+
+
+@router.post("/track-list/apply")
+def apply_track_titles(
+    body: ApplyTrackListRequest, request: Request, admin: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    review = _review_track_rows(db, admin, body)
+    if body.revision != review["revision"]:
+        raise HTTPException(status_code=409, detail="The track list or catalog changed. Review the matches again.")
+    matches = {row["asset_id"]: row for row in review["matches"]}
+    selected = set(body.selected_asset_ids)
+    if not selected <= matches.keys():
+        raise HTTPException(status_code=422, detail="Select only reviewed track matches.")
+    snapshots = []
+    for asset_id in sorted(selected):
+        asset = visible_asset(db, asset_id, admin.id, Operation.SEARCH)
+        row = matches[asset_id]
+        if asset is None or asset.title != row["current_title"] or asset.content_fingerprint != row["source_revision"]:
+            raise HTTPException(status_code=409, detail="The track catalog changed. Review the matches again.")
+        title_override = "title" in json.loads(asset.manual_override_fields_json or "[]")
+        snapshots.append({"id": asset.id, "before": asset.title, "after": row["title"], "was_overridden": title_override})
+        _apply_asset_metadata(db, asset, AssetUpdateRequest(title=row["title"]))
+    batch = BulkChangeBatch(
+        id=str(uuid4()), user_id=admin.id, action="track_titles",
+        summary_json=json.dumps({"count": len(snapshots)}),
+        undo_snapshot_json=json.dumps({"action": "track_titles", "tracks": snapshots}),
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    db.add(batch)
     db.commit()
-    db.refresh(asset)
-    log_audit(db, "asset_edit", "asset", asset.id, user=admin, ip_address=get_client_ip(request))
-    return _visible_detail(db, asset, admin, request)
+    log_audit(db, "track_title_import", "bulk_change", batch.id, user=admin,
+              details={"count": len(snapshots)}, ip_address=get_client_ip(request))
+    return {"batch_id": batch.id, "applied": len(snapshots)}
+
+
+def _validate_public_reference(url: str) -> None:
+    from app.services.source_evidence import public_reference
+
+    try:
+        public_reference(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/{asset_id}/web-sources", status_code=201)
+def add_asset_web_source(
+    asset_id: str,
+    body: AssetWebSourceRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    asset = require_asset(db, asset_id, admin)
+    item_id = resolve_item_id_for_asset(db, asset.id)
+    if item_id is None:
+        raise HTTPException(status_code=409, detail="Index this asset before adding a product source")
+    url = str(body.url)
+    _validate_public_reference(url)
+    summary = body.summary.strip()
+    if body.use_as_description and not summary:
+        raise HTTPException(status_code=422, detail="Enter a summary to use as the asset description")
+    source = record_web_source(db, item_id, url, summary)
+    if body.use_as_description:
+        _apply_asset_metadata(db, asset, AssetUpdateRequest(description=summary))
+    log_audit(db, "confirm_web_source", "asset", asset.id, user=admin,
+              details={"source_id": source.source_id, "description_applied": body.use_as_description},
+              ip_address=get_client_ip(request))
+    return {"source_id": source.source_id, "description_applied": body.use_as_description}
 
 
 @router.get("/{asset_id}/similar")
@@ -681,12 +817,21 @@ def generate_asset_derivatives_endpoint(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    require_asset(db, asset_id, admin)
+    db.rollback()
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    asset = require_asset(db, asset_id, admin)
+    payload = {"include_video_proxy": body.include_video_proxy, "source_revision": asset.content_fingerprint}
+    active = db.scalar(select(BackgroundJob).where(
+        BackgroundJob.asset_id == asset.id, BackgroundJob.job_type == "generate_derivatives",
+        BackgroundJob.status.in_(("queued", "running")), BackgroundJob.payload_json == json.dumps(payload),
+    ).limit(1))
+    if active:
+        return {"job_id": active.id, "status": active.status}
     job = enqueue_job(
         db,
         "generate_derivatives",
         asset_id=asset_id,
-        payload={"include_video_proxy": body.include_video_proxy},
+        payload=payload,
         created_by=admin.id,
     )
     return {"job_id": job.id, "status": job.status}
@@ -713,16 +858,14 @@ def get_asset_previews(
     db: Session = Depends(get_db),
 ):
     asset = require_asset(db, asset_id, user, Operation.PREVIEW)
+    state = serialize_cover_state(asset, [p for p in asset.previews if preview_allowed(db, p, asset, user.id)])
     return {
         "asset_id": asset.id,
         "previews": [
             {
-                "id": p.id,
-                "media_type": p.media_type,
-                "url": f"/api/media/thumbnails/{p.id}",
-                "is_primary": p.is_primary,
+                key: preview[key] for key in ("id", "media_type", "url", "is_primary")
             }
-            for p in asset.previews if preview_allowed(db, p, asset, user.id)
+            for preview in state["previews"]
         ],
     }
 
@@ -1082,7 +1225,21 @@ def undo_bulk_action(
     def _can_edit(aid: str) -> bool:
         return visible_asset(db, aid, user.id, Operation.SEARCH) is not None
 
-    if action in ("add_tags", "remove_tags"):
+    if action == "track_titles":
+        if user.role != "admin":
+            raise HTTPException(status_code=403, detail="Administrator access is required.")
+        tracks = []
+        for row in snapshot.get("tracks", []):
+            asset = visible_asset(db, row["id"], user.id, Operation.SEARCH)
+            if asset is None or asset.title != row["after"]:
+                raise HTTPException(status_code=409, detail="A track title or its permissions changed after the import.")
+            tracks.append((asset, row))
+        for asset, row in tracks:
+            change = (AssetUpdateRequest(title=row["before"]) if row["was_overridden"]
+                      else AssetUpdateRequest(clear_overrides=["title"]))
+            _apply_asset_metadata(db, asset, change)
+            restored += 1
+    elif action in ("add_tags", "remove_tags"):
         for aid, tag_id in snapshot.get("added_asset_tags", []):
             if not _can_edit(aid):
                 continue
@@ -1192,6 +1349,16 @@ class ItemNoteRequest(BaseModel):
 class GroupDecisionRequest(BaseModel):
     action: Literal["keep_together", "show_separately", "ignore"]
     reason: str = Field(default="", max_length=500)
+    expected_revision: str | None = Field(default=None, max_length=128)
+
+
+class GroupCoverRequest(BaseModel):
+    occurrence_id: str | None = Field(default=None, max_length=36)
+
+
+class GroupMoveRequest(BaseModel):
+    occurrence_id: str = Field(min_length=1, max_length=36)
+    target_item_id: str = Field(min_length=1, max_length=36)
 
 
 def _require_visible_item(db: Session, item_id: str, user: User):
@@ -1205,6 +1372,11 @@ def _require_visible_item(db: Session, item_id: str, user: User):
         from app.services.catalog_access import library_access
 
         if db.scalar(select(Library.id).where(Library.id == item.library_id, library_access(Library.id, user.id))) is None:
+            raise HTTPException(status_code=404, detail="Item not found")
+        group = db.get(CatalogGroup, item.id)
+        if group and group.group_kind in CREATIVE_GROUP_KINDS and not visible_group_members(
+            db, item.id, user.id, include_inactive=True,
+        ):
             raise HTTPException(status_code=404, detail="Item not found")
         if occ is not None and occ.member_key.startswith(LEGACY_SEQUENCE_FRAME_PREFIX):
             if (
@@ -1236,6 +1408,30 @@ def get_item_detail(
     if detail is None:
         raise HTTPException(status_code=404, detail="Item not found")
     return detail
+
+
+class ProductMetadataRequest(BaseModel):
+    description: str = Field(max_length=12000)
+
+
+@items_router.patch("/{item_id}/metadata")
+def edit_item_description(
+    item_id: str, body: ProductMetadataRequest, request: Request, admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    item, asset, _ = _require_visible_item(db, item_id, admin)
+    if asset:
+        _apply_asset_metadata(db, asset, AssetUpdateRequest(description=body.description))
+    else:
+        record_product_field(db, item.id, source_id="manual:description", field_name="description",
+                             value=body.description, provenance="manual", evidence="Edited in product detail")
+        db.flush()
+        sync_item_fts(db, item.id)
+        bump_catalog_generation(db)
+    db.commit()
+    log_audit(db, "edit_description", "catalog_item", item.id, user=admin, details={"field": "description"},
+              ip_address=get_client_ip(request))
+    return {"item_id": item.id, "description": body.description}
 
 
 @items_router.post("/{item_id}/favorite")
@@ -1356,12 +1552,18 @@ def record_item_group_decision(
     db: Session = Depends(get_db),
 ):
     item, _, _ = _require_visible_item(db, item_id, admin)
+    group = db.get(CatalogGroup, item.id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="Group not found")
+    if body.expected_revision is not None and body.expected_revision != group.group_revision:
+        raise HTTPException(status_code=409, detail="Group changed. Reload before reviewing it again.")
     decision = apply_group_decision(
         db,
         item.id,
         action=body.action,
         actor_id=admin.id,
         reason=body.reason,
+        evidence_revision=group.group_revision,
     )
     db.commit()
     log_audit(
@@ -1374,6 +1576,69 @@ def record_item_group_decision(
         ip_address=get_client_ip(request),
     )
     return {"decision_id": decision.id, "item_id": item.id, "action": decision.action}
+
+
+@items_router.put("/{item_id}/group-cover")
+def update_group_cover(
+    item_id: str, body: GroupCoverRequest, request: Request, admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    item, asset, _ = _require_visible_item(db, item_id, admin)
+    group = db.get(CatalogGroup, item.id)
+    if asset is not None or group is None or group.group_kind not in CREATIVE_GROUP_KINDS:
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        set_group_cover(db, item.id, admin.id, body.occurrence_id)
+    except GroupReviewError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    db.commit()
+    log_audit(db, "group_cover", "catalog_item", item.id, user=admin,
+              details={"occurrence_id": body.occurrence_id}, ip_address=get_client_ip(request))
+    return {"occurrence_id": body.occurrence_id}
+
+
+@items_router.get("/{item_id}/group-targets")
+def list_group_targets(item_id: str, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    from app.models.catalog import CatalogProduct
+
+    item, _, _ = _require_visible_item(db, item_id, admin)
+    return {"groups": [
+        {"item_id": target_id, "title": title, "location": boundary.rsplit("/", 2)[-2] if "/" in boundary else ""}
+        for target_id, title, boundary in db.execute(
+            select(CatalogGroup.item_id, CatalogProduct.title_override, CatalogGroup.boundary_key)
+            .join(CatalogProduct, CatalogProduct.item_id == CatalogGroup.item_id)
+            .where(CatalogGroup.library_id == item.library_id, CatalogGroup.item_id != item.id,
+                   CatalogGroup.group_kind.in_(CREATIVE_GROUP_KINDS - {"variant_kit"}))
+            .order_by(CatalogProduct.title_override, CatalogGroup.item_id).limit(200)
+        ) if visible_group_members(db, target_id, admin.id)
+    ]}
+
+
+@items_router.post("/{item_id}/member-moves")
+def reassign_group_member(
+    item_id: str, body: GroupMoveRequest, admin: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    source, _, _ = _require_visible_item(db, item_id, admin)
+    target, _, _ = _require_visible_item(db, body.target_item_id, admin)
+    try:
+        decision = move_member(db, source, target, body.occurrence_id, admin.id)
+    except GroupReviewError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    db.commit()
+    return {"decision_id": decision.id}
+
+
+@items_router.post("/{item_id}/member-moves/{decision_id}/undo")
+def undo_group_member_move(
+    item_id: str, decision_id: str, admin: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    item, _, _ = _require_visible_item(db, item_id, admin)
+    try:
+        decision = undo_member_move(db, item.id, decision_id, admin.id)
+    except GroupReviewError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    db.commit()
+    return {"decision_id": decision.id}
 
 
 @items_router.post("/{item_id}/decisions/{decision_id}/undo")

@@ -76,6 +76,33 @@ def _tiff(path):
         image.save(path, format="TIFF")
 
 
+def test_guest_can_manage_shared_photo_membership_when_enabled(app_client, tmp_path):
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "Visitor photo fixture"
+    root.mkdir()
+    write_jpeg(root / "Garden.JPG")
+    write_bayer_dng(root / "Garden.DNG")
+    write_sidecar(root / "Garden.xmp")
+    library_id = _library(client, root)
+    _scan(factory, library_id)
+    group = _grouped(client, library_id=library_id)["items"][0]["photo_group"]
+    collection = _body(client.post("/api/collections", json={"name": "Garden project"}), 201)
+    endpoint = f"/api/photos/{group['id']}/collections/{collection['id']}"
+    _body(client.patch("/api/auth/access-settings", json={
+        "auth_required": False, "allow_guest_collection_editing": True,
+    }))
+    _body(client.post("/api/auth/logout"))
+
+    _body(client.put(endpoint))
+    _body(client.put(endpoint))
+    items = _body(client.get(f"/api/collections/{collection['id']}"))["items"]
+    assert [item["photo_group"]["id"] for item in items] == [group["id"]]
+    _body(client.delete(endpoint))
+    assert _body(client.get(f"/api/collections/{collection['id']}"))["items"] == []
+    assert client.post(f"/api/photos/{group['id']}/favorite").status_code == 403
+
+
 def test_original_download_supports_unicode_filenames_and_ranges(app_client, tmp_path):
     client, factory, _ = app_client
     _login(client)

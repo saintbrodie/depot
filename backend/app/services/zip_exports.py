@@ -26,7 +26,7 @@ from app.models.asset import Asset
 from app.models.catalog import CatalogLibraryPolicy, CatalogOccurrence, ZipExportRequest
 from app.models.job import BackgroundJob
 from app.models.user import ApiToken, User
-from app.services.catalog_access import Operation, occurrence_access, token_operations, visible_asset
+from app.services.catalog_access import Operation, occurrence_access, scope_revision, token_operations, visible_asset
 from app.services.folder_delivery import (
     MAX_MEMBERS, BundleError, file_revision, readonly_source_opener, regular_file_revision,
 )
@@ -73,7 +73,7 @@ def _source(db: Session, asset_id: str, user_id: str, operation: Operation) -> t
     if asset.package_format != "zip" or not asset.relative_path.lower().endswith(".zip"):
         raise BundleError("Selected delivery requires a standalone ZIP", 422)
     try:
-        path = library_reader(asset.library_id, asset.library.root_path).resolve_path(asset.relative_path)
+        path = library_reader(asset.library_id, asset.library.root_path, policy=asset.library.discovery_config_json).resolve_path(asset.relative_path)
         regular_file_revision(path)
     except (OSError, PathSecurityError, CatalogSchemaError) as exc:
         raise BundleError("ZIP source is not available", 503) from exc
@@ -171,7 +171,7 @@ def _catalog_revision(
     policy = db.get(CatalogLibraryPolicy, asset.library_id)
     return _digest([
         asset.id, asset.library_id, asset.library.root_path, asset.relative_path, asset.content_fingerprint,
-        _rights(source), policy.revision if policy else None, member_rights,
+        _rights(source), policy.revision if policy else None, member_rights, db.scalar(select(scope_revision(asset.library_id))),
     ])
 
 

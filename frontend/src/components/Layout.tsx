@@ -31,6 +31,7 @@ import {
   useLiveTick,
 } from './JobProgress';
 import { Modal } from './Modal';
+import { claimPlayback } from '../mediaPlayback';
 
 interface Props {
   searchQuery: string;
@@ -39,6 +40,13 @@ interface Props {
 }
 
 export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children }) => {
+  useEffect(() => {
+    const onPlay = (event: Event) => {
+      if (event.target instanceof HTMLMediaElement) claimPlayback(event.target);
+    };
+    document.addEventListener('play', onPlay, true);
+    return () => document.removeEventListener('play', onPlay, true);
+  }, []);
   const { user, authRequired, noLoginRole, isAuthenticatedSession, isGuest, openAdminLogin, logout, refreshUser, notify } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
@@ -341,17 +349,17 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
             <Link
               to="/admin?tab=users"
               className="badge badge-accent"
-              title="Open Admin No-Login Mode is active — click to manage access settings"
+              title="Legacy Open Admin is active. Anyone who can reach Depot has administrator access."
               style={{ padding: '4px 9px', cursor: 'pointer' }}
             >
-              <ShieldOff size={12} /> Open Admin
+              <ShieldOff size={12} /> Legacy Open Admin
             </Link>
           )}
-          {!isGuest && !authRequired && noLoginRole === 'user' && isAuthenticatedSession && (
+          {user?.role === 'admin' && !authRequired && noLoginRole === 'user' && isAuthenticatedSession && (
             <Link
               to="/admin?tab=users"
               className="badge badge-success"
-              title="Visitors are read-only; your browser session has Admin unlocked"
+              title="Admin is unlocked in this browser"
               style={{ padding: '4px 9px', cursor: 'pointer' }}
             >
               <Shield size={12} /> Unlocked
@@ -386,6 +394,9 @@ export const Layout: React.FC<Props> = ({ searchQuery, onSearchChange, children 
                   <button type="button" className="dropdown-item" role="menuitem" onClick={openTokens}>
                     <KeyRound size={14} /> API / MCP Tokens
                   </button>
+                  <Link to="/help/formats" className="dropdown-item" role="menuitem" onClick={() => setMenuOpen(false)}>
+                    Supported formats
+                  </Link>
                   <button
                     type="button"
                     className="dropdown-item"

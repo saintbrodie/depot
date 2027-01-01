@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import shutil
@@ -16,9 +17,9 @@ from sqlalchemy import func, select
 from app.config import get_settings
 from app.core.security import create_api_token
 from app.models import Asset, Library, User
-from app.models.catalog import CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
+from app.models.catalog import CatalogItem, CatalogLibraryGrant, CatalogLibraryPolicy, CatalogOccurrence, CatalogRelationship
 from app.services.catalog import deduplicated_storage_bytes, sync_physical_item
-from app.services.creative_formats import classify_file
+from app.services.creative_formats import Classification, classify_file
 from app.services.discovery import DiscoveredAsset, describe_discovery
 from app.services.handler_contracts import DiscoveryResult, ScanCoverage, ScanStatus
 from app.services.indexer import reindex_single_asset, scan_library
@@ -314,6 +315,94 @@ def test_creative_extension_hints_are_tentative_and_require_no_decoder(name, kin
     assert result.kind == kind and result.confidence == "tentative"
     if app:
         assert app in result.applications
+
+
+_PREMIERE_SAMPLE = b'<PremiereData Version="3"><Project ObjectID="1" Version="12"/></PremiereData>'
+_ILLUSTRATOR_SAMPLE = (
+    b"%PDF-1.7\n% Synthetic catalog fixture\n"
+    b"1 0 obj\n<< /PieceInfo << /Illustrator << /AIPrivateData1 2 0 R >> >> >>\nendobj\n%%EOF"
+)
+
+
+@pytest.mark.parametrize(("name", "sample", "fmt", "confidence", "evidence"), [
+    ("art.ai", _ILLUSTRATOR_SAMPLE, "ai", "high", "illustrator_private_data"),
+    ("renamed.bin", _ILLUSTRATOR_SAMPLE, "ai", "high", "illustrator_private_data"),
+    ("preserve-editing.pdf", _ILLUSTRATOR_SAMPLE, "pdf", "high", "illustrator_private_data"),
+    ("plain.pdf", b"%PDF-1.7\n<< /Creator (Adobe Illustrator) >>\n%%EOF", "pdf", "high", "signature"),
+    ("ambiguous.ai", b"%PDF-1.7\n%%EOF", "ai", "tentative", "pdf_container_extension_only"),
+    ("near-miss.pdf", b"%PDF-1.7\n<< /AIPrivateDataUnrelated 2 0 R >>\n%%EOF", "pdf", "high", "signature"),
+    ("broken.ai", b"%PDF-/AIPrivateData1 2 0 R", "pdf", "tentative", "pdf_header_invalid"),
+    ("truncated.ai", _ILLUSTRATOR_SAMPLE.removesuffix(b"%%EOF"), "pdf", "tentative", "pdf_truncated"),
+])
+def test_illustrator_evidence_keeps_pdf_container(name, sample, fmt, confidence, evidence):
+    result = classify_file(name, sample, complete=True)
+    assert (result.format, result.container, result.confidence, result.evidence) == (fmt, "pdf", confidence, evidence)
+    has_illustrator = fmt == "ai" or evidence == "illustrator_private_data"
+    assert result.applications == (("adobe-illustrator",) if has_illustrator else ())
+    assert result.kind == ("vector" if fmt == "ai" else "document")
+
+
+@pytest.mark.parametrize(("name", "payload", "complete", "fmt", "evidence"), [
+    ("edit.prproj", _PREMIERE_SAMPLE, True, "prproj", "premiere_project_structure"),
+    ("edit.prproj", gzip.compress(_PREMIERE_SAMPLE), True, "prproj", "premiere_project_structure"),
+    ("renamed.gz", gzip.compress(_PREMIERE_SAMPLE), True, "prproj", "premiere_project_structure"),
+    ("notes.gz", gzip.compress(b"fixture notes"), True, "gz", "signature"),
+    ("near-miss.prproj", gzip.compress(b'<PremiereData Version="3"><Project/></PremiereData>'),
+     True, "gz", "premiere_structure_unconfirmed"),
+    ("truncated.prproj", gzip.compress(_PREMIERE_SAMPLE)[:-8], True, "gz", "premiere_invalid_gzip"),
+    ("partial.prproj", gzip.compress(_PREMIERE_SAMPLE), False, "gz", "premiere_input_limit"),
+    ("ratio.prproj", gzip.compress(_PREMIERE_SAMPLE + b" " * 50000), True, "gz", "premiere_inflation_limit"),
+    ("depth.prproj", b"<level>" * 65 + b"</level>" * 65, True, "unknown", "premiere_depth_limit"),
+    ("external.prproj", b'<!DOCTYPE PremiereData SYSTEM "fixture.dtd">' + _PREMIERE_SAMPLE,
+     True, "unknown", "premiere_doctype"),
+])
+def test_premiere_probe_requires_bounded_project_structure(name, payload, complete, fmt, evidence):
+    result = classify_file(name, payload, complete=complete)
+    assert (result.format, result.evidence) == (fmt, evidence)
+    if fmt == "prproj":
+        assert result.container == ("gz" if payload.startswith(b"\x1f\x8b") else "xml")
+        assert result.confidence == "high"
+        assert result.applications == ("adobe-premiere-pro",)
+    else:
+        assert not result.applications
+
+
+def test_targeted_format_reclassification_preserves_catalog_ids_and_source(app_client, tmp_path, monkeypatch):
+    client, factory, _ = app_client
+    root = tmp_path / "Format evidence"
+    root.mkdir()
+    (root / "Illustration.bin").write_bytes(_ILLUSTRATOR_SAMPLE)
+    (root / "Edit.prproj").write_bytes(gzip.compress(_PREMIERE_SAMPLE))
+    snapshot = _snapshot(root)
+    _login(client)
+    library_id = _create(client, root)
+
+    with monkeypatch.context() as patch, factory() as db:
+        from app.services import automatic_discovery
+
+        old_formats = {
+            "Illustration.bin": Classification("pdf", "document", (), "signature_overrides_extension", "high"),
+            "Edit.prproj": Classification("gz", "archive", (), "signature_overrides_extension", "high"),
+        }
+        patch.setattr(automatic_discovery, "classify_file", lambda name, *_args, **_kwargs: old_formats[name])
+        assert scan_library(db, library_id)["discovered"] == 2
+        ids = dict(db.execute(select(Asset.relative_path, Asset.id).where(Asset.library_id == library_id)).all())
+
+    with factory() as db:
+        for name, fmt, kind, container, extension in (
+            ("Illustration.bin", "ai", "vector", "pdf", "bin"),
+            ("Edit.prproj", "prproj", "video_project", "gz", "prproj"),
+        ):
+            asset_id = ids[name]
+            assert reindex_single_asset(db, asset_id)["status"] == "completed"
+            item = db.get(CatalogItem, asset_id)
+            assert (item.asset_id, item.format, item.kind, item.handler_revision) == (asset_id, fmt, kind, "2")
+            assert db.get(CatalogOccurrence, asset_id).container_asset_id == asset_id
+            detail = client.get(f"/api/assets/{asset_id}").json()
+            creative = detail["technical_metadata"]["creative"]
+            assert (creative["format"], creative["container"], creative["extension"]) == (fmt, container, extension)
+            assert detail["capabilities"]["native_export"] == "unsupported"
+    assert _snapshot(root) == snapshot
 
 
 def test_mixed_project_relationships_and_review_decisions(app_client, tmp_path):

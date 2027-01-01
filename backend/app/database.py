@@ -90,6 +90,9 @@ def _release_on_statement_error(context):
 
 
 def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
+    from app.services.scope_rules import scope_visible
+
+    dbapi_connection.create_function("depot_scope_visible", 2, scope_visible, deterministic=True)
     cursor = dbapi_connection.cursor()
     if cursor.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
         dbapi_connection.acquire_writer()

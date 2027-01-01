@@ -1,5 +1,7 @@
 # Depot Consolidation Plan
 
+For the next creative library changes, start with the [implementation handoff](CREATIVE_LIBRARY_IMPLEMENTATION_PLAN.md) and [acceptance checklist](CREATIVE_LIBRARY_ACCEPTANCE.md). They extend the existing release gates with folder selection, format support, product matching and delivery work.
+
 Bring the rich Unreal pack browser to the rest of the creative library. Artists should recognize a product by its cover, understand what it contains, choose a local release and retrieve either that pack or a useful member. The entire workflow must work offline. Preserve the dedicated Unreal experience.
 
 ## In scope

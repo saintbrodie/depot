@@ -23,6 +23,7 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
     try {
       const data = await resp.json();
       if (typeof data.detail === 'string') msg = data.detail;
+      else if (typeof data.detail?.message === 'string') msg = data.detail.message;
       else if (data.message) msg = data.message;
     } catch {
       // ignore non-JSON error
@@ -52,6 +53,8 @@ export function formatMarketplaceLabel(m: string): string {
     polyhaven: 'Poly Haven',
     sketchfab: 'Sketchfab',
     unity_asset_store: 'Unity Asset Store',
+    turbosquid: 'TurboSquid',
+    envato: 'Envato',
     synty: 'Synty Store',
     worldbld: 'WorldBLD',
     gumroad: 'Gumroad',

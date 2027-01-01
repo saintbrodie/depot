@@ -201,6 +201,31 @@ def _write_sample_pdf(path: Path, *, javascript: bool = False, encrypted: bool =
     path.write_bytes(body)
 
 
+def test_reuse_verified_single_source_derivatives(app_client, tmp_path, monkeypatch):
+    from app.services import derivatives
+    from app.services.source_observations import SourceObservations
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "Studio"
+    root.mkdir()
+    source = root / "Tone.wav"
+    _write_wav(source)
+    library_id = _create_auto_lib(client, root)
+    observations = SourceObservations(root, reuse=True)
+    monkeypatch.setattr(observations, "revision", lambda path, info: (info.st_ino, info.st_size, info.st_mtime_ns))
+    with factory() as db:
+        scan_library(db, library_id)
+        aid = db.scalar(select(Asset.id).where(Asset.library_id == library_id))
+        first = derivatives.generate_asset_derivatives(db, aid, observations=observations)
+        assert first["status"] == "completed" and first["outputs"] > 0
+        with monkeypatch.context() as patch:
+            patch.setattr(derivatives, "inspect_and_render_media", lambda *a, **kw: pytest.fail("Repeated decoder"))
+            assert derivatives.generate_asset_derivatives(db, aid, observations=observations)["reused"]
+        _write_wav(source, duration_s=0.3)
+        changed = derivatives.generate_asset_derivatives(db, aid, observations=observations)
+        assert changed["status"] == "completed" and not changed.get("reused")
+
+
 def test_m61_video_and_audio_derivatives_and_preview_scope(app_client, tmp_path):
     client, factory, _ = app_client
     root = tmp_path / "MediaM61"
@@ -260,6 +285,8 @@ def test_m61_video_and_audio_derivatives_and_preview_scope(app_client, tmp_path)
 
 
 def test_m62_models_textures_hdri_fonts_and_blender_isolation(app_client, tmp_path, monkeypatch):
+    from creative_fixtures import blank_font
+
     client, factory, _ = app_client
     root = tmp_path / "AssetsM62"
     root.mkdir()
@@ -274,15 +301,7 @@ def test_m62_models_textures_hdri_fonts_and_blender_isolation(app_client, tmp_pa
         img.save(root / "Oak_Normal.tga", format="TGA")
     (root / "Toy.blend").write_bytes(b"BLENDER-v300fixture")
 
-    font_candidates = (
-        Path(r"C:\Windows\Fonts\arial.ttf"),
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
-    )
-    sys_font = next((p for p in font_candidates if p.is_file()), None)
-    has_font = sys_font is not None
-    if has_font:
-        shutil.copyfile(sys_font, root / "Sample.ttf")
+    (root / "Sample.ttf").write_bytes(blank_font())
     before = _snapshot(root)
 
     _login(client)
@@ -292,8 +311,7 @@ def test_m62_models_textures_hdri_fonts_and_blender_isolation(app_client, tmp_pa
         assets = {a.original_name: a.id for a in db.scalars(select(Asset).where(Asset.library_id == lib_id))}
         for name in ("Cube.glb", "Scene.gltf", "Sky.hdr", "Oak_Normal.tga", "Toy.blend"):
             assert generate_asset_derivatives(db, assets[name])["status"] in {"completed", "unsupported"}
-        if has_font:
-            assert generate_asset_derivatives(db, assets["Sample.ttf"])["status"] == "completed"
+        assert generate_asset_derivatives(db, assets["Sample.ttf"])["status"] == "completed"
 
     glb_detail = client.get(f"/api/assets/{assets['Cube.glb']}").json()
     assert glb_detail["technical_metadata"]["media"]["mesh_count"] == 1
@@ -317,10 +335,9 @@ def test_m62_models_textures_hdri_fonts_and_blender_isolation(app_client, tmp_pa
     blend_detail = client.get(f"/api/assets/{assets['Toy.blend']}").json()
     assert blend_detail["capabilities"]["preview"] == "unsupported"
 
-    if has_font:
-        font_detail = client.get(f"/api/assets/{assets['Sample.ttf']}").json()
-        assert font_detail["technical_metadata"]["media"]["font_family"]
-        assert font_detail["previews"][0]["origin"] == "derivative_font"
+    font_detail = client.get(f"/api/assets/{assets['Sample.ttf']}").json()
+    assert font_detail["technical_metadata"]["media"]["font_family"] == "Depot Fixture"
+    assert font_detail["previews"][0]["origin"] == "derivative_font"
 
     # Blender opt-in isolation check (mocked subprocess verifies security flags and cleared env).
     captured = {}
@@ -399,6 +416,15 @@ def test_m63_worker_safety_fallback_quota_and_missing_cache(app_client, tmp_path
             res_w = generate_asset_derivatives(db, assets["Fallback.wav"])
             assert res_w["status"] == "completed" and res_w["outputs"] == 2
             assert db.get(CatalogItem, assets["NoTool.mp4"]).kind == "video"
+            audio = db.scalar(select(AssetPreview).where(
+                AssetPreview.asset_id == assets["Fallback.wav"], AssetPreview.media_type == "audio",
+            ))
+            rendered = get_settings().thumbnails_dir / audio.cached_filename
+            with wave.open(str(rendered), "rb") as clip, wave.open(str(wav), "rb") as original:
+                assert clip.getnchannels() == 1 and clip.getsampwidth() == 1
+                assert clip.getframerate() < original.getframerate()
+                assert clip.getnframes() <= 30 * clip.getframerate()
+            assert rendered.read_bytes() != wav.read_bytes()
     finally:
         get_settings.cache_clear()
 

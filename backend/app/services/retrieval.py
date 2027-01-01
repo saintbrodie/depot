@@ -9,13 +9,15 @@ import math
 import re
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageOps
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.models.ai import AiLibraryPolicy, AiObservation, CatalogVector, InferenceHost
 from app.models.asset import Asset
-from app.services.catalog_access import Operation, asset_access, source_analysis_access, visible_asset
+from app.services.library_sets import member_scope
+from app.services.catalog_access import Operation, asset_access, library_access, source_analysis_access, visible_asset
 from app.services.inference_adapters import (
     InferencePolicyError,
     InferenceUnavailableError,
@@ -91,6 +93,7 @@ def search_compatible_vectors(
     provider: str,
     model: str,
     model_revision: str = "default",
+    host_id: str | None = None,
     eligible_ids: set[str],
     limit: int = 200,
 ) -> list[tuple[str, float]]:
@@ -98,7 +101,7 @@ def search_compatible_vectors(
     if not query_vector or not eligible_ids:
         return []
     dims = len(query_vector)
-    rows = db.execute(
+    statement = (
         select(CatalogVector, Asset, AiLibraryPolicy)
         .join(Asset, Asset.id == CatalogVector.asset_id)
         .join(AiLibraryPolicy, AiLibraryPolicy.library_id == Asset.library_id)
@@ -115,7 +118,10 @@ def search_compatible_vectors(
             AiLibraryPolicy.processing_mode.in_(("manual", "automatic")),
             Asset.availability_status == "available",
         )
-    ).all()
+    )
+    if host_id is not None:
+        statement = statement.where(CatalogVector.host_id == host_id)
+    rows = db.execute(statement).all()
     best: dict[str, float] = {}
     current_revisions: dict[tuple[str, str, str | None], str | None] = {}
     for vector, asset, policy in rows:
@@ -229,6 +235,15 @@ def find_similar_assets(
     if selected is None:
         return {"items": [], "modality": modality, "unavailable_reason": "source_vector_unavailable"}
     chosen, policy = selected
+    host = db.get(InferenceHost, chosen.host_id) if chosen.host_id else None
+    operation = f"{modality}_embed"
+    if (host is None or not host.enabled or host.paused
+            or operation not in json.loads(host.enabled_operations_json or "[]")
+            or json.loads(host.models_json or "{}").get(operation) != chosen.model):
+        return {"items": [], "modality": modality, "unavailable_reason": "source_vector_unavailable"}
+    host_libraries = None if host.allowed_libraries_json is None else json.loads(host.allowed_libraries_json)
+    if host_libraries is not None and source.library_id not in host_libraries:
+        return {"items": [], "modality": modality, "unavailable_reason": "source_vector_unavailable"}
     if _current_vector_revision(db, chosen, source, policy) != chosen.input_revision:
         return {"items": [], "modality": modality, "unavailable_reason": "source_vector_unavailable"}
 
@@ -237,13 +252,14 @@ def find_similar_assets(
     except ValueError:
         return {"items": [], "modality": modality, "unavailable_reason": "invalid_source_vector"}
 
-    eligible_ids = set(db.scalars(
-        select(Asset.id).where(Asset.id != source_asset_id, asset_access(viewer_id, Operation.SEARCH))
-    ).all())
+    eligible = select(Asset.id).where(Asset.id != source_asset_id, asset_access(viewer_id, Operation.SEARCH))
+    if host_libraries is not None:
+        eligible = eligible.where(Asset.library_id.in_(host_libraries))
+    eligible_ids = set(db.scalars(eligible).all())
     ranked = search_compatible_vectors(
         db, query_vec,
         modality=chosen.modality, provider=chosen.provider,
-        model=chosen.model, model_revision=chosen.model_revision,
+        model=chosen.model, model_revision=chosen.model_revision, host_id=host.id,
         eligible_ids=eligible_ids, limit=max(1, min(60, limit)),
     )
     assets_map = {
@@ -276,33 +292,41 @@ def search_by_image(
     viewer_id: str,
     *,
     library_id: str | None = None,
+    library_set_id: str | None = None,
     limit: int = 24,
 ) -> dict[str, Any]:
     """Strip metadata, embed query image on an active image_embed host, and rank authorized matches."""
+    search_libraries = select(AiLibraryPolicy.library_id).where(
+        AiLibraryPolicy.allow_inference.is_(True),
+        AiLibraryPolicy.processing_mode.in_(("manual", "automatic")),
+        library_access(AiLibraryPolicy.library_id, viewer_id),
+    )
+    members = member_scope(db, library_set_id, viewer_id, library_id)
+    if members is not None:
+        search_libraries = search_libraries.where(AiLibraryPolicy.library_id.in_(members))
     if library_id:
-        row = db.get(AiLibraryPolicy, library_id)
-        if row is None or not row.allow_inference:
-            return {"items": [], "unavailable_reason": "inference_disabled_for_library"}
-    else:
-        has_any = db.scalar(
-            select(AiLibraryPolicy.library_id).where(AiLibraryPolicy.allow_inference.is_(True)).limit(1)
-        )
-        if has_any is None:
-            return {"items": [], "unavailable_reason": "inference_disabled_for_scope"}
-    found = find_active_host_for_op(db, "image_embed")
+        search_libraries = search_libraries.where(AiLibraryPolicy.library_id == library_id)
+    host_libraries = set(db.scalars(search_libraries))
+    if not host_libraries:
+        reason = "inference_disabled_for_library" if library_id else "inference_disabled_for_scope"
+        return {"items": [], "unavailable_reason": reason}
+
+    found = find_active_host_for_op(db, "image_embed", library_ids=host_libraries)
     if found is None:
         return {"items": [], "unavailable_reason": "image_embedding_provider_unavailable"}
     host, model = found
 
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            work = img.convert("RGB")
-            work.thumbnail((640, 640), Image.Resampling.LANCZOS)
+            if img.width * img.height > get_settings().max_image_pixels:
+                return {"items": [], "unavailable_reason": "invalid_query_image"}
+            img.thumbnail((640, 640), Image.Resampling.LANCZOS)
+            work = ImageOps.exif_transpose(img).convert("RGB")
             work.info.clear()
             buf = io.BytesIO()
             work.save(buf, format="WEBP", quality=80, method=2)
             clean_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    except OSError:
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         return {"items": [], "unavailable_reason": "invalid_query_image"}
 
     adapter = get_adapter(host.provider)
@@ -314,13 +338,11 @@ def search_by_image(
     except (InferencePolicyError, InferenceUnavailableError) as exc:
         return {"items": [], "unavailable_reason": str(exc)[:200]}
 
-    stmt = select(Asset.id).where(asset_access(viewer_id, Operation.SEARCH))
-    if library_id:
-        stmt = stmt.where(Asset.library_id == library_id)
+    stmt = select(Asset.id).where(asset_access(viewer_id, Operation.SEARCH), Asset.library_id.in_(search_libraries))
     eligible_ids = set(db.scalars(stmt).all())
     ranked = search_compatible_vectors(
         db, query_vec,
-        modality="image", provider=host.provider, model=model, model_revision="default",
+        modality="image", provider=host.provider, model=model, model_revision="default", host_id=host.id,
         eligible_ids=eligible_ids, limit=max(1, min(60, limit)),
     )
     assets_map = {

@@ -38,7 +38,7 @@ class UnrealDiscoveryHandler(AssetHandler):
         )
 
 
-def library_reader(library_id: str, root: str, subtree: str = "") -> ReadOnlyLibrary:
+def library_reader(library_id: str, root: str, subtree: str = "", *, policy: str | None = None) -> ReadOnlyLibrary:
     settings = get_settings()
     candidate = Path(root)
     if not candidate.is_absolute():
@@ -49,7 +49,7 @@ def library_reader(library_id: str, root: str, subtree: str = "") -> ReadOnlyLib
 
     db_path = make_url(settings.resolved_database_url).database
     check_storage_separation(str(actual), Path(db_path) if db_path else settings.db_file, settings.data_path)
-    return ReadOnlyLibrary(library_id, actual, subtree)
+    return ReadOnlyLibrary(library_id, actual, subtree, policy if policy and '"scope_version"' in policy else None)
 
 
 def observe_library(

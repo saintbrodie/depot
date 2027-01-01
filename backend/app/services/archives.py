@@ -178,7 +178,7 @@ def get_or_build_manifest(db: Session, asset: Asset, library: Library, refresh: 
         }
 
     settings = get_settings()
-    reader = library_reader(library.id, library.root_path)
+    reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
     try:
         target = reader.resolve_path(asset.relative_path)
     except OSError:

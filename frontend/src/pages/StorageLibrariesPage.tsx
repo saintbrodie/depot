@@ -1,3 +1,4 @@
+import { LibrarySetsPanel } from '../components/LibrarySetsPanel';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
@@ -26,10 +27,21 @@ import { Link } from 'react-router-dom';
 import { api, formatBytes, formatRelativeTime } from '../api';
 import { useAuth } from '../AuthContext';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
+import { LibraryScopeEditor, allFolders, FolderSelection } from '../components/LibraryScopeEditor';
 import { formatJobHeadlineMetric, getJobElapsedSeconds, useLiveTick } from '../components/JobProgress';
 import { ConfirmDialog, Modal } from '../components/Modal';
 import DiscoveryPolicyDialog from '../components/DiscoveryPolicyDialog';
 import { BackgroundJob, Library } from '../types';
+
+interface ConnectionPlan {
+  can_apply: boolean;
+  managed_exclusions: { relative_path: string; display_name: string }[];
+  effective_discovery_config: { include_paths?: string[]; exclude_paths?: string[] };
+  conflicts: { code: string; message: string; library_id?: string }[];
+  warnings: string[];
+  confirmation: string | null;
+  scan_confirmation: string | null;
+}
 
 const TYPE_CARDS = [
   { value: 'automatic', label: 'All Assets', desc: 'Photos, video, 3D, audio & packs', icon: Layers },
@@ -67,12 +79,19 @@ export const StorageLibrariesPage: React.FC = () => {
   const [newRoot, setNewRoot] = useState('');
   const [newUnc, setNewUnc] = useState('');
   const [newCron, setNewCron] = useState('');
-  const [newConc, setNewConc] = useState(4);
-  const [newExclusions, setNewExclusions] = useState('');
+  const [newConc, setNewConc] = useState(2);
+  const [exclusionsByRoot, setExclusionsByRoot] = useState<Record<string, string>>({});
+  const newExclusions = exclusionsByRoot[newRoot] ?? '';
+  const setNewExclusions = (value: string) => setExclusionsByRoot(old => ({ ...old, [newRoot]: value }));
+  const [selections, setSelections] = useState<Record<string, FolderSelection>>({});
+  const selection = selections[newRoot] ?? allFolders();
   const [newAllowSoftware, setNewAllowSoftware] = useState(false);
   const [newExcludeRuntimeDirs, setNewExcludeRuntimeDirs] = useState(true);
   const [newExcludeDirNames, setNewExcludeDirNames] = useState('');
-  const [newAutoScan, setNewAutoScan] = useState(true);
+  const [plan, setPlan] = useState<{ body: string; result: ConnectionPlan } | null>(null);
+  const [reviewed, setReviewed] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [reviewRevision, setReviewRevision] = useState(0);
   const [addAdvancedOpen, setAddAdvancedOpen] = useState(false);
   const [browseOpen, setBrowseOpen] = useState(false);
   const [addPathStatus, setAddPathStatus] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
@@ -83,7 +102,7 @@ export const StorageLibrariesPage: React.FC = () => {
   const [editType, setEditType] = useState('unreal');
   const [editUnc, setEditUnc] = useState('');
   const [editCron, setEditCron] = useState('');
-  const [editConc, setEditConc] = useState(4);
+  const [editConc, setEditConc] = useState(2);
   const [policyTarget, setPolicyTarget] = useState<Library | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<Library | null>(null);
@@ -94,6 +113,9 @@ export const StorageLibrariesPage: React.FC = () => {
   const automaticReport = libraries.some(library =>
     library.id === dryRunReport?.library_id && library.library_type === 'automatic');
 
+  const [folderScanTarget, setFolderScanTarget] = useState<Library | null>(null);
+  const [scanFolder, setScanFolder] = useState('');
+  const [queueingScan, setQueueingScan] = useState(false);
   const [relocateTarget, setRelocateTarget] = useState<Library | null>(null);
   const [relocPath, setRelocPath] = useState('');
   const [relocUnc, setRelocUnc] = useState('');
@@ -115,37 +137,45 @@ export const StorageLibrariesPage: React.FC = () => {
     load();
   }, [load]);
 
-  // Debounced live folder check inside the simplified Add Library modal
+  const candidate = JSON.stringify({
+    name: newName.trim(), library_type: newType, root_path: newRoot.trim(), unc_path: newUnc.trim() || null,
+    scan_schedule_cron: newCron || null, scan_concurrency: newConc,
+    discovery_config: newType === 'automatic' ? {
+      scope_version: 2, selection_mode: selection.selection_mode, include_paths: selection.include_paths,
+      exclude_paths: newExclusions.split(/\r?\n/).map(p => p.trim()).filter(Boolean),
+      allow_software: newAllowSoftware, exclude_runtime_dirs: newExcludeRuntimeDirs,
+      exclude_dir_names: newExcludeDirNames.split(',').map(p => p.trim()).filter(Boolean),
+    } : {},
+  });
+  const currentPlan = plan?.body === candidate ? plan.result : null;
+
   useEffect(() => {
-    if (!addOpen) return;
-    const trimmed = newRoot.trim();
-    if (!trimmed) {
+    setPlan(null);
+    setReviewed(false);
+    setAddPathMsg('');
+    if (!addOpen || !newRoot.trim() || newName.trim().length < 2) {
       setAddPathStatus('idle');
-      setAddPathMsg('');
       return;
     }
+    setAddPathStatus('checking');
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
-      setAddPathStatus('checking');
       try {
-        const res = await api<{ accessible: boolean; entry_count?: number; error?: string }>('/api/libraries/test-path', {
-          method: 'POST',
-          body: JSON.stringify({ root_path: trimmed }),
+        const result = await api<ConnectionPlan>('/api/libraries/plan', {
+          method: 'POST', body: candidate, signal: controller.signal,
         });
-        if (res.accessible) {
-          setAddPathStatus('ok');
-          const count = typeof res.entry_count === 'number' ? ` · ${res.entry_count.toLocaleString()} items` : '';
-          setAddPathMsg(`Folder accessible${count}`);
-        } else {
-          setAddPathStatus('error');
-          setAddPathMsg(res.error || 'Folder is not accessible');
-        }
-      } catch (err: any) {
+        if (controller.signal.aborted) return;
+        setPlan({ body: candidate, result });
+        setAddPathStatus(result.can_apply ? 'ok' : 'error');
+        setAddPathMsg(result.can_apply ? 'Folder accessible' : result.conflicts.map(c => c.message).join(' '));
+      } catch (err) {
+        if (controller.signal.aborted) return;
         setAddPathStatus('error');
-        setAddPathMsg(err.message || 'Could not check folder');
+        setAddPathMsg(err instanceof Error ? err.message : 'Could not review folder');
       }
     }, 350);
-    return () => clearTimeout(timer);
-  }, [addOpen, newRoot]);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [addOpen, candidate, newRoot, newName, reviewRevision]);
 
   useEffect(() => {
     if (!openMenuId) return;
@@ -232,13 +262,13 @@ export const StorageLibrariesPage: React.FC = () => {
     }
   };
 
-  const triggerScan = async (lib: Library, force = false) => {
+  const triggerScan = async (lib: Library, force = false, subtree?: string) => {
     setOpenMenuId(null);
     const hasBeenScanned = Boolean(lib.last_scan_at) || lib.asset_count > 0;
     try {
       const res = await api<{ job_id: string; already_running?: boolean }>(`/api/libraries/${lib.id}/scan`, {
         method: 'POST',
-        body: JSON.stringify({ force }),
+        body: JSON.stringify({ force, subtree }),
       });
       notify(
         res.already_running
@@ -246,6 +276,7 @@ export const StorageLibrariesPage: React.FC = () => {
           : `${force ? 'Full reindex' : hasBeenScanned ? 'Incremental rescan' : 'Initial scan'} started for ${lib.name}`,
         res.already_running ? 'info' : 'success'
       );
+      setFolderScanTarget(null);
       window.dispatchEvent(new Event('depot:jobs-changed'));
     } catch (err: any) {
       notify(err.message || 'Failed to start scan', 'error');
@@ -295,29 +326,14 @@ export const StorageLibrariesPage: React.FC = () => {
     }
   };
 
-  const createLibrary = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const shouldScan = newAutoScan;
+  const createLibrary = async (shouldScan: boolean) => {
+    if (!reviewed || !currentPlan?.confirmation || saving) return;
+    setSaving(true);
     try {
       await api('/api/libraries', {
         method: 'POST',
-        body: JSON.stringify({
-          name: newName,
-          library_type: newType,
-          root_path: newRoot,
-          unc_path: newUnc || null,
-          access_mode: 'read_only',
-          enabled: true,
-          scan_schedule_cron: newCron || null,
-          scan_concurrency: newConc,
-          auto_scan: shouldScan,
-          discovery_config: newType === 'automatic' ? {
-            exclude_paths: newExclusions.split(/\r?\n/).map(path => path.trim()).filter(Boolean),
-            allow_software: newAllowSoftware,
-            exclude_runtime_dirs: newExcludeRuntimeDirs,
-            exclude_dir_names: newExcludeDirNames.split(',').map(s => s.trim()).filter(Boolean),
-          } : undefined,
-        }),
+        body: JSON.stringify({ ...JSON.parse(candidate), auto_scan: shouldScan,
+          confirmation: shouldScan ? currentPlan.scan_confirmation : currentPlan.confirmation }),
       });
       setAddOpen(false);
       setNewName('');
@@ -326,10 +342,11 @@ export const StorageLibrariesPage: React.FC = () => {
       setNewRoot('');
       setNewUnc('');
       setNewCron('');
-      setNewExclusions('');
+      setExclusionsByRoot({});
+      setSelections({});
       setNewAllowSoftware(false);
       setNewExcludeDirNames('');
-      setNewAutoScan(true);
+      setNewExcludeRuntimeDirs(true);
       setAddAdvancedOpen(false);
       setAddPathStatus('idle');
       setAddPathMsg('');
@@ -339,7 +356,11 @@ export const StorageLibrariesPage: React.FC = () => {
       }
       notify(shouldScan ? 'Library added — initial scan started' : 'Library added', 'success');
     } catch (err: any) {
+      setPlan(null);
+      setReviewRevision(revision => revision + 1);
       notify(err.message || 'Failed creating library', 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -438,6 +459,13 @@ export const StorageLibrariesPage: React.FC = () => {
         </div>
       </div>
 
+      <LibrarySetsPanel libraries={libraries} onSaved={load} onRelocate={lib => {
+        setRelocateTarget(lib);
+        setRelocPath(lib.root_path);
+        setRelocUnc(lib.unc_path || '');
+        setRelocPreview(null);
+      }} />
+
       {loading ? (
         <div className="panel empty-state">Loading configured libraries…</div>
       ) : (
@@ -531,6 +559,11 @@ export const StorageLibrariesPage: React.FC = () => {
                       </button>
                       {menuOpen && (
                         <div className="dropdown-menu" role="menu" style={{ minWidth: 225 }}>
+                          <button type="button" className="dropdown-item" role="menuitem" disabled={isScanning} onClick={() => {
+                            setOpenMenuId(null); setScanFolder(''); setFolderScanTarget(lib);
+                          }}>
+                            <FolderSync size={14} /> Scan a folder
+                          </button>
                           <button type="button" className="dropdown-item" role="menuitem" onClick={() => testConn(lib)}>
                             <Activity size={14} /> Test Connection
                           </button>
@@ -699,13 +732,16 @@ export const StorageLibrariesPage: React.FC = () => {
               Original files are never modified.
             </span>
             <button type="button" className="btn" onClick={() => setAddOpen(false)}>Cancel</button>
-            <button type="submit" form="add-lib-form" className="btn btn-primary">
-              {newAutoScan ? 'Add & Scan' : 'Add Library'}
-            </button>
+            {reviewed && currentPlan?.can_apply ? <>
+              <button type="button" className="btn" disabled={saving} onClick={() => createLibrary(false)}>Save only</button>
+              <button type="button" className="btn btn-primary" disabled={saving} onClick={() => createLibrary(true)}>Save and scan</button>
+            </> : <button type="submit" form="add-lib-form" className="btn btn-primary" disabled={!currentPlan?.can_apply}>
+              Review
+            </button>}
           </>
         }
       >
-        <form id="add-lib-form" onSubmit={createLibrary} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <form id="add-lib-form" onSubmit={e => { e.preventDefault(); setReviewed(Boolean(currentPlan?.can_apply)); }} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="field">
             <label htmlFor="add-lib-root">Folder</label>
             <div style={{ display: 'flex', gap: 8 }}>
@@ -787,24 +823,29 @@ export const StorageLibrariesPage: React.FC = () => {
             </div>
           </div>
 
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              fontSize: 13,
-              color: 'var(--text-primary)',
-              cursor: 'pointer',
-              userSelect: 'none',
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={newAutoScan}
-              onChange={(e) => setNewAutoScan(e.target.checked)}
-            />
-            Start scanning immediately after adding
-          </label>
+          {newRoot && newType === 'automatic' && <LibraryScopeEditor root={newRoot.trim()}
+            value={{ ...selection, exclude_paths: newExclusions.split(/\r?\n/).map(p => p.trim()).filter(Boolean) }}
+            managed={currentPlan?.managed_exclusions.map(m => m.relative_path)}
+            onChange={value => { setSelections(old => ({ ...old, [newRoot]: value })); setNewExclusions(value.exclude_paths.join('\n')); }} />}
+          {currentPlan && <section aria-label="Folder review" aria-live="polite">
+            {currentPlan.managed_exclusions.map(item => <p key={item.relative_path}>
+              <strong>{item.relative_path}</strong> · Already managed by {item.display_name} · Skipped
+            </p>)}
+            {reviewed && <div>
+              <p>Included folders: {currentPlan.effective_discovery_config.include_paths?.join(', ') || 'All'}</p>
+              <p>Excluded paths: {currentPlan.effective_discovery_config.exclude_paths?.join(', ') || 'None'}</p>
+              <p>Catalog size unknown until the first inventory.</p>
+            </div>}
+            {currentPlan.warnings.map(warning => <p key={warning}>{warning}</p>)}
+            {currentPlan.conflicts.map(conflict => {
+              const existing = libraries.find(lib => lib.id === conflict.library_id);
+              return existing && <button type="button" className="btn" key={existing.id} onClick={() => {
+                setAddOpen(false);
+                if (conflict.code === 'owned_by_parent') setPolicyTarget(existing);
+                else openEditLibrary(existing);
+              }}>Review {existing.name}</button>;
+            })}
+          </section>}
 
           <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
             <button
@@ -1048,6 +1089,19 @@ export const StorageLibrariesPage: React.FC = () => {
             )}
           </>
         )}
+      </Modal>
+
+      <Modal open={Boolean(folderScanTarget)} onClose={() => setFolderScanTarget(null)} title="Scan a folder"
+        footer={<button className="btn btn-primary" disabled={queueingScan || !scanFolder.trim()} onClick={async () => {
+          if (!folderScanTarget) return;
+          setQueueingScan(true);
+          try { await triggerScan(folderScanTarget, false, scanFolder.trim()); }
+          finally { setQueueingScan(false); }
+        }}>Scan folder</button>}>
+        <label>Folder relative to {folderScanTarget?.name}
+          <input className="input" value={scanFolder} onChange={e => setScanFolder(e.target.value)} autoFocus />
+        </label>
+        <p>Checks files in this folder and its eligible children. A full library scan updates group membership.</p>
       </Modal>
 
       {/* Relocation Modal */}

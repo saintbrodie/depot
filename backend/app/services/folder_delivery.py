@@ -56,9 +56,10 @@ class FolderPlan:
     root: str
     directory: str
     members: tuple[Member, ...]
+    policy: str | None = None
 
     def reader(self) -> ReadOnlyLibrary:
-        return library_reader(self.library_id, self.root, self.directory)
+        return library_reader(self.library_id, self.root, self.directory, policy=self.policy)
 
 
 def portable_member_name(name: str) -> str:
@@ -93,7 +94,7 @@ def approve_folder_manifest(
 ) -> FolderDeliveryManifest:
     """Register only deliberately approved source occurrences. Caller commits and audits."""
     library = db.get(Library, asset.library_id)
-    reader = library_reader(library.id, library.root_path, asset.relative_path)
+    reader = library_reader(library.id, library.root_path, asset.relative_path, policy=library.discovery_config_json)
     if not reader.resolve_path(asset.relative_path).is_dir():
         raise BundleError("Bundle parent must be a cataloged folder", 422)
     revision = str(uuid4())
@@ -163,7 +164,8 @@ def resolve_folder_plan(db: Session, asset_id: str, user_id: str) -> FolderPlan:
     for key in portable_names:
         if any("/".join(key.split("/")[:depth]) in portable_names for depth in range(1, key.count("/") + 1)):
             raise BundleError("Bundle has conflicting file and directory names")
-    return FolderPlan(manifest.revision, library.id, library.root_path, asset.relative_path, tuple(members))
+    return FolderPlan(manifest.revision, library.id, library.root_path, asset.relative_path, tuple(members),
+                      library.discovery_config_json)
 
 
 def file_revision(info: os.stat_result) -> tuple[int, ...]:

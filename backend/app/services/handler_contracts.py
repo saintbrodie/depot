@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from app.core.path_guard import PathSecurityError, normalize_relative_path, safe_resolve_under_root
+from app.services.scope_rules import compiled_scope, scope_visible
 
 if TYPE_CHECKING:
     from app.services.discovery import DiscoveredAsset
@@ -48,6 +49,7 @@ class ScanCoverage:
     gaps: tuple[CoverageGap, ...] = ()
     next_cursor: str | None = None
     exclusions: tuple[ScanExclusion, ...] = ()
+    selector_json: str | None = None
 
     @property
     def can_reconcile(self) -> bool:
@@ -59,10 +61,19 @@ class ScanCoverage:
             return False
         scope = normalize_relative_path(self.subtree)
         path = normalize_relative_path(relative_path)
+        fold = False
+        if self.selector_json:
+            if not scope_visible(self.selector_json, path):
+                return False
+            fold = not compiled_scope(self.selector_json).sensitive
+            if fold:
+                path, scope = path.casefold(), scope.casefold()
         if scope and path != scope and not path.startswith(scope + "/"):
             return False
         for exclusion in self.exclusions:
             excluded = normalize_relative_path(exclusion.relative_path)
+            if fold:
+                excluded = excluded.casefold()
             if not excluded or path == excluded or path.startswith(excluded + "/"):
                 return False
         return True
@@ -94,6 +105,9 @@ class DiscoveryRequest:
     cancelled: Callable[[], bool] = _never_cancelled
     on_progress: Callable[[dict[str, Any]], None] | None = None
     source_observations: SourceObservations | None = None
+    collect_inventory_totals: bool = False
+    on_inventory: Callable[[list[DiscoveredAsset], list[str], list[str]], None] | None = None
+    resume_pending: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,13 +115,22 @@ class GroupMemberObservation:
     relative_path: str
     role: str = "component"
     sort_order: int = 0
+    state: Literal["active", "suggested"] = "active"
+    anchor_relative_path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GroupChildObservation:
+    group_kind: str
+    boundary_key: str
+    role: str = "variant"
 
 
 @dataclass(frozen=True, slots=True)
 class GroupObservation:
     """Proposed product/pack or virtual sequence group observed from closed directory inventory."""
 
-    group_kind: str  # product_pack | sequence
+    group_kind: str
     boundary_key: str
     title: str
     kind: str
@@ -118,6 +141,7 @@ class GroupObservation:
     product_kind: str = "pack"
     evidence_revision: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    children: tuple[GroupChildObservation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +150,9 @@ class DiscoveryResult:
     coverage: ScanCoverage
     warnings: tuple[str, ...] = ()
     groups: tuple[GroupObservation, ...] = ()
+    raw_files: int | None = None
+    raw_bytes: int | None = None
+    file_metadata_revision: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +162,7 @@ class ReadOnlyLibrary:
     library_id: str
     configured_root: Path
     subtree: str = ""
+    selector_json: str | None = None
 
     def __post_init__(self) -> None:
         if not self.configured_root.is_absolute():
@@ -144,6 +172,8 @@ class ReadOnlyLibrary:
     def resolve_path(self, relative_path: str) -> Path:
         """Provide a contained path to legacy readers and filesystem tools."""
         relative = normalize_relative_path(relative_path)
+        if self.selector_json and not scope_visible(self.selector_json, relative):
+            raise PathSecurityError("Source is outside the selected folder policy.")
         if self.subtree and relative != self.subtree and not relative.startswith(self.subtree + "/"):
             raise PathSecurityError("Source is outside the selected library subtree.")
         current = self.configured_root

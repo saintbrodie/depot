@@ -32,12 +32,14 @@ export interface TagSummary {
 }
 
 export interface AssetSummary {
+  audio_preview_url?: string | null;
   id: string;
   library_id: string;
   library_name: string | null;
   library_health: string;
   title: string;
   slug: string;
+  url_slug?: string | null;
   original_name: string;
   publisher: string | null;
   category: CategorySummary | null;
@@ -96,6 +98,7 @@ export interface SmartCollectionDefinition {
   query_version?: '1';
   q?: string | null;
   library_id?: string | null;
+  library_set_id?: string | null;
   category?: string | null;
   kind?: string | null;
   application?: string | null;
@@ -250,15 +253,18 @@ export interface CollectionSummary {
 }
 
 export interface AssetDetail extends AssetSummary {
+  original_stream_url?: string | null;
   description: string;
   relative_path: string;
-  local_root_path: string;
+  local_root_path: string | null;
+  client_location_available?: boolean;
   file_count: number;
   technical_metadata: Record<string, unknown>;
   manual_override_fields: string[];
   versions: AssetVersion[];
   links: AssetLink[];
   previews: AssetPreview[];
+  cover_preview_id?: string | null;
   collections: CollectionSummary[];
   notes: AssetNote[];
   manifest_entry_count: number | null;
@@ -342,6 +348,9 @@ export interface Library {
 export interface JobProgressDetails {
   phase?: string;
   phase_label?: string;
+  pending_dirs?: number;
+  recovery?: 'fresh' | 'recheck' | 'replan';
+  retryable_gaps?: number;
   current_path?: string;
   dirs_scanned?: number;
   entries_scanned?: number;
@@ -419,6 +428,7 @@ export interface ProductSource {
   association_state: string;
   fetch_status: string;
   last_observed_at: string;
+  summary?: string | null;
 }
 
 export interface ProductMember {
@@ -431,6 +441,8 @@ export interface ProductMember {
   kind: string;
   format: string;
   size_bytes: number;
+  width?: number | null;
+  height?: number | null;
   availability_status: string;
   download_url: string | null;
 }
@@ -459,7 +471,7 @@ export interface ProductDetail {
     detected_local: { application: string; version: string; evidence: string; origin: string }[];
     inferred_local?: { application: string; version: string; evidence: string; origin: string }[];
     advertised: { application?: string; version?: string; label?: string; origin?: string }[];
-    dependency_status?: 'unknown';
+    dependency_status?: 'unknown' | 'incomplete';
   };
   local_releases: {
     id: string;
@@ -485,6 +497,8 @@ export interface ProductDetail {
     group_revision: string;
     decision: string;
     decision_id: string | null;
+    reason?: string | null;
+    suggested_members?: { occurrence_id: string; title: string; role: string }[];
   } | null;
   delivery_blockers: string[];
   availability_status: string;

@@ -6,6 +6,7 @@ import {
   Cpu,
   Loader2,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -16,7 +17,8 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
-import { ConfirmDialog } from './Modal';
+import { AiModelAssignments, AiModelFields, formatAiOperation, getConfiguredAiModels, isAiModelOperation } from './AiModelFields';
+import { ConfirmDialog, Modal } from './Modal';
 
 export type AiProviderKey = 'ollama' | 'lm_studio';
 
@@ -50,10 +52,13 @@ export interface AiProbeModel {
   digest?: string;
 }
 
+type AiModelCapability = { supported: boolean; model?: string; dimensions?: number; error?: string };
+
 export interface AiProbeResponse {
   reachable: boolean;
   provider: string;
   models?: AiProbeModel[];
+  capabilities?: Record<string, AiModelCapability>;
   error?: string;
 }
 
@@ -74,7 +79,7 @@ export interface AiHostRecord {
   timeout_seconds: number;
   last_probe: AiProbeResponse | null;
   last_probe_at?: string | null;
-  capabilities?: Record<string, { supported: boolean; model?: string; dimensions?: number; error?: string }>;
+  capabilities?: Record<string, AiModelCapability>;
   consecutive_failures?: number;
   last_error: string | null;
 }
@@ -85,6 +90,7 @@ interface AiCoverageItem {
   processing_mode: 'off' | 'manual' | 'automatic';
   allow_inference: boolean;
   allow_unreviewed_retrieval: boolean;
+  allow_query_embedding: boolean;
   policy_revision: number;
   input_scope: { metadata: boolean; derivatives: boolean; team_notes: boolean; private_notes: boolean; originals: boolean };
   total_assets: number;
@@ -152,6 +158,13 @@ function formatScheduleSummary(host: AiHostRecord): string {
   return 'Immediate';
 }
 
+function formatModelTestError(error?: string): string {
+  if (error?.includes('ReadTimeout')) return 'The model server took too long to respond. Try a longer request timeout.';
+  const rejected = error?.match(/^unsupported_modality_or_model \((\d+)\)$/);
+  if (rejected) return `The model server rejected this operation (HTTP ${rejected[1]}). Check the model assignment.`;
+  return error || 'The test returned no usable result.';
+}
+
 export const AiHostsPanel: React.FC = () => {
   const { notify } = useAuth();
   const [hosts, setHosts] = useState<AiHostRecord[]>([]);
@@ -167,6 +180,12 @@ export const AiHostsPanel: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [busyHostId, setBusyHostId] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<AiHostRecord | null>(null);
+  const [editTarget, setEditTarget] = useState<AiHostRecord | null>(null);
+  const [editAssignments, setEditAssignments] = useState<AiModelAssignments>({});
+  const [editTimeout, setEditTimeout] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+  const editModels = getConfiguredAiModels(editAssignments);
+  const editOperations = Object.keys(editModels);
 
   // Add server form state
   const [provider, setProvider] = useState<AiProviderKey>('ollama');
@@ -178,10 +197,10 @@ export const AiHostsPanel: React.FC = () => {
   const [probeError, setProbeError] = useState('');
   const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
 
-  const [textEmbedModel, setTextEmbedModel] = useState('');
-  const [visionModel, setVisionModel] = useState('');
-  const [imageEmbedModel, setImageEmbedModel] = useState('');
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [modelAssignments, setModelAssignments] = useState<AiModelAssignments>({});
+  const configuredModels = getConfiguredAiModels(modelAssignments);
+  const enabledOperations = Object.keys(configuredModels);
+  const [showProcessingSettings, setShowProcessingSettings] = useState(false);
   const [scheduleMode, setScheduleMode] = useState<'immediate' | 'scheduled' | 'manual'>('immediate');
   const [windowStart, setWindowStart] = useState(0);
   const [windowEnd, setWindowEnd] = useState(24);
@@ -217,6 +236,7 @@ export const AiHostsPanel: React.FC = () => {
     patch: {
       processing_mode?: 'off' | 'manual' | 'automatic';
       allow_unreviewed_retrieval?: boolean;
+      allow_query_embedding?: boolean;
       input_scope?: Record<string, boolean>;
     }
   ) => {
@@ -281,6 +301,7 @@ export const AiHostsPanel: React.FC = () => {
     setProbeBusy(true);
     setProbeError('');
     setProbeResult(null);
+    setDiscoveredModels([]);
     try {
       const res = await api<AiProbeResponse>('/api/ai/probe', {
         method: 'POST',
@@ -313,19 +334,9 @@ export const AiHostsPanel: React.FC = () => {
       notify('Enter a server URL.', 'error');
       return;
     }
-    const models: Record<string, string> = {};
-    const enabledOperations: string[] = [];
-    if (textEmbedModel.trim()) {
-      models.text_embed = textEmbedModel.trim();
-      enabledOperations.push('text_embed');
-    }
-    if (visionModel.trim()) {
-      models.vision = visionModel.trim();
-      enabledOperations.push('vision');
-    }
-    if (imageEmbedModel.trim()) {
-      models.image_embed = imageEmbedModel.trim();
-      enabledOperations.push('image_embed');
+    if (enabledOperations.length === 0) {
+      notify('Choose or enter at least one model.', 'error');
+      return;
     }
     setSaveBusy(true);
     try {
@@ -338,7 +349,7 @@ export const AiHostsPanel: React.FC = () => {
           enabled: true,
           paused: false,
           enabled_operations: enabledOperations,
-          models,
+          models: configuredModels,
           schedule_mode: scheduleMode,
           window_timezone: 'UTC',
           window_start_hour: windowStart,
@@ -348,9 +359,7 @@ export const AiHostsPanel: React.FC = () => {
         }),
       });
       notify(`Added AI server "${trimmedName}"`, 'success');
-      setTextEmbedModel('');
-      setVisionModel('');
-      setImageEmbedModel('');
+      setModelAssignments({});
       setNameTouched(false);
       setProbeResult(null);
       setProbeError('');
@@ -370,11 +379,12 @@ export const AiHostsPanel: React.FC = () => {
     try {
       if (action === 'probe') {
         const res = await api<AiProbeResponse>(`/api/ai/hosts/${host.id}/probe`, { method: 'POST' });
-        if (res.reachable) {
-          const count = res.models?.length ?? 0;
-          notify(`"${host.name}" is online (${count} model${count === 1 ? '' : 's'})`, 'success');
-        } else {
+        if (!res.reachable) {
           notify(`"${host.name}" is offline: ${res.error || 'Unreachable'}`, 'error');
+        } else if (Object.values(res.capabilities ?? {}).some((capability) => !capability.supported)) {
+          notify(`"${host.name}" is online. Check the failed model tests on the server card.`, 'error');
+        } else {
+          notify(`"${host.name}" is online.`, 'success');
         }
       } else if (action === 'pause') {
         await api(`/api/ai/hosts/${host.id}/pause`, { method: 'POST' });
@@ -406,6 +416,50 @@ export const AiHostsPanel: React.FC = () => {
       notify(err.message || `Action failed for "${host.name}"`, 'error');
     } finally {
       setBusyHostId(null);
+    }
+  };
+
+  const openModelEditor = (host: AiHostRecord) => {
+    const assignments: AiModelAssignments = {};
+    for (const operation of host.enabled_operations) {
+      if (isAiModelOperation(operation)) assignments[operation] = host.models[operation];
+    }
+    setEditTarget(host);
+    setEditAssignments(assignments);
+    setEditTimeout(String(host.timeout_seconds));
+  };
+
+  const handleSaveModelEdits = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget || editBusy) return;
+    const timeout = Number(editTimeout);
+    const otherOperations = editTarget.enabled_operations.filter((operation) => !isAiModelOperation(operation));
+    if (editOperations.length === 0 && otherOperations.length === 0) {
+      notify('Choose or enter at least one model.', 'error');
+      return;
+    }
+    if (!Number.isFinite(timeout) || timeout < 1 || timeout > 300) {
+      notify('Enter a request timeout between 1 and 300 seconds.', 'error');
+      return;
+    }
+    const otherModels = Object.fromEntries(Object.entries(editTarget.models).filter(([operation]) => !isAiModelOperation(operation)));
+    setEditBusy(true);
+    try {
+      await api(`/api/ai/hosts/${editTarget.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          models: { ...otherModels, ...editModels },
+          enabled_operations: [...otherOperations, ...editOperations],
+          timeout_seconds: timeout,
+        }),
+      });
+      setEditTarget(null);
+      notify(`Saved model settings for "${editTarget.name}"`, 'success');
+      await loadAll();
+    } catch (err: any) {
+      notify(err.message || 'Failed updating model settings', 'error');
+    } finally {
+      setEditBusy(false);
     }
   };
 
@@ -473,7 +527,10 @@ export const AiHostsPanel: React.FC = () => {
           <div>
             <h2 style={{ margin: 0, fontSize: 16 }}>Library Processing Policy &amp; Coverage</h2>
             <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              Each library defaults to <strong>Off</strong>. Private notes, root paths, and original media are never sent to AI hosts.
+              Choose <strong>Manual</strong> to queue analysis yourself or <strong>Automatic</strong> to let Depot queue it for eligible assets in the library.
+            </p>
+            <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              Private notes, root paths, and original library media stay out of AI requests.
             </p>
           </div>
           <div style={{ overflowX: 'auto' }}>
@@ -503,6 +560,7 @@ export const AiHostsPanel: React.FC = () => {
                           onChange={(e) =>
                             handleUpdateLibraryPolicy(c.library_id, {
                               processing_mode: e.target.value as 'off' | 'manual' | 'automatic',
+                              allow_query_embedding: c.allow_query_embedding && e.target.value !== 'off',
                             })
                           }
                         >
@@ -513,6 +571,17 @@ export const AiHostsPanel: React.FC = () => {
                       </td>
                       <td style={{ padding: '8px' }}>
                         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                            <input
+                              type="checkbox"
+                              checked={c.allow_query_embedding}
+                              disabled={busy || !c.allow_inference}
+                              onChange={(e) =>
+                                handleUpdateLibraryPolicy(c.library_id, { allow_query_embedding: e.target.checked })
+                              }
+                            />
+                            Send search terms to model
+                          </label>
                           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
                             <input
                               type="checkbox"
@@ -541,8 +610,10 @@ export const AiHostsPanel: React.FC = () => {
                           </label>
                         </div>
                       </td>
-                      <td style={{ padding: '8px' }} className="mono">
-                        {c.text_vector_assets}/{c.total_assets} vec · {c.observed_assets} obs
+                      <td style={{ padding: '8px', whiteSpace: 'nowrap' }}>
+                        <div>Text search {c.text_vector_assets}/{c.total_assets}</div>
+                        <div>Visual search {c.image_vector_assets}/{c.total_assets}</div>
+                        <div>Vision analysis {c.observed_assets}/{c.total_assets}</div>
                       </td>
                       <td style={{ padding: '8px' }} className="mono">
                         {c.queued_jobs} queued{c.failed_jobs > 0 ? ` · ${c.failed_jobs} failed` : ''}
@@ -631,7 +702,7 @@ export const AiHostsPanel: React.FC = () => {
             <Sparkles size={15} color="var(--accent)" /> Analyze a Library
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 3 }}>
-            Queue embeddings and vision descriptions for assets in a library. Keyword search and browsing always work even when AI servers are offline.
+            Queue the configured AI tasks for eligible assets in a library. Keyword search and browsing work even when AI servers are offline.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -674,7 +745,7 @@ export const AiHostsPanel: React.FC = () => {
           <div style={{ fontSize: 13, color: 'var(--text-muted)', padding: '12px 0' }}>Loading servers…</div>
         ) : hosts.length === 0 ? (
           <div style={{ fontSize: 13, color: 'var(--text-secondary)', padding: '10px 0' }}>
-            No AI servers connected yet. Add a local or LAN Ollama or LM Studio host below to enable smart tagging and semantic search.
+            Add an Ollama or LM Studio server below to set up search by meaning, visual search, or metadata suggestions.
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -682,6 +753,10 @@ export const AiHostsPanel: React.FC = () => {
               const badge = getHostStatusBadge(host);
               const isBusy = busyHostId === host.id;
               const modelEntries = Object.entries(host.models || {}).filter(([, val]) => Boolean(val));
+              const failedTests = modelEntries.filter(([operation, model]) => {
+                const capability = host.capabilities?.[operation];
+                return capability?.model === model && !capability.supported;
+              });
               return (
                 <div
                   key={host.id}
@@ -705,13 +780,16 @@ export const AiHostsPanel: React.FC = () => {
                       </span>
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button type="button" className="btn btn-sm" disabled={isBusy} onClick={() => openModelEditor(host)}>
+                        <Pencil size={12} /> Edit Model Settings
+                      </button>
                       <button
                         type="button"
                         className="btn btn-sm"
                         disabled={isBusy}
                         onClick={() => handleHostAction(host, 'probe')}
                       >
-                        {isBusy ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />} Test Connection
+                        {isBusy ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />} Test Connection &amp; Models
                       </button>
                       <button
                         type="button"
@@ -748,11 +826,14 @@ export const AiHostsPanel: React.FC = () => {
                         const cap = host.capabilities?.[op];
                         return (
                           <span key={op} className="badge badge-neutral">
-                            {op === 'text_embed' ? 'Embedding' : op === 'vision' ? 'Vision' : op === 'image_embed' ? 'Image Embed' : op}:{' '}
+                            {formatAiOperation(op)}{' '}
                             <span className="mono">{modelName}</span>
-                            {cap && (
-                              <span style={{ marginLeft: 4, color: cap.supported ? '#4ade80' : '#fda4af' }}>
-                                {cap.supported ? (cap.dimensions ? `✓ ${cap.dimensions}d` : '✓') : '✗'}
+                            {cap?.model === modelName && (
+                              <span
+                                title={cap.error || (cap.dimensions ? `${cap.dimensions} embedding dimensions` : undefined)}
+                                style={{ marginLeft: 4, color: cap.supported ? '#4ade80' : '#fda4af' }}
+                              >
+                                {cap.supported ? 'Passed test' : 'Test failed'}
                               </span>
                             )}
                           </span>
@@ -764,6 +845,16 @@ export const AiHostsPanel: React.FC = () => {
                     <span style={{ color: 'var(--text-muted)' }}>·</span>
                     <span>Max {host.max_active_jobs} parallel</span>
                   </div>
+
+                  {failedTests.length > 0 && (
+                    <ul style={{ margin: 0, paddingLeft: 18, color: '#fda4af', fontSize: 12 }}>
+                      {failedTests.map(([operation]) => (
+                        <li key={operation}>
+                          <strong>{formatAiOperation(operation)}</strong> · {formatModelTestError(host.capabilities?.[operation]?.error)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
 
                   {host.last_error && (
                     <div style={{ fontSize: 12, color: '#fda4af' }}>
@@ -840,6 +931,7 @@ export const AiHostsPanel: React.FC = () => {
                   setEndpointUrl(e.target.value);
                   setProbeResult(null);
                   setProbeError('');
+                  setDiscoveredModels([]);
                 }}
               />
               <button
@@ -864,90 +956,27 @@ export const AiHostsPanel: React.FC = () => {
           <div style={{ fontSize: 12.5, color: '#fda4af' }}>{probeError}</div>
         )}
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-          <div className="field">
-            <label htmlFor="ai-embed-model">Embedding Model (optional)</label>
-            <input
-              id="ai-embed-model"
-              list="ai-panel-models-list"
-              className="input mono"
-              placeholder="e.g. nomic-embed-text"
-              value={textEmbedModel}
-              onChange={(e) => setTextEmbedModel(e.target.value)}
-            />
-            {discoveredModels.length > 0 && (
-              <select
-                className="select"
-                aria-label="Pick discovered embedding model"
-                style={{ marginTop: 6 }}
-                value={discoveredModels.includes(textEmbedModel) ? textEmbedModel : ''}
-                onChange={(e) => { if (e.target.value) setTextEmbedModel(e.target.value); }}
-              >
-                <option value="">Pick from discovered models…</option>
-                {discoveredModels.map((m) => (
-                  <option key={m} value={m}>{m}</option>
-                ))}
-              </select>
-            )}
-          </div>
-
-          <div className="field">
-            <label htmlFor="ai-vision-model">Vision Model (optional)</label>
-            <input
-              id="ai-vision-model"
-              list="ai-panel-models-list"
-              className="input mono"
-              placeholder="e.g. llama3.2-vision, qwen2.5vl"
-              value={visionModel}
-              onChange={(e) => setVisionModel(e.target.value)}
-            />
-            {discoveredModels.length > 0 && (
-              <select
-                className="select"
-                aria-label="Pick discovered vision model"
-                style={{ marginTop: 6 }}
-                value={discoveredModels.includes(visionModel) ? visionModel : ''}
-                onChange={(e) => { if (e.target.value) setVisionModel(e.target.value); }}
-              >
-                <option value="">Pick from discovered models…</option>
-                {discoveredModels.map((m) => (
-                  <option key={m} value={m}>{m}</option>
-                ))}
-              </select>
-            )}
-          </div>
-        </div>
-
-        <datalist id="ai-panel-models-list">
-          {discoveredModels.map((m) => (
-            <option key={m} value={m} />
-          ))}
-        </datalist>
+        <AiModelFields
+          idPrefix="ai-panel"
+          assignments={modelAssignments}
+          discoveredModels={discoveredModels}
+          onChange={setModelAssignments}
+        />
 
         <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
+            aria-expanded={showProcessingSettings}
             style={{ paddingLeft: 0, color: 'var(--text-secondary)' }}
-            onClick={() => setShowAdvanced((v) => !v)}
+            onClick={() => setShowProcessingSettings((v) => !v)}
           >
-            {showAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-            Advanced options (schedule, concurrency, image embeddings)
+            {showProcessingSettings ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            Processing Settings
           </button>
 
-          {showAdvanced && (
+          {showProcessingSettings && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginTop: 12 }}>
-              <div className="field">
-                <label htmlFor="ai-img-embed-model">Image Embedding Model</label>
-                <input
-                  id="ai-img-embed-model"
-                  list="ai-panel-models-list"
-                  className="input mono"
-                  placeholder="Optional"
-                  value={imageEmbedModel}
-                  onChange={(e) => setImageEmbedModel(e.target.value)}
-                />
-              </div>
               <div className="field">
                 <label htmlFor="ai-schedule-mode">Processing Schedule</label>
                 <select
@@ -1018,11 +1047,47 @@ export const AiHostsPanel: React.FC = () => {
         </div>
 
         <div>
-          <button type="submit" className="btn btn-primary" disabled={saveBusy}>
+          <button type="submit" className="btn btn-primary" disabled={saveBusy || enabledOperations.length === 0}>
             {saveBusy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />} Save AI Server
           </button>
         </div>
       </form>
+
+      <Modal
+        open={editTarget !== null}
+        onClose={() => { if (!editBusy) setEditTarget(null); }}
+        title={`Edit Model Settings${editTarget ? ` for ${editTarget.name}` : ''}`}
+        wide
+      >
+        <form onSubmit={handleSaveModelEdits} style={{ display: 'grid', gap: 14 }}>
+          <AiModelFields
+            idPrefix="ai-edit"
+            assignments={editAssignments}
+            discoveredModels={editTarget?.last_probe?.models?.map((model) => model.name) ?? []}
+            onChange={setEditAssignments}
+          />
+          <div className="field">
+            <label htmlFor="ai-edit-timeout">Request Timeout (seconds)</label>
+            <input
+              id="ai-edit-timeout"
+              type="number"
+              className="input mono"
+              min={1}
+              max={300}
+              step="any"
+              required
+              value={editTimeout}
+              onChange={(e) => setEditTimeout(e.target.value)}
+              aria-describedby="ai-edit-timeout-help"
+            />
+            <small id="ai-edit-timeout-help">Allow time for the server to load a model on its first request.</small>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button type="button" className="btn" disabled={editBusy} onClick={() => setEditTarget(null)}>Cancel</button>
+            <button type="submit" className="btn btn-primary" disabled={editBusy}>Save Model Settings</button>
+          </div>
+        </form>
+      </Modal>
 
       <ConfirmDialog
         open={Boolean(removeTarget)}

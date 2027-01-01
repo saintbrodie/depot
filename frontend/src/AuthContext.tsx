@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { Eye, EyeOff, Lock } from 'lucide-react';
+import { NoLoginRole } from './accessModes';
 import { api, ApiError } from './api';
 import { Modal } from './components/Modal';
 import { User } from './types';
@@ -21,9 +22,11 @@ interface AuthContextValue {
   user: User | null;
   loading: boolean;
   authRequired: boolean;
-  noLoginRole: 'user' | 'admin';
+  noLoginRole: NoLoginRole;
   isAuthenticatedSession: boolean;
   isGuest: boolean;
+  allowGuestCollectionEditing: boolean;
+  canEditCollections: boolean;
   allowSelfRegistration: boolean;
   needsSetup: boolean;
   markSetupComplete: () => void;
@@ -44,9 +47,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(true);
-  const [noLoginRole, setNoLoginRole] = useState<'user' | 'admin'>('user');
+  const [noLoginRole, setNoLoginRole] = useState<NoLoginRole>('user');
   const [isAuthenticatedSession, setIsAuthenticatedSession] = useState(false);
   const [allowSelfRegistration, setAllowSelfRegistration] = useState(false);
+  const [allowGuestCollectionEditing, setAllowGuestCollectionEditing] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -71,51 +75,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const cfg = await api<{
         auth_required: boolean;
         allow_self_registration: boolean;
-        no_login_role?: 'user' | 'admin';
+        no_login_role?: NoLoginRole;
+        allow_guest_collection_editing?: boolean;
         needs_setup?: boolean;
       }>('/api/auth/config');
       setAuthRequired(cfg.auth_required);
       setAllowSelfRegistration(cfg.allow_self_registration);
+      setAllowGuestCollectionEditing(cfg.allow_guest_collection_editing === true);
       if (typeof cfg.needs_setup === 'boolean') setNeedsSetup(cfg.needs_setup);
-      if (cfg.no_login_role === 'admin' || cfg.no_login_role === 'user') {
-        setNoLoginRole(cfg.no_login_role);
-      }
+      if (cfg.no_login_role) setNoLoginRole(cfg.no_login_role);
     } catch {
       // ignore
     }
   }, []);
 
   const refreshUser = useCallback(async () => {
-    try {
-      const cfg = await api<{
-        auth_required: boolean;
-        allow_self_registration: boolean;
-        no_login_role?: 'user' | 'admin';
-        needs_setup?: boolean;
-      }>('/api/auth/config');
-      setAuthRequired(cfg.auth_required);
-      setAllowSelfRegistration(cfg.allow_self_registration);
-      if (typeof cfg.needs_setup === 'boolean') setNeedsSetup(cfg.needs_setup);
-      if (cfg.no_login_role === 'admin' || cfg.no_login_role === 'user') {
-        setNoLoginRole(cfg.no_login_role);
-      }
-    } catch {
-      // ignore
-    }
+    await refreshAuthConfig();
     try {
       const res = await api<{
         user: User;
         auth_required?: boolean;
         allow_self_registration?: boolean;
-        no_login_role?: 'user' | 'admin';
+        no_login_role?: NoLoginRole;
+        allow_guest_collection_editing?: boolean;
         is_authenticated_session?: boolean;
         needs_setup?: boolean;
       }>('/api/auth/me');
       setUser(res.user);
       if (typeof res.auth_required === 'boolean') setAuthRequired(res.auth_required);
       if (typeof res.allow_self_registration === 'boolean') setAllowSelfRegistration(res.allow_self_registration);
+      if (typeof res.allow_guest_collection_editing === 'boolean') {
+        setAllowGuestCollectionEditing(res.allow_guest_collection_editing);
+      }
       if (typeof res.needs_setup === 'boolean') setNeedsSetup(res.needs_setup);
-      if (res.no_login_role === 'admin' || res.no_login_role === 'user') setNoLoginRole(res.no_login_role);
+      if (res.no_login_role) setNoLoginRole(res.no_login_role);
       setIsAuthenticatedSession(Boolean(res.is_authenticated_session));
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -125,7 +118,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshAuthConfig]);
 
   useEffect(() => {
     refreshUser();
@@ -211,6 +204,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const isGuest = Boolean(user?.is_guest);
+  const canEditCollections = Boolean(user && (!isGuest || (
+    !authRequired && noLoginRole === 'user' && allowGuestCollectionEditing
+  )));
 
   return (
     <AuthContext.Provider
@@ -221,6 +217,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         noLoginRole,
         isAuthenticatedSession,
         isGuest,
+        allowGuestCollectionEditing,
+        canEditCollections,
         allowSelfRegistration,
         needsSetup,
         markSetupComplete,

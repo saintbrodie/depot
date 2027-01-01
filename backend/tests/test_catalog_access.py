@@ -17,7 +17,7 @@ from app.models.library import Library
 from app.models.taxonomy import AssetTag, Collection, CollectionAsset, Tag
 from app.models.user import ApiToken, User
 from app.services.catalog import sync_physical_item
-from app.services.catalog_access import Operation, relationship_access
+from app.services.catalog_access import Operation, asset_access, bulk_search_access, relationship_access
 from app.services.search import sync_asset_fts
 
 
@@ -221,3 +221,33 @@ def test_new_package_boundary_cannot_borrow_access_from_existing_source(app_clie
     assert client.get(f"/api/assets/{wrapper_id}", headers=headers).status_code == 200
     assert client.get(f"/api/downloads/assets/{source_id}", headers=headers).status_code == 404
     assert client.get(f"/api/downloads/assets/{wrapper_id}", headers=headers).status_code == 404
+
+
+def test_bulk_search_matches_point_access_for_denied_paths(app_client, tmp_path):
+    _, factory, _ = app_client
+    with factory() as db:
+        user = db.scalar(select(User).where(User.username == "artist"))
+        library = Library(name="Synthetic aliases", root_path=str(tmp_path),
+                          discovery_config_json='{"case_sensitive": false}')
+        db.add(library)
+        db.flush()
+        paths = ("Kit/Private.txt", "kit/PRIVATE.txt", "Kit", "Version wrapper", "Kit Extra/public.txt")
+        assets = [Asset(library_id=library.id, relative_path=path, title=path,
+                        original_name=Path(path).name, slug=f"fixture-{index}")
+                  for index, path in enumerate(paths)]
+        db.add_all(assets)
+        db.flush()
+        for asset in assets:
+            sync_physical_item(db, library, asset)
+        db.add(AssetVersion(asset_id=assets[3].id, label="Original", package_format="text",
+                            relative_path=paths[0]))
+        db.flush()
+        occurrence = db.get(CatalogOccurrence, assets[0].id)
+        occurrence.allowed_operations_json = '["preview"]'
+        db.flush()
+        scoped = select(Asset.relative_path).where(Asset.library_id == library.id)
+        assert set(db.scalars(scoped.where(asset_access(user.id)))) == {paths[-1]}
+        assert set(db.scalars(scoped.where(bulk_search_access(user.id)))) == {paths[-1]}
+        occurrence.allowed_operations_json = '["preview", "search"]'
+        db.flush()
+        assert set(db.scalars(scoped.where(bulk_search_access(user.id)))) == set(paths)

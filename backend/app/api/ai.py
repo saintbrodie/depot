@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_client_ip, require_admin, require_search
+from app.api.deps import get_client_ip, require_admin, require_search, serialize_visible_assets
 from app.core.security import log_audit
 from app.database import get_db
 from app.models.ai import (
@@ -51,6 +51,7 @@ from app.services.inference_adapters import (
 from app.services.retrieval import search_by_image
 
 router = APIRouter(prefix="/api", tags=["local-ai"])
+_MAX_QUERY_IMAGE_BYTES = 12 * 1024 * 1024
 
 
 class SourceAnalysisPermission(BaseModel):
@@ -65,7 +66,7 @@ def set_source_analysis_permission(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Record a manager's affirmative decision for analysis of one source."""
+    """Record a per-source exception to the library's analysis policy."""
     if visible_asset(db, asset_id, admin.id, Operation.SEARCH) is None:
         raise HTTPException(status_code=404, detail="Asset not found")
     occurrence = db.scalar(select(CatalogOccurrence).where(
@@ -76,10 +77,9 @@ def set_source_analysis_permission(
     if body.allow and occurrence.license_status == "restricted":
         raise HTTPException(status_code=409, detail="Source license does not permit analysis")
     if occurrence.allowed_operations_json is None:
-        if not body.allow:
-            return {"allow": False}
-        # Preserve the previous legacy rights when materializing the explicit list.
-        previous = ["search", "preview", "download", "admin"]
+        previous = [Operation.SEARCH, Operation.PREVIEW, Operation.ADMIN]
+        if occurrence.license_status != "restricted":
+            previous.append(Operation.DOWNLOAD)
     else:
         try:
             previous = json.loads(occurrence.allowed_operations_json)
@@ -90,7 +90,7 @@ def set_source_analysis_permission(
     operations = set(previous) - {Operation.ANALYZE}
     if body.allow:
         operations.add(Operation.ANALYZE)
-    if operations != set(previous):
+    if occurrence.allowed_operations_json is None or operations != set(previous):
         occurrence.allowed_operations_json = json.dumps(sorted(operations))
         occurrence.policy_revision = str(uuid4())
         db.commit()
@@ -526,6 +526,7 @@ def get_ai_coverage(_admin: User = Depends(require_admin), db: Session = Depends
             "processing_mode": pol["processing_mode"],
             "allow_inference": pol["allow_inference"],
             "allow_unreviewed_retrieval": pol["allow_unreviewed_retrieval"],
+            "allow_query_embedding": pol["allow_query_embedding"],
             "policy_revision": pol["policy_revision"],
             "input_scope": pol["input_scope"],
             "total_assets": total_assets,
@@ -659,14 +660,28 @@ def list_exact_duplicates(
 
 
 @router.post("/search/image")
-async def search_image_endpoint(
+def search_image_endpoint(
+    request: Request,
     file: UploadFile = File(...),
     library_id: str | None = Form(default=None),
+    library_set_id: str | None = Form(default=None),
     limit: int = Form(default=24),
+    include_assets: bool = Form(default=False),
     user: User = Depends(require_search),
     db: Session = Depends(get_db),
 ):
-    raw = await file.read(12 * 1024 * 1024)
+    raw = file.file.read(_MAX_QUERY_IMAGE_BYTES + 1)
     if not raw:
         raise HTTPException(status_code=422, detail="Empty query image")
-    return search_by_image(db, raw, user.id, library_id=library_id, limit=limit)
+    if len(raw) > _MAX_QUERY_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Choose an image up to 12 MB.")
+
+    result = search_by_image(db, raw, user.id, library_id=library_id, library_set_id=library_set_id, limit=limit)
+    if include_assets and result["items"]:
+        ids = [item["id"] for item in result["items"]]
+        assets = list(db.scalars(select(Asset).where(Asset.id.in_(ids), asset_access(user.id, Operation.SEARCH))))
+        summaries = {asset["id"]: asset for asset in serialize_visible_assets(db, assets, user, request)}
+        result["items"] = [
+            {**item, "asset": summaries[item["id"]]} for item in result["items"] if item["id"] in summaries
+        ]
+    return result

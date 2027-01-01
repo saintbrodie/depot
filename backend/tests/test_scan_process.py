@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import multiprocessing
 import os
 import sqlite3
@@ -139,6 +140,9 @@ def test_scan_process_cancellation_child_crash_and_graceful_resume(app_client, t
     first_pid = _scanner_pid(control)
     running = _job(factory, job_id, "running")
     assert running is not None and running.progress_current == 200
+    checkpoint = json.loads(running.payload_json)["inventory_checkpoint"]
+    assert checkpoint["run_id"] == job_id and checkpoint["observed"] == 200
+    assert checkpoint["phase"] == "inventory" and checkpoint["pending"] == [""]
     assert client.post(f"/api/libraries/{library_id}/relocate/apply", json={"new_root_path": str(source)}).status_code == 409
     assert client.post(f"/api/admin/jobs/{job_id}/cancel").json()["status"] == "cancelled"
 
@@ -167,6 +171,9 @@ def test_scan_process_cancellation_child_crash_and_graceful_resume(app_client, t
     (control / "hold").unlink()
     assert _until(lambda: _job(factory, job_id, "completed")).stage == "Completed"
     with factory() as db:
+        checkpoint = json.loads(db.get(BackgroundJob, job_id).payload_json)["inventory_checkpoint"]
+        assert checkpoint["attempt"] == 2 and checkpoint["recovery"] == "recheck"
+        assert checkpoint["phase"] == "complete" and checkpoint["pending"] == []
         assert db.get(Asset, old_id).availability_status == "missing"
         current = dict(db.execute(select(Asset.relative_path, Asset.id).where(Asset.library_id == library_id)).all())
         assert len(current) == len(before) + 1

@@ -15,14 +15,14 @@ import stat
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 from uuid import uuid4
-from zipfile import ZIP_STORED, ZipFile
+from zipfile import ZIP64_LIMIT, ZIP_STORED, ZipFile
 
-from sqlalchemy import select
+from sqlalchemy import literal, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -36,19 +36,21 @@ from app.models.catalog import (
     CatalogMembership,
     CatalogOccurrence,
     CatalogProduct,
+    CatalogProductChild,
     DeliveryManifest,
     DeliveryMember,
 )
 from app.models.job import DownloadHistory
 from app.models.library import Library
 from app.models.user import User
-from app.services.catalog import effective_group_action, get_current_decision, resolve_catalog_item
+from app.services.catalog import CREATIVE_GROUP_KINDS, effective_group_action, get_current_decision, resolve_catalog_item
 from app.services.catalog_access import (
     Operation,
     check_download_eligibility,
     intact_container_allowed,
     library_access,
     occurrence_access,
+    scope_revision,
     visible_asset,
 )
 from app.services.folder_delivery import (
@@ -167,7 +169,8 @@ def _iso_now() -> str:
 def _policy_revision_for(db: Session, library_id: str, user_id: str) -> str:
     pol = db.get(CatalogLibraryPolicy, library_id)
     pol_rev = pol.revision if pol else "legacy"
-    return hashlib.sha256(f"{library_id}:{user_id}:{pol_rev}".encode("utf-8")).hexdigest()[:24]
+    epoch = db.scalar(select(scope_revision(library_id)))
+    return hashlib.sha256(f"{library_id}:{user_id}:{pol_rev}:{epoch}".encode("utf-8")).hexdigest()[:24]
 
 
 def _selection_digest(
@@ -252,6 +255,7 @@ def _collect_verified_directory_entries(
     base_rel: str,
     *,
     max_files: int = 20_000,
+    reject_links: bool = False,
 ) -> list[tuple[str, str, tuple[int, ...]]]:
     """Enumerate all regular non-link files under `source_dir` in deterministic order."""
     entries: list[tuple[str, str, tuple[int, ...]]] = []
@@ -267,6 +271,8 @@ def _collect_verified_directory_entries(
             if stat.S_ISLNK(info.st_mode) or (
                 os.name == "nt" and getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             ):
+                if reject_links:
+                    raise DeliveryError("Directory contains a linked input. Select authorized files instead.", 409)
                 continue
             p = Path(entry.path)
             if stat.S_ISDIR(info.st_mode):
@@ -288,9 +294,15 @@ def _collect_verified_directory_entries(
     return entries
 
 
-def _check_free_space(cache_dir: Path, estimated_bytes: int) -> None:
+def _delivery_budget(prepared: bool) -> tuple[int, float]:
     settings = get_settings()
-    limit = settings.folder_bundle_max_mib * 1024**2
+    if prepared:
+        return settings.prepared_package_max_mib * 1024**2, settings.prepared_package_timeout_seconds
+    return settings.folder_bundle_max_mib * 1024**2, settings.folder_bundle_timeout_seconds
+
+
+def _check_free_space(cache_dir: Path, estimated_bytes: int, *, prepared: bool = False) -> None:
+    limit, _ = _delivery_budget(prepared)
     if estimated_bytes > limit:
         raise DeliveryError("Delivery exceeds the configured size limit", 413)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -337,7 +349,115 @@ def _blocked_plan(
     )
 
 
+def _plan_group_members(
+    db: Session, item: CatalogItem, asset: Asset | None, library: Library, group: CatalogGroup,
+    user: User, policy_rev: str, selected: list[str] | None, *, prepared: bool, verify_contents: bool,
+) -> DeliveryPlan:
+    if db.scalar(select(Library.id).where(Library.id == library.id, library_access(Library.id, user.id, Operation.DOWNLOAD))) is None:
+        raise DeliveryError("Item not available", 404)
+    if asset and visible_asset(db, asset.id, user.id, Operation.DOWNLOAD) is None:
+        raise DeliveryError("Item not available", 404)
+    if not selected:
+        return _blocked_plan(item_id=item.id, asset_id=item.asset_id, library_id=library.id, library_root=library.root_path,
+                             scope="approved_subset", version_id=None, policy_rev=policy_rev, required_op=Operation.DOWNLOAD,
+                             reason="Select the files for this group.", status=422)
+    if len(selected) > 256 or len(set(selected)) != len(selected):
+        raise DeliveryError("Select up to 256 distinct files.", 422)
+    groups = select(literal(item.id).label("id")).cte(recursive=True)
+    groups = groups.union(select(CatalogProductChild.child_item_id).where(
+        CatalogProductChild.parent_item_id == groups.c.id, CatalogProductChild.state == "active",
+    ))
+    from app.services.catalog_access import asset_access
+
+    rows = {
+        occurrence.id: (member, occurrence, physical)
+        for member, occurrence, physical in db.execute(
+            select(CatalogMembership, CatalogOccurrence, Asset).join(CatalogOccurrence,
+                CatalogOccurrence.id == CatalogMembership.occurrence_id)
+            .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+            .where(CatalogMembership.parent_item_id.in_(select(groups.c.id)), CatalogMembership.state == "active",
+                   CatalogOccurrence.id.in_(selected), CatalogOccurrence.member_key == "", CatalogOccurrence.state == "available",
+                   Asset.library_id == library.id, Asset.availability_status == "available",
+                   occurrence_access(CatalogOccurrence, Operation.DOWNLOAD), asset_access(user.id, Operation.DOWNLOAD),
+                   occurrence_access(CatalogOccurrence, Operation.SEARCH), asset_access(user.id))
+            .order_by(CatalogMembership.parent_item_id, CatalogMembership.role)
+        )
+    }
+    if len(rows) != len(selected):
+        raise DeliveryError("A selected member is unavailable.", 404)
+    try:
+        reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
+        files = []
+        names = set()
+        for key in selected:
+            member, occurrence, physical = rows[key]
+            path = reader.resolve_path(physical.relative_path)
+            revision = regular_file_revision(path)
+            relative = PurePosixPath(physical.relative_path)
+            boundary = PurePosixPath((json.loads(item.technical_json or "{}").get("boundary_path") or group.boundary_key))
+            name = relative.relative_to(boundary).as_posix() if relative.is_relative_to(boundary) else relative.name
+            normalized = portable_member_name(name)
+            if normalized in names:
+                raise DeliveryError("Selected files would have conflicting archive names.", 409)
+            names.add(normalized)
+            files.append((member, occurrence, physical, revision, name))
+    except DeliveryError:
+        raise
+    except (CatalogSchemaError, PathSecurityError, BundleError, OSError) as exc:
+        raise DeliveryError("A selected source is unreadable or unsafe.", 409) from exc
+    limit, timeout = _delivery_budget(prepared)
+    size = sum(revision[2] for _, _, _, revision, _ in files)
+    if size + len(files) * 2304 > limit:
+        raise DeliveryError("Selected files exceed the delivery size limit.", 413)
+    deadline = time.monotonic() + timeout
+    entries = [
+        DeliveryPlanEntry(index, occurrence.id, physical.relative_path, name, member.role,
+                          revision[2], ":".join(map(str, revision)), stat_revision=revision,
+                          content_digest=_directory_input_digest(reader, physical.relative_path, revision, deadline)
+                          if verify_contents else None)
+        for index, (member, occurrence, physical, revision, name) in enumerate(files)
+    ]
+    return DeliveryPlan(
+        item_id=item.id, asset_id=item.asset_id, library_id=library.id, library_root=library.root_path,
+        scope="approved_subset", version_id=None, selection_revision=_selection_digest(
+            item.id, "approved_subset", None, policy_rev, entries,
+        ), policy_revision=policy_rev, required_operation=Operation.DOWNLOAD,
+        output_type="zip", output_filename=f"{PurePosixPath(group.boundary_key).name or 'group'}-selected.zip",
+        member_count=len(entries), source_bytes_total=size, entries=tuple(entries),
+    )
+
+
 def plan_item_delivery(
+    db: Session, item_id: str, user: User, *, prepared: bool = False, verify_contents: bool = True, **selection,
+) -> DeliveryPlan:
+    plan = _plan_item_delivery(db, item_id, user, prepared=prepared, verify_contents=verify_contents, **selection)
+    if not prepared or not verify_contents or not plan.eligible or plan.output_type != "zip":
+        return plan
+    pending = [entry for entry in plan.entries if entry.content_digest is None]
+    if not pending:
+        return plan
+    limit, timeout = _delivery_budget(True)
+    if plan.source_bytes_total + plan.member_count * 2304 > limit:
+        raise DeliveryError("The file set exceeds the prepared package limit.", 413)
+    library = db.get(Library, plan.library_id)
+    deadline = time.monotonic() + timeout
+    checked = {}
+    try:
+        reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
+        for entry in pending:
+            if entry.source_relative_path not in checked:
+                checked[entry.source_relative_path] = _directory_input_digest(
+                    reader, entry.source_relative_path, entry.stat_revision, deadline,
+                )
+    except (OSError, PathSecurityError, CatalogSchemaError) as exc:
+        raise DeliveryError("A selected source cannot be verified.", 409) from exc
+    entries = tuple(replace(entry, content_digest=checked[entry.source_relative_path])
+                    if entry.content_digest is None else entry for entry in plan.entries)
+    revision = hashlib.sha256(json.dumps([plan.selection_revision, [entry.content_digest for entry in entries]]).encode())
+    return replace(plan, entries=entries, selection_revision=revision.hexdigest())
+
+
+def _plan_item_delivery(
     db: Session,
     item_id: str,
     user: User,
@@ -348,6 +468,8 @@ def plan_item_delivery(
     occurrence_id: str | None = None,
     token_scopes: frozenset[str] | None = None,
     token_id: str | None = None,
+    prepared: bool = False,
+    verify_contents: bool = True,
 ) -> DeliveryPlan:
     """Side-effect-free delivery planner enforcing principal, token, library, occurrence, and boundary rules."""
     item, asset, root_occ = resolve_catalog_item(db, item_id)
@@ -361,7 +483,11 @@ def plan_item_delivery(
     group = db.get(CatalogGroup, item.id)
     if occurrence_id is not None and (root_occ is None or occurrence_id != root_occ.id):
         raise DeliveryError("The selected occurrence does not identify this delivery target", 422)
-    if selected_member_ids and scope not in (None, "zip_members"):
+    group_selection = group is not None and (
+        (asset is None and group.group_kind in CREATIVE_GROUP_KINDS and scope in (None, "approved_subset"))
+        or (group.group_kind == "product_pack" and scope == "approved_subset" and bool(selected_member_ids))
+    )
+    if selected_member_ids and not group_selection and scope not in (None, "zip_members"):
         raise DeliveryError("Selected members require ZIP member export scope", 422)
     if version_id and (selected_member_ids or scope in ("virtual_sequence", "approved_subset", "zip_members")):
         raise DeliveryError("This scope does not accept a version", 422)
@@ -369,7 +495,9 @@ def plan_item_delivery(
     # Determine effective scope if caller omitted it
     effective_scope = scope
     if effective_scope is None:
-        if selected_member_ids:
+        if group_selection:
+            effective_scope = "approved_subset"
+        elif selected_member_ids:
             effective_scope = "zip_members"
         elif group is not None and group.group_kind == "sequence" and asset is None:
             effective_scope = "virtual_sequence"
@@ -391,6 +519,10 @@ def plan_item_delivery(
     required_op = Operation.EXPORT if effective_scope == "zip_members" else Operation.DOWNLOAD
     if token_scopes is not None and required_op.value not in token_scopes:
         raise DeliveryError(f"Token lacks required '{required_op.value}' scope", 403)
+
+    if group_selection and effective_scope == "approved_subset":
+        return _plan_group_members(db, item, asset, library, group, user, policy_rev, selected_member_ids,
+                                   prepared=prepared, verify_contents=verify_contents)
 
     # ---- Scope 1: Virtual Image Sequence (exact ordered frames -> verified ZIP) ----
     if effective_scope == "virtual_sequence":
@@ -432,7 +564,7 @@ def plan_item_delivery(
                 status=422,
             )
         try:
-            reader = library_reader(library.id, library.root_path)
+            reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
         except (PathSecurityError, CatalogSchemaError) as exc:
             raise DeliveryError("Library storage scope is invalid", 403) from exc
 
@@ -646,7 +778,7 @@ def plan_item_delivery(
                 release_label=version.label if version else None,
             )
         try:
-            reader = library_reader(library.id, library.root_path)
+            reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
         except (PathSecurityError, CatalogSchemaError) as exc:
             raise DeliveryError("Library storage scope is invalid", 403) from exc
 
@@ -727,7 +859,7 @@ def plan_item_delivery(
     if scope == "unreal_version" and (version is None or not version.ue_version):
         raise DeliveryError("This selection is not a recognized Unreal release", 422)
     try:
-        reader = library_reader(library.id, library.root_path)
+        reader = library_reader(library.id, library.root_path, policy=library.discovery_config_json)
         source_path = reader.resolve_path(rel_path)
         info = source_path.lstat()
     except (PathSecurityError, CatalogSchemaError) as exc:
@@ -746,7 +878,10 @@ def plan_item_delivery(
         if scope not in (None, "directory_release", "unreal_version"):
             raise DeliveryError("This scope cannot deliver a directory", 422)
         try:
-            dir_entries = _collect_verified_directory_entries(source_path, rel_path)
+            dir_entries = _collect_verified_directory_entries(
+                source_path, rel_path, max_files=get_settings().prepared_package_max_files if prepared else 20_000,
+                reject_links=prepared,
+            )
         except OSError as exc:
             return _blocked_plan(
                 item_id=item.id, asset_id=asset.id, library_id=library.id, library_root=library.root_path,
@@ -780,10 +915,10 @@ def plan_item_delivery(
             ))
             if product is None or product.inventory_state != "complete" or observed != {row[0] for row in dir_entries}:
                 raise DeliveryError("The directory differs from the verified product inventory. Rescan or select individual files.", 409)
-        settings = get_settings()
-        if sum(rev[2] for _, _, rev in dir_entries) + len(dir_entries) * 2304 > settings.folder_bundle_max_mib * 1024**2:
+        limit, timeout = _delivery_budget(prepared)
+        if sum(rev[2] for _, _, rev in dir_entries) + len(dir_entries) * 2304 > limit:
             raise DeliveryError("Directory exceeds the delivery size limit", 413)
-        deadline = time.monotonic() + settings.folder_bundle_timeout_seconds
+        deadline = time.monotonic() + timeout
         entries = [
             DeliveryPlanEntry(
                 ordinal=idx,
@@ -794,7 +929,7 @@ def plan_item_delivery(
                 size_bytes=frev[2],
                 source_revision=f"{frev[0]}:{frev[1]}:{frev[2]}:{frev[3]}",
                 stat_revision=frev,
-                content_digest=_directory_input_digest(reader, full_rel, frev, deadline),
+                content_digest=_directory_input_digest(reader, full_rel, frev, deadline) if verify_contents else None,
             )
             for idx, (full_rel, out_name, frev) in enumerate(dir_entries)
         ]
@@ -883,6 +1018,8 @@ def execute_delivery_plan(
     token_id: str | None = None,
     ip_address: str | None = None,
     cancelled: Callable[[], bool] = lambda: False,
+    prepared_output: Path | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> ExecutedDelivery:
     """Validate, stage, hash, re-verify, and record an authoritative delivery snapshot."""
     plan = plan_item_delivery(
@@ -895,7 +1032,11 @@ def execute_delivery_plan(
         occurrence_id=occurrence_id,
         token_scopes=token_scopes,
         token_id=token_id,
+        prepared=prepared_output is not None,
     )
+    prepared = prepared_output is not None
+    if prepared and plan.output_type != "zip":
+        raise DeliveryError("Only file sets can be prepared as packages", 422)
     if not plan.eligible:
         raise DeliveryError(plan.blocker_reason or "Delivery is blocked", plan.blocker_status)
     if require_selection_revision and plan.output_type == "zip" and not expected_selection_revision:
@@ -927,6 +1068,8 @@ def execute_delivery_plan(
     )
     db.add(manifest)
     db.flush()
+    if prepared:
+        db.commit()
 
     settings = get_settings()
     content_type = mimetypes.guess_type(plan.output_filename)[0] or (
@@ -978,19 +1121,21 @@ def execute_delivery_plan(
         )
 
     # Staged ZIP execution (directory_release, virtual_sequence, multipart_set, approved_subset, zip_members)
-    cache_dir = settings.archive_cache_dir
+    cache_dir = prepared_output.parent if prepared_output else settings.archive_cache_dir
     if cache_dir.resolve() != settings.data_path.resolve() / cache_dir.name:
         raise DeliveryError("Delivery scratch storage is unavailable", 503)
     estimated = plan.source_bytes_total + len(plan.entries) * 2304
-    _check_free_space(cache_dir, estimated)
+    _check_free_space(cache_dir, estimated, prepared=prepared)
 
-    reader = library_reader(plan.library_id, plan.library_root)
-    deadline = time.monotonic() + settings.folder_bundle_timeout_seconds
+    reader = library_reader(plan.library_id, plan.library_root, policy=db.get(Library, plan.library_id).discovery_config_json)
+    limit, timeout = _delivery_budget(prepared)
+    deadline = time.monotonic() + timeout
     output: BinaryIO | None = None
     digests: dict[int, str] = {}
+    copied = 0
 
     try:
-        output = tempfile.TemporaryFile(mode="w+b", dir=cache_dir)
+        output = prepared_output.open("x+b") if prepared_output else tempfile.TemporaryFile(mode="w+b", dir=cache_dir)
         if plan.scope == "zip_members":
             # Extract selected ZIP members safely into a fresh verified ZIP
             zpath = reader.resolve_path(plan.entries[0].source_relative_path)
@@ -1004,6 +1149,9 @@ def execute_delivery_plan(
                     src_file, output, plan.asset_id,
                     frozenset(entry.zip_member_id for entry in plan.entries if entry.zip_member_id),
                     cancelled,
+                    max_bytes=limit if prepared else None,
+                    timeout_seconds=timeout if prepared else None,
+                    progress=progress,
                 )
                 if expected_zrev and file_revision(os.fstat(src_file.fileno())) != expected_zrev:
                     raise DeliveryError("Source ZIP archive changed during export", 409)
@@ -1022,7 +1170,10 @@ def execute_delivery_plan(
                     src_path = reader.resolve_path(entry.source_relative_path)
                     expected = entry.stat_revision or regular_file_revision(src_path)
                     hasher = hashlib.sha256()
-                    with open(src_path, "rb", opener=readonly_source_opener) as src_f, archive.open(entry.output_name, "w") as dst_e:
+                    with (
+                        open(src_path, "rb", opener=readonly_source_opener) as src_f,
+                        archive.open(entry.output_name, "w", force_zip64=expected[2] >= ZIP64_LIMIT) as dst_e,
+                    ):
                         if file_revision(os.fstat(src_f.fileno())) != expected:
                             raise DeliveryError("A required delivery input changed during staging", 409)
                         remaining = expected[2]
@@ -1036,6 +1187,9 @@ def execute_delivery_plan(
                                 raise DeliveryError("A required delivery input truncated during staging", 409)
                             hasher.update(chunk)
                             dst_e.write(chunk)
+                            copied += len(chunk)
+                            if progress:
+                                progress(copied, plan.source_bytes_total)
                             remaining -= len(chunk)
                         if src_f.read(1):
                             raise DeliveryError("A required delivery input grew during staging", 409)
@@ -1053,14 +1207,17 @@ def execute_delivery_plan(
                     raise DeliveryError("A required delivery input changed before publication", 409)
             if plan.boundary_directory is not None:
                 bdir = reader.resolve_path(plan.boundary_directory)
-                after_entries = _collect_verified_directory_entries(bdir, plan.boundary_directory)
+                after_entries = _collect_verified_directory_entries(
+                    bdir, plan.boundary_directory, max_files=settings.prepared_package_max_files if prepared else 20_000,
+                    reject_links=prepared,
+                )
                 before_sig = [(e.output_name, e.stat_revision) for e in plan.entries]
                 after_sig = [(out_name, rev) for _, out_name, rev in after_entries]
                 if after_sig != before_sig:
                     raise DeliveryError("Directory contents changed during staging; refresh and retry", 409)
 
         output_size = output.tell()
-        if output_size > settings.folder_bundle_max_mib * 1024**2:
+        if output_size > limit:
             raise DeliveryError("Staged archive exceeds configured size limit", 413)
 
         # Re-check live authorization & policy revision before publishing!
@@ -1074,6 +1231,7 @@ def execute_delivery_plan(
             occurrence_id=occurrence_id,
             token_scopes=token_scopes,
             token_id=token_id,
+            prepared=prepared,
         )
         if not rechecked.eligible or rechecked.selection_revision != plan.selection_revision or rechecked.policy_revision != plan.policy_revision:
             raise DeliveryError("Permissions or selection changed during staging", 409)
@@ -1098,22 +1256,23 @@ def execute_delivery_plan(
         manifest.manifest_digest = manifest_hasher.hexdigest()
         manifest.status = "completed"
         manifest.completed_at = _iso_now()
-        db.add(DownloadHistory(
-            asset_id=plan.asset_id,
-            item_id=plan.item_id,
-            manifest_id=manifest_id,
-            version_id=plan.version_id,
-            user_id=user.id,
-            filename=plan.output_filename,
-            bytes_sent=output_size,
-            delivery_mode="zip_staged",
-            completion_status="completed",
-            ip_address=ip_address,
-        ))
-        if plan.asset_id:
-            asset_row = db.get(Asset, plan.asset_id)
-            if asset_row is not None:
-                asset_row.download_count = (asset_row.download_count or 0) + 1
+        if not prepared:
+            db.add(DownloadHistory(
+                asset_id=plan.asset_id,
+                item_id=plan.item_id,
+                manifest_id=manifest_id,
+                version_id=plan.version_id,
+                user_id=user.id,
+                filename=plan.output_filename,
+                bytes_sent=output_size,
+                delivery_mode="zip_staged",
+                completion_status="completed",
+                ip_address=ip_address,
+            ))
+            if plan.asset_id:
+                asset_row = db.get(Asset, plan.asset_id)
+                if asset_row is not None:
+                    asset_row.download_count = (asset_row.download_count or 0) + 1
         db.commit()
 
         output.seek(0)

@@ -2,6 +2,7 @@ import React from 'react';
 import { Check, Copy, Film, FolderMinus, Heart, Pause, Play, Volume2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { formatBytes, formatFormatLabel, STREAMABLE_AUDIO_FORMATS } from '../api';
+import { assetPagePath } from '../assetLinks';
 import { AssetSummary } from '../types';
 
 interface Props {
@@ -38,7 +39,7 @@ export const AssetCard: React.FC<Props> = ({
   return (
     <article className={`asset-card ${selected ? 'selected' : ''}`}>
       <div className={`asset-thumb thumb-bg-${backdrop} ${isVector ? 'is-vector' : ''}`}>
-        <Link to={`/assets/${asset.id}`} style={{ width: '100%', height: '100%', display: 'block' }}>
+        <Link to={assetPagePath(asset)} style={{ width: '100%', height: '100%', display: 'block' }}>
           {asset.primary_preview_url ? (
             <img src={asset.primary_preview_url} alt={asset.title} loading="lazy" />
           ) : (
@@ -70,7 +71,7 @@ export const AssetCard: React.FC<Props> = ({
           )}
         </Link>
 
-        {isStreamableAudio && onToggleAudio && (
+        {isStreamableAudio && asset.audio_preview_url && onToggleAudio && (
           <button
             type="button"
             className={`audio-play-btn ${isPlayingAudio ? 'playing' : ''}`}
@@ -185,7 +186,7 @@ export const AssetCard: React.FC<Props> = ({
       </div>
 
       <div className="asset-body">
-        <Link to={`/assets/${asset.id}`} className="asset-title" title={asset.title}>
+        <Link to={assetPagePath(asset)} className="asset-title" title={asset.title}>
           {asset.title}
         </Link>
 

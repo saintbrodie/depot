@@ -11,6 +11,10 @@ Depot maintains **one shared codebase** across four supported targets:
 
 ## Platform Support Matrix (Honest Verification Status)
 
+Storage reviews compare resolved roots and host-detected mapped-drive aliases. A typed UNC value alone cannot establish that two paths refer to the same folder. For container mounts with separate paths to shared contents, check the mount configuration and supply explicit relative exclusions. Saved exclusions survive a disconnected child.
+
+For Creative Library rehearsals, start with generated sources and local disposable application state. Verify a backup restore before upgrading. Use the pinned code with its matching pre-upgrade catalog if you roll back. Both the current code and mounted source configuration matter for the final target-host check. [Creative Library release evidence](RELEASE_EVIDENCE.md#c11--local-retrieval-agent-parity-and-deployment)
+
 | Target | Status | Notes |
 | --- | --- | --- |
 | **Native Windows** (x64, Python 3.12, Node 20/22) | **Verified locally & in CI** | Verified locally on Windows 11 and in GitHub Actions run [`51857620956`](https://github.com/saintbrodie/depot/actions/runs/51857620956) (`windows-latest`: **164 passed, 0 failed, 0 skipped** in `9m 11s`). |
@@ -69,7 +73,7 @@ See [WINDOWS_DEPLOYMENT.md](WINDOWS_DEPLOYMENT.md) for full Windows setup, LAN f
 
 - **Local host SSD/NVMe for `/data`:** SQLite WAL (`depot.db`), WebP thumbnails, derivative proxies, ZIP export caches, and logs MUST live on the Docker host's local filesystem or a local named volume (`depot-data`). **Never place SQLite databases on SMB/NFS shares.**
 - **Read-only asset mounts (`:ro`):** Mount every source asset library strictly read-only. Multiple independent libraries can be mounted under separate paths (e.g. `/assets/primary:ro`, `/assets/secondary:ro`).
-- **No GPU required inside Depot:** Keep the Depot container lean and CPU-only. Point Depot at remote Ollama or LM Studio workstations on your LAN via `DEPOT_APPROVED_INFERENCE_HOSTS` and **Admin → AI & Hosts**.
+- The Depot container can run on a CPU. Connect to a remote Ollama or LM Studio workstation under **Admin → AI & Models**. Use `DEPOT_APPROVED_INFERENCE_HOSTS` for approved hostnames.
 
 ### Production Quick Start
 
@@ -213,7 +217,7 @@ Depot automatically detects Homebrew tools in `/opt/homebrew/bin` (`ffmpeg`, `ff
 
 1. Run **Ollama** (`brew install ollama && ollama serve`) or **LM Studio** on your Mac Studio / MacBook Pro, bound to the LAN interface (e.g. `OLLAMA_HOST=0.0.0.0:11434`). Restrict access to your LAN via the macOS firewall or VPN.
 2. On the Linux Docker (or Windows) Depot server, add the Mac's LAN IP or hostname to `DEPOT_APPROVED_INFERENCE_HOSTS` if using a hostname (RFC1918 LAN IPs like `192.168.x.x` and `10.x.x.x` are permitted by default).
-3. In Depot **Admin → AI & Hosts**, add the host with its own capabilities (e.g. `text_embed`, `vision`), model names, concurrency limit (`max_active_jobs`), and processing schedule window.
+3. In **Admin → AI & Models**, add the server and assign the models you want it to run. **Processing Settings** contains the schedule and parallel job limit. See [Local AI setup and model roles](ADMIN_GUIDE.md#local-ai-servers).
 4. You can run a **macOS Ollama** host for embeddings and a **Windows LM Studio** host for vision simultaneously. If either workstation sleeps or goes offline, Depot keyword browsing, search, hybrid fallback, and ordinary downloads continue normally.
 
 ---
@@ -243,3 +247,5 @@ Depot automatically detects Homebrew tools in `/opt/homebrew/bin` (`ffmpeg`, `ff
   docker compose -f docker/docker-compose.yml up -d
   ```
 - **Rollback** — stop the container and restore `pre_upgrade.db` into a new empty local data directory. Keep the current database and its sidecars together. Set Compose to the restored data directory and the matching pinned image, then start the container and verify the restored catalog.
+
+Folder selection introduced schema `0015_library_scope`. Multi-location views advance the catalog to `0016_library_sets`. A stopped-service offline upgrade is required for older catalogs. The startup fence rejects unsupported revisions, including on a downgrade. Keep every physical source mount read-only. Real SMB, container and second-OS validation are independent deployment checks.

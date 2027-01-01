@@ -15,6 +15,15 @@ class CatalogBase(DeclarativeBase):
     """Keep newer tables outside revision 0001's live Base.metadata.create_all."""
 
 
+class AssetRoute(CatalogBase):
+    """Reserve addresses even after deletion so old links never name a different asset."""
+
+    __tablename__ = "asset_routes"
+
+    slug: Mapped[str] = mapped_column(String(255), primary_key=True)
+    asset_id: Mapped[str] = mapped_column(String(36), unique=True)
+
+
 class CatalogItem(CatalogBase):
     __tablename__ = "catalog_items"
 

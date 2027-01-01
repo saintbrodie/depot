@@ -6,7 +6,8 @@ import hashlib
 import hmac
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import timezone
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -17,12 +18,15 @@ from app.config import get_settings
 from app.models.asset import Asset
 from app.models.job import BackgroundJob
 from app.models.library import Library
+from app.models.user import ApiToken, User
 from app.services.automatic_discovery import AutomaticOptions
-from app.services.catalog_access import asset_access, library_access
+from app.services.catalog_access import Operation, asset_access, library_access, permission_revision, refresh_scope_projection, token_operations
 from app.services.handler_contracts import DiscoveryRequest
 from app.services.handlers import observe_library
+from app.services.library_scope import topology
 
 _CONFIRMATION_TTL = 900
+POLICY_REVIEW_JOB = "review_discovery_policy"
 
 
 class DiscoveryPolicyError(ValueError):
@@ -37,11 +41,14 @@ class PolicyReview:
     inventory_revision: str
     config: dict[str, Any]
     report: dict[str, Any]
+    ownership: tuple
 
 
 def normalized_discovery_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
     from app.core.path_guard import normalize_relative_path
 
+    if "scope_version" in config and len(json.dumps(config, ensure_ascii=False).encode()) > 256 * 1024:
+        raise ValueError("Folder rules exceed the 256 KiB limit.")
     if "case_sensitive" in config and config["case_sensitive"] is not None and not isinstance(config["case_sensitive"], bool):
         raise ValueError("The case_sensitive option must be true, false, or omitted.")
     extra: dict[str, Any] = {}
@@ -58,13 +65,15 @@ def normalized_discovery_config(kind: str, config: dict[str, Any]) -> dict[str, 
                 raise ValueError("mount_sentinel must be a non-empty relative path up to 256 characters.")
             extra["mount_sentinel"] = norm
     if kind != "automatic":
+        if any(k in config for k in ("scope_version", "selection_mode", "include_paths")):
+            raise ValueError("Folder selection requires All Assets discovery.")
         return {**config, **extra} if extra else config
     options = AutomaticOptions.from_config(config)
     return {
         **config, "exclude_paths": list(options.exclude_paths), "allow_software": options.allow_software,
         "exclude_runtime_dirs": options.exclude_runtime_dirs, "exclude_dir_names": list(options.exclude_dir_names),
         "discovery_hint": options.hint, "subtree_hints": dict(options.subtree_hints),
-        **extra,
+        **extra, **(options.scope.config() if options.scope else {}),
     }
 
 
@@ -98,15 +107,24 @@ def _library_state(db: Session, library: Library, user_id: str) -> tuple[list, s
     return rows, hashlib.sha256(_json(state)).hexdigest()
 
 
-def review_policy(db: Session, library: Library, user_id: str, config: dict[str, Any]) -> PolicyReview:
+def review_policy(db: Session, library: Library, user_id: str, config: dict[str, Any], *,
+                  ownership: tuple = (), request: DiscoveryRequest | None = None) -> PolicyReview:
     rows, state_revision = _library_state(db, library, user_id)
     hypothetical = Library(id=library.id, library_type="automatic", root_path=library.root_path)
-    observation = observe_library(hypothetical, DiscoveryRequest(), options={**config, "compute_dir_sizes": False})
+    inspection = replace(request or DiscoveryRequest(), collect_inventory_totals=config.get("scope_version") == 2)
+    observation = observe_library(hypothetical, inspection, options={**config, "compute_dir_sizes": False})
     observed = {item.relative_path: item for item in observation.assets}
     retained = {row.relative_path for row in rows}
     added = sorted(observed.keys() - retained)
     unmatched = sorted(retained - observed.keys())
     options = AutomaticOptions.from_config(config)
+    hidden = {p for p in retained if options.scope and (
+        options.scope.decision(p) != "eligible" or options.scope.contains_exclusion(p)
+    )}
+    unmatched = sorted(set(unmatched) - hidden)
+    uncertain = [p for p in unmatched if not observation.coverage.covers(p)]
+    if options.scope:
+        unmatched = sorted(set(unmatched) - set(uncertain))
     existing_available = {row.relative_path for row in rows if row.availability_status == "available"}
     conflicts = set()
     for path in added:
@@ -119,9 +137,13 @@ def review_policy(db: Session, library: Library, user_id: str, config: dict[str,
             parent.as_posix() in observed for parent in PurePosixPath(path).parents
         ):
             conflicts.add(path)
-    revision = hashlib.sha256(_json(sorted(
+    revision = hashlib.sha256(_json([observation.file_metadata_revision, sorted(
         (path, item.kind, item.package_format, item.content_fingerprint) for path, item in observed.items()
-    ))).hexdigest()
+    )])).hexdigest()
+    old_options = AutomaticOptions.from_config(json.loads(library.discovery_config_json or "{}")) if library.library_type == "automatic" else None
+    restored = {p for p in retained & observed.keys() if old_options and (
+        old_options.excludes(p) or old_options.has_excluded_descendant(p)
+    )}
     report = {
         "library_id": library.id,
         "current_mode": library.library_type,
@@ -130,6 +152,13 @@ def review_policy(db: Session, library: Library, user_id: str, config: dict[str,
         "matched_count": len(retained & observed.keys()),
         "new_count": len(added),
         "existing_without_match": len(unmatched),
+        "hidden_count": len(hidden), "hidden_samples": sorted(hidden)[:25],
+        "restored_count": len(restored), "retained_count": len(retained & observed.keys()) - len(restored),
+        "uncertain_count": len(uncertain),
+        "raw_files": observation.raw_files, "observed_bytes": observation.raw_bytes,
+        "packs": sum(g.group_kind == "product_pack" for g in observation.groups),
+        "observed_versions": sum(len(a.versions) for a in observed.values()),
+        "unknown_formats": sum(a.kind == "unknown" for a in observed.values()),
         "new_samples": added[:25],
         "existing_without_match_samples": unmatched[:25],
         "boundary_conflicts": len(conflicts),
@@ -139,13 +168,52 @@ def review_policy(db: Session, library: Library, user_id: str, config: dict[str,
     }
     for key in ("gaps", "exclusions"):
         report["coverage"][key] = sorted(report["coverage"][key], key=lambda entry: entry["relative_path"])
-    return PolicyReview(state_revision, revision, config, report)
+    return PolicyReview(state_revision, revision, config, report, ownership)
+
+
+def review_job_revision(db: Session, library_id: str, actor: str, ownership: tuple) -> str:
+    rights = permission_revision(db, actor, library_id, frozenset({Operation.SEARCH, Operation.ADMIN}))
+    return hashlib.sha256(_json([ownership, rights])).hexdigest()
+
+
+def run_policy_review(db: Session, job: BackgroundJob, payload: dict, cancelled, progress) -> dict:
+    actor, library_id = job.created_by, job.library_id
+    token_id = payload["token_id"]
+
+    def authorize():
+        user = db.get(User, actor)
+        if not user or not user.is_active or user.role != "admin":
+            raise DiscoveryPolicyError("Review no longer available.")
+        if token_id:
+            token = db.get(ApiToken, token_id)
+            if (not token or token.user_id != actor or not token.is_active
+                    or not {Operation.SEARCH, Operation.ADMIN} <= token_operations(token.scopes_json)
+                    or (token.expires_at and token.expires_at.replace(tzinfo=timezone.utc).timestamp() <= time.time())):
+                raise DiscoveryPolicyError("Review no longer available.")
+        state = topology(db, actor)
+        if review_job_revision(db, library_id, actor, state) != payload["revision"]:
+            raise DiscoveryPolicyError("Connections or permissions changed. Review the policy again.")
+        return state
+
+    state = authorize()
+    library = db.get(Library, library_id)
+    def report_status(stats):
+        progress(stats["entries_scanned"], 0, f"Reviewed {stats['dirs_scanned']} folders")
+
+    review = review_policy(db, library, actor, payload["config"], ownership=state,
+                           request=DiscoveryRequest(cancelled=cancelled, on_progress=report_status))
+    db.rollback()
+    if cancelled():
+        return {"status": "cancelled"}
+    authorize()
+    return {**review.report, "obsolete_managed_exclusions": payload["obsolete"],
+            "confirmation": issue_confirmation(review, f"{actor}:{token_id or 'session'}")}
 
 
 def _signature(review: PolicyReview, principal: str, timestamp: int) -> str:
     return hmac.digest(get_settings().secret_key.encode(), _json([
         "automatic-discovery-policy-v1", principal, timestamp, review.state_revision,
-        review.inventory_revision, review.config, review.report["coverage"],
+        review.inventory_revision, review.config, review.report["coverage"], review.ownership,
     ]), "sha256").hex()
 
 
@@ -173,8 +241,15 @@ def apply_policy(
     library_id = library.id
     db.rollback()
     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    if review.ownership and topology(db, user_id) != review.ownership:
+        raise DiscoveryPolicyError("Connections changed. Preview the policy again.")
     current = db.get(Library, library_id)
     if current is None or _library_state(db, current, user_id)[1] != review.state_revision:
         raise DiscoveryPolicyError("The connection changed. Preview the policy again.")
+    db.connection().exec_driver_sql(
+        "INSERT INTO library_scope_history (library_id, actor_id, library_type, config_json) VALUES (?, ?, ?, ?)",
+        (current.id, user_id, current.library_type, current.discovery_config_json),
+    )
     current.library_type = "automatic"
     current.discovery_config_json = _json(review.config).decode()
+    refresh_scope_projection(db, current)

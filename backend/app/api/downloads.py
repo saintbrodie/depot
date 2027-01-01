@@ -13,7 +13,7 @@ from threading import BoundedSemaphore
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from anyio import CancelScope
 from pydantic import BaseModel, Field
@@ -188,6 +188,13 @@ async def download_asset(
     user: User = Depends(require_download),
     db: Session = Depends(get_db),
 ):
+    return await deliver_asset(db, request, asset_id, user, version_id)
+
+
+async def deliver_asset(
+    db: Session, request: Request, asset_id: str, user: User, version_id: str | None = None,
+    *, inline_type: str | None = None,
+):
     asset = require_asset(db, asset_id, user, Operation.DOWNLOAD)
     library = db.get(Library, asset.library_id)
     if library is None:
@@ -208,14 +215,18 @@ async def download_asset(
         raise HTTPException(status_code=blocked_status, detail=blocked_reason or "Download unavailable")
 
     rel_path = version.relative_path if version else asset.relative_path
+    if inline_type and (rel_path != asset.relative_path or asset.availability_status != "available"):
+        raise HTTPException(status_code=404, detail="Media unavailable")
     try:
-        source_path = library_reader(library.id, library.root_path).resolve_path(rel_path)
+        source_path = library_reader(library.id, library.root_path, policy=library.discovery_config_json).resolve_path(rel_path)
         source_mode = source_path.lstat().st_mode
     except (PathSecurityError, CatalogSchemaError) as exc:
         raise HTTPException(status_code=403, detail="Source path is outside the read-only library scope") from exc
     except OSError as exc:
         raise HTTPException(status_code=503, detail="Source asset is currently offline or missing on storage") from exc
 
+    if inline_type and not stat.S_ISREG(source_mode):
+        raise HTTPException(status_code=404, detail="Media unavailable")
     delivery_mode = "direct"
     staged_handle = None
     if stat.S_ISDIR(source_mode):
@@ -249,10 +260,16 @@ async def download_asset(
         download_name = source_path.name
         file_size = frev[2]
         file_etag = f'"{frev[0]}-{frev[1]}-{frev[2]}-{frev[3]}"'
+        if inline_type:
+            if (file_size != asset.total_size_bytes or asset.source_mtime is None
+                    or abs(asset.source_mtime - frev[3] / 1_000_000_000) > 0.000001):
+                raise HTTPException(status_code=409, detail="Media changed. Rescan the library.")
+            if request.headers.get("if-none-match") == file_etag:
+                return Response(status_code=304, headers={"ETag": file_etag, "Cache-Control": "private, no-store"})
     else:
         raise HTTPException(status_code=403, detail="Source is not a regular file or directory")
 
-    content_type = mimetypes.guess_type(download_name)[0] or "application/octet-stream"
+    content_type = inline_type or mimetypes.guess_type(download_name)[0] or "application/octet-stream"
 
     # HTTP Range + If-Range support for resumable direct downloads on verified revision
     range_header = request.headers.get("range")
@@ -262,7 +279,8 @@ async def download_asset(
     status_code = 200
     headers = {
         "Accept-Ranges": "bytes",
-        "Content-Disposition": attachment_header(download_name),
+        "Content-Disposition": "inline" if inline_type else attachment_header(download_name),
+        "X-Content-Type-Options": "nosniff",
         "X-Depot-Delivery-Mode": delivery_mode,
     }
     if staged_handle is None:
@@ -297,10 +315,10 @@ async def download_asset(
     headers["Content-Length"] = str(sent_length)
     headers["Cache-Control"] = "private, no-store"
 
-    if start == 0:
+    if start == 0 or inline_type:
         log_audit(
             db,
-            "asset_download",
+            "media_stream" if inline_type else "asset_download",
             "asset",
             asset.id,
             user=user,

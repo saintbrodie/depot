@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -59,26 +58,28 @@ def _permit_fixture_analysis(db, library_id):
     db.commit()
 
 
-def test_f5_search_permission_never_authorizes_automatic_inference(app_client, tmp_path):
+def test_library_analysis_includes_default_assets_and_respects_source_restrictions(app_client, tmp_path):
     client, factory, _ = app_client
     _login(client)
     root = tmp_path / "Explicit analysis"
     root.mkdir()
-    for name in ("Approved.png", "SearchOnly.png", "Unreviewed.png"):
+    for name in ("Approved.png", "SearchOnly.png", "Inherited.png", "OptedOut.png", "Restricted.png"):
         Image.new("RGB", (16, 16), "steelblue").save(root / name)
     library_id = _create_lib(client, root, allow_inference=False)
     with factory() as db:
         scan_library(db, library_id, compute_dir_sizes=False)
         by_name = dict(db.execute(select(Asset.original_name, Asset.id).where(Asset.library_id == library_id)).all())
-        denied = db.get(CatalogOccurrence, by_name["SearchOnly.png"])
-        denied.license_status = "restricted"
-        denied.allowed_operations_json = '["search"]'
+        db.get(CatalogOccurrence, by_name["Restricted.png"]).license_status = "restricted"
+        db.get(CatalogOccurrence, by_name["SearchOnly.png"]).allowed_operations_json = '["search"]'
         db.commit()
 
     approved = f"/api/ai/assets/{by_name['Approved.png']}/analysis-permission"
-    denied = f"/api/ai/assets/{by_name['SearchOnly.png']}/analysis-permission"
-    assert client.put(denied, json={"allow": True}).status_code == 409
+    restricted = f"/api/ai/assets/{by_name['Restricted.png']}/analysis-permission"
+    opted_out = f"/api/ai/assets/{by_name['OptedOut.png']}/analysis-permission"
+    assert client.put(restricted, json={"allow": True}).status_code == 409
     assert client.put(approved, json={"allow": True}).status_code == 200
+    assert client.put(opted_out, json={"allow": False}).json() == {"allow": False}
+    assert client.get(f"/api/assets/{by_name['OptedOut.png']}").json()["download_url"]
     sent = []
 
     def record(request):
@@ -91,21 +92,16 @@ def test_f5_search_permission_never_authorizes_automatic_inference(app_client, t
         assert enqueue_inference_for_library(db, library_id, host_id=host["id"])["enqueued"] == 0
     assert sent == []
     route = f"/api/ai/libraries/{library_id}/policy"
-    assert client.patch(route, json={"processing_mode": "automatic"}).status_code == 200
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        with factory() as db:
-            job = db.scalar(select(InferenceJob).where(
-                InferenceJob.asset_id == by_name["Approved.png"], InferenceJob.status == "completed",
-            ))
-            if job is not None:
-                assert list(db.scalars(select(InferenceJob.asset_id))) == [by_name["Approved.png"]]
-                break
-        time.sleep(0.1)
-    assert sent == ["Approved.png"]
+    assert client.patch(route, json={"processing_mode": "manual"}).status_code == 200
+    with factory() as db:
+        assert enqueue_inference_for_library(db, library_id, host_id=host["id"])["enqueued"] == 2
+        assert set(db.scalars(select(InferenceJob.asset_id))) == {by_name["Approved.png"], by_name["Inherited.png"]}
+
     assert client.put(approved, json={"allow": False}).status_code == 200
     with factory() as db:
-        assert enqueue_inference_for_library(db, library_id, host_id=host["id"])["enqueued"] == 0
+        results = dispatch_host_jobs(db, host["id"], manual=True)
+        assert results["completed"] == 1 and results["cancelled"] == 1
+    assert sent == ["Inherited.png"]
 
 
 def _make_mock_transport(handler):
@@ -216,6 +212,13 @@ def test_m71_independent_hosts_windows_capacity_pause_and_destination_policy(app
         res_b2 = dispatch_host_jobs(db, host_b["id"], now=night)
         assert res_b2["completed"] == 1
 
+    assert client.patch(f"/api/ai/hosts/{host_b['id']}", json={"models": {"vision": "vis-v2"}}).status_code == 200
+    with factory() as db:
+        rescoped = dispatch_host_jobs(db, host_b["id"], now=night)
+        assert rescoped["dispatched"] == 0 and rescoped["cancelled"] == 1
+        assert enqueue_inference_for_library(db, lib_id, host_id=host_b["id"])["enqueued"] == 3
+        assert dispatch_host_jobs(db, host_b["id"], now=night)["completed"] == 1
+
 
 def test_m72_incremental_embeddings_title_edit_revisions_outage_and_keyword_fallback(app_client, tmp_path):
     client, factory, _ = app_client
@@ -317,9 +320,7 @@ def test_m73_rrf_ranking_hybrid_image_query_similarity_and_access_isolation(app_
     lib_b = _create_lib(client, root_b)
     with factory() as db:
         scan_library(db, lib_a, compute_dir_sizes=False)
-        _permit_fixture_analysis(db, lib_a)
         scan_library(db, lib_b, compute_dir_sizes=False)
-        _permit_fixture_analysis(db, lib_b)
         red_a = db.scalar(select(Asset.id).where(Asset.original_name == "RedBrick.png"))
         blue_a = db.scalar(select(Asset.id).where(Asset.original_name == "BlueTile.png"))
         secret_b = db.scalar(select(Asset.id).where(Asset.original_name == "SecretRed.png"))
@@ -332,10 +333,14 @@ def test_m73_rrf_ranking_hybrid_image_query_similarity_and_access_isolation(app_
         client, name="Vec Host", enabled_operations=["text_embed", "image_embed"],
         models={"text_embed": "emb", "image_embed": "vis-emb"}, max_active_jobs=10,
     )
+    sent = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        if "images" in body and body["images"]:
+        sent.append(body)
+        if body["model"] == "vis-emb":
+            assert set(body) == {"model", "input"}
+            assert body["input"]["image"]
             return httpx.Response(200, json={"embeddings": [[1.0, 0.0]]})
         text = str(body.get("input", ""))
         vec = [1.0, 0.0] if "red" in text.lower() else [0.0, 1.0]
@@ -362,6 +367,22 @@ def test_m73_rrf_ranking_hybrid_image_query_similarity_and_access_isolation(app_
     assert hyb["search_mode_actual"] == "hybrid"
     assert [i["id"] for i in hyb["items"]][0] == red_a
     assert all(i["id"] != secret_b for i in hyb["items"])
+    broad_params = {"q": "red", "library_id": lib_a}
+    broad_keyword = client.get("/api/assets", params={**broad_params, "mode": "keyword"}).json()
+    assert broad_keyword["items"][0]["id"] == red_a
+    assert len(hyb["items"]) > len(broad_keyword["items"])
+    before = len(sent)
+    context = client.post("/api/search/context", json={"query": "red", "library_id": lib_a}).json()
+    assert context["search_mode_requested"] == context["search_mode_actual"] == "keyword"
+    assert context["candidates"][0]["id"] == red_a
+    for mode in ("keyword", "hybrid", "semantic"):
+        precise = client.get("/api/assets", params={"q": "RedBrick.png", "mode": mode,
+                                                    "library_id": lib_a}).json()
+        assert precise["items"][0]["id"] == red_a and precise["search_mode_actual"] == "keyword"
+    for query in ("stock from C:\\Private\\secret", "window token: sensitive", "/mnt/private/scene"):
+        guarded = client.get("/api/assets", params={"q": query, "mode": "hybrid", "library_id": lib_a}).json()
+        assert guarded["fallback_reason"] == "query_contains_local_or_sensitive_text"
+    assert len(sent) == before
 
     sim = client.get(f"/api/assets/{red_a}/similar", params={"modality": "image"}).json()
     assert all(i["id"] != secret_b for i in sim["items"])
@@ -373,6 +394,28 @@ def test_m73_rrf_ranking_hybrid_image_query_similarity_and_access_isolation(app_
     ).json()
     assert all(i["id"] != secret_b for i in img_q["items"])
     assert any(i["id"] == red_a for i in img_q["items"])
+    assert all("asset" not in item for item in img_q["items"])
+
+    image_results = client.post(
+        "/api/search/image",
+        data={"library_id": lib_a, "include_assets": "true"},
+        files={"file": ("query.png", buf.getvalue(), "image/png")},
+    )
+    assert image_results.status_code == 200
+    matches = image_results.json()["items"]
+    assert {item["id"] for item in matches} == {red_a, blue_a}
+    assert [item["asset"]["id"] for item in matches] == [item["id"] for item in matches]
+    assert all(item["asset"]["primary_preview_url"].startswith("/api/media/thumbnails/") for item in matches)
+    hidden_library = client.post(
+        "/api/search/image",
+        data={"library_id": lib_b},
+        files={"file": ("query.png", buf.getvalue(), "image/png")},
+    ).json()
+    assert hidden_library == {"items": [], "unavailable_reason": "inference_disabled_for_library"}
+    too_large = client.post(
+        "/api/search/image", files={"file": ("large.png", bytes(12 * 1024 * 1024 + 1), "image/png")},
+    )
+    assert too_large.status_code == 413
     with factory() as db:
         stale = db.scalar(select(CatalogVector).where(
             CatalogVector.asset_id == red_a, CatalogVector.modality == "text", CatalogVector.is_active.is_(True),
@@ -388,6 +431,11 @@ def test_m73_rrf_ranking_hybrid_image_query_similarity_and_access_isolation(app_
     semantic = client.get("/api/assets", params={"q": "red", "mode": "semantic", "library_id": lib_a}).json()
     assert semantic["search_mode_actual"] == "semantic"
     assert [item["id"] for item in semantic["items"]] == [blue_a]
+    with factory() as db:
+        db.get(InferenceHost, host["id"]).paused = True
+        db.commit()
+    paused = client.get(f"/api/assets/{red_a}/similar", params={"modality": "image"}).json()
+    assert paused["items"] == [] and paused["unavailable_reason"] == "source_vector_unavailable"
 
 
 def test_m74_outbound_payload_privacy_photo_isolation_and_review_protection(app_client, tmp_path):
@@ -478,12 +526,18 @@ def test_m74_outbound_payload_privacy_photo_isolation_and_review_protection(app_
 def test_m75_ollama_and_lm_studio_adapters_redirect_block_and_unavailable_reporting(app_client):
     client, _, _ = app_client
     _login(client)
-    ollama = _create_host(client, name="Probe Ollama", provider="ollama", endpoint_url="http://127.0.0.1:11434")
+    ollama = _create_host(
+        client, name="Probe Ollama", provider="ollama", endpoint_url="http://127.0.0.1:11434",
+        timeout_seconds=90,
+    )
     lms = _create_host(client, name="Probe LMStudio", provider="lm_studio", endpoint_url="http://192.168.10.20:1234")
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/tags":
             return httpx.Response(200, json={"models": [{"name": "llava:latest", "digest": "abc123"}]})
+        if request.url.path == "/api/embed":
+            assert request.extensions["timeout"]["read"] == 90
+            raise httpx.ReadTimeout("cold model load", request=request)
         if request.url.path == "/v1/models":
             return httpx.Response(200, json={"data": [{"id": "qwen-vl"}]})
         return httpx.Response(404)
@@ -492,6 +546,7 @@ def test_m75_ollama_and_lm_studio_adapters_redirect_block_and_unavailable_report
     p1 = client.post(f"/api/ai/hosts/{ollama['id']}/probe").json()
     p2 = client.post(f"/api/ai/hosts/{lms['id']}/probe").json()
     assert p1["reachable"] is True and p1["models"][0]["name"] == "llava:latest"
+    assert p1["capabilities"]["text_embed"]["error"] == "Model server did not respond within 90 seconds"
     assert p2["reachable"] is True and p2["models"][0]["name"] == "qwen-vl"
 
     # Redirect must be blocked, never followed!
@@ -592,11 +647,15 @@ def test_m77_natural_language_similarity_and_exact_duplicate_hashing(app_client,
     assert client.get("/api/ai/duplicates").json()["total_groups"] == 0
 
 
-def test_phase5_automatic_refill_retry_backoff_stale_rejection_bad_output_and_revocation(app_client, tmp_path):
+def test_phase5_automatic_refill_retry_backoff_stale_rejection_bad_output_and_revocation(app_client, tmp_path, monkeypatch):
     """Phase 5 Gate: depth=3, slot=1, >3 items (6 items) proving refill, 30s/120s backoff,
     stale-source rejection, bad output recovery, capability probe, zero sends after disable, and zero lost approvals."""
     from app.services.inference import refill_automatic_queues, run_automatic_inference_tick
+    from app.services.jobs import job_worker
 
+    # This test drives the real dispatcher at explicit instants. The server's
+    # wall-clock tick must not claim the same fixture jobs between those instants.
+    monkeypatch.setattr(job_worker, "_run_inference_tick", lambda: None)
     client, factory, _ = app_client
     _login(client)
     root = tmp_path / "AutoPilotLib"

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { FolderPlus, Heart, Sparkles, Trash2 } from 'lucide-react';
+import { Edit3, FolderPlus, Heart, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
 import { AssetCard } from '../components/AssetCard';
@@ -7,7 +7,7 @@ import { ConfirmDialog, Modal } from '../components/Modal';
 import { AssetSummary, CollectionSummary, SmartCollection } from '../types';
 
 export const CollectionsPage: React.FC = () => {
-  const { isGuest, notify } = useAuth();
+  const { user, isGuest, canEditCollections, notify } = useAuth();
   const [collections, setCollections] = useState<CollectionSummary[]>([]);
   const [smartCollections, setSmartCollections] = useState<SmartCollection[]>([]);
   const [favorites, setFavorites] = useState<AssetSummary[]>([]);
@@ -20,6 +20,8 @@ export const CollectionsPage: React.FC = () => {
   const [deleteSmartTarget, setDeleteSmartTarget] = useState<SmartCollection | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [editTarget, setEditTarget] = useState<CollectionSummary | null>(null);
+  const [savingCollection, setSavingCollection] = useState(false);
   const [smartCreateOpen, setSmartCreateOpen] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -82,15 +84,7 @@ export const CollectionsPage: React.FC = () => {
       return;
     }
     setActiveSmartMeta(null);
-    api<{
-      id: string;
-      name: string;
-      scope: any;
-      description: string;
-      project_code: string | null;
-      color: string;
-      items: AssetSummary[];
-    }>(`/api/collections/${activeId}`)
+    api<CollectionSummary & { items: AssetSummary[] }>(`/api/collections/${activeId}`)
       .then((res) => {
         setActiveMeta(res);
         setActiveAssets(res.items);
@@ -100,22 +94,37 @@ export const CollectionsPage: React.FC = () => {
       });
   }, [activeId, activeIsSmart, favorites, notify]);
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const openCollectionForm = (collection?: CollectionSummary) => {
+    setEditTarget(collection ?? null);
+    setName(collection?.name ?? '');
+    setDescription(collection?.description ?? '');
+    setScope(collection?.scope ?? 'team');
+    setProjectCode(collection?.project_code ?? '');
+    setCreateOpen(true);
+  };
+
+  const handleSaveCollection = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSavingCollection(true);
     try {
-      const created = await api<CollectionSummary>('/api/collections', {
-        method: 'POST',
-        body: JSON.stringify({ name, description, scope, project_code: projectCode || null }),
+      const info = { name, description, project_code: scope === 'project' ? projectCode || null : null };
+      const saved = await api<CollectionSummary>(editTarget ? `/api/collections/${editTarget.id}` : '/api/collections', {
+        method: editTarget ? 'PATCH' : 'POST',
+        body: JSON.stringify(editTarget ? info : { ...info, scope }),
       });
       setCreateOpen(false);
-      setName('');
-      setDescription('');
-      setProjectCode('');
+      if (editTarget) {
+        setActiveMeta((current) => current?.id === saved.id ? { ...current, ...saved } : current);
+      } else {
+        setActiveIsSmart(false);
+        setActiveId(saved.id);
+      }
       await loadAll();
-      setActiveId(created.id);
-      notify('Collection created', 'success');
+      notify(editTarget ? 'Collection updated' : 'Collection created', 'success');
     } catch (err: any) {
-      notify(err.message || 'Failed to create collection', 'error');
+      notify(err.message || 'Failed to save collection', 'error');
+    } finally {
+      setSavingCollection(false);
     }
   };
 
@@ -222,21 +231,30 @@ export const CollectionsPage: React.FC = () => {
     }
   };
 
+  const canManageActive = Boolean(activeMeta && user && (
+    user.role === 'admin' || activeMeta.owner_id === user.id
+  ));
+  const canEditActive = Boolean(activeMeta && canEditCollections && (
+    isGuest ? activeMeta.scope !== 'personal' : canManageActive
+  ));
+
   return (
     <div className="page-container">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Collections &amp; Favorites</h1>
+          <h1 className="page-title">{isGuest ? 'Collections' : 'Collections & Favorites'}</h1>
           <p className="page-subtitle">
             Organize assets virtually without moving or duplicating files on storage.
           </p>
         </div>
-        {!isGuest && (
+        {canEditCollections && (
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button type="button" className="btn" onClick={() => setSmartCreateOpen(true)}>
-              <Sparkles size={15} /> New Smart Collection
-            </button>
-            <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            {!isGuest && (
+              <button type="button" className="btn" onClick={() => setSmartCreateOpen(true)}>
+                <Sparkles size={15} /> New Smart Collection
+              </button>
+            )}
+            <button type="button" className="btn btn-primary" onClick={() => openCollectionForm()}>
               <FolderPlus size={15} /> New Collection
             </button>
           </div>
@@ -322,10 +340,19 @@ export const CollectionsPage: React.FC = () => {
                 </p>
               )}
             </div>
-            {!isGuest && activeMeta && (
-              <button type="button" className="btn btn-sm btn-danger" onClick={() => setDeleteTarget(activeMeta)}>
-                <Trash2 size={13} /> Delete
-              </button>
+            {activeMeta && (canEditActive || (!isGuest && canManageActive)) && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {canEditActive && (
+                  <button type="button" className="btn btn-sm" onClick={() => openCollectionForm(activeMeta)}>
+                    <Edit3 size={13} /> Edit Collection
+                  </button>
+                )}
+                {!isGuest && canManageActive && (
+                  <button type="button" className="btn btn-sm btn-danger" onClick={() => setDeleteTarget(activeMeta)}>
+                    <Trash2 size={13} /> Delete
+                  </button>
+                )}
+              </div>
             )}
             {!isGuest && activeSmartMeta && (
               <button type="button" className="btn btn-sm btn-danger" onClick={() => setDeleteSmartTarget(activeSmartMeta)}>
@@ -336,7 +363,7 @@ export const CollectionsPage: React.FC = () => {
 
           {activeAssets.length === 0 ? (
             <div className="panel empty-state">
-              {isGuest
+              {isGuest && !canEditCollections
                 ? 'No shared team collections have been curated yet. Sign in to create or edit collections.'
                 : 'No assets here yet. Add assets from the Library or any Asset Detail view.'}
             </div>
@@ -349,7 +376,8 @@ export const CollectionsPage: React.FC = () => {
                   showSelect={false}
                   onToggleFavorite={isGuest ? undefined : () => toggleFavorite(a)}
                   onCopyPath={copyPath}
-                  onRemoveFromCollection={!isGuest && activeMeta ? () => removeFromCollection(a) : undefined}
+                  onRemoveFromCollection={canEditCollections && activeMeta && (!isGuest || activeMeta.scope !== 'personal')
+                    ? () => removeFromCollection(a) : undefined}
                 />
               ))}
             </div>
@@ -360,31 +388,36 @@ export const CollectionsPage: React.FC = () => {
       <Modal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        title="Create Collection"
+        title={editTarget ? 'Edit Collection' : 'Create Collection'}
         footer={
           <>
             <button type="button" className="btn" onClick={() => setCreateOpen(false)}>Cancel</button>
-            <button type="submit" form="create-collection-form" className="btn btn-primary">Create</button>
+            <button type="submit" form="collection-form" className="btn btn-primary" disabled={savingCollection}>
+              {editTarget ? 'Save Changes' : 'Create'}
+            </button>
           </>
         }
       >
-        <form id="create-collection-form" onSubmit={handleCreate} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <form id="collection-form" onSubmit={handleSaveCollection} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="field">
             <label htmlFor="col-name">Name</label>
-            <input id="col-name" className="input" placeholder="e.g. Desert Environments" value={name} onChange={(e) => setName(e.target.value)} required />
+            <input id="col-name" className="input" placeholder="e.g. Desert Environments" value={name}
+              onChange={(e) => setName(e.target.value)} minLength={2} maxLength={140} required />
           </div>
-          <div className="field">
-            <label htmlFor="col-scope">Scope</label>
-            <select id="col-scope" className="select" value={scope} onChange={(e) => setScope(e.target.value as any)}>
-              <option value="team">Shared Team Collection</option>
-              <option value="project">Project-Specific Collection</option>
-              <option value="personal">Personal Collection</option>
-            </select>
-          </div>
+          {!editTarget && (
+            <div className="field">
+              <label htmlFor="col-scope">Scope</label>
+              <select id="col-scope" className="select" value={scope} onChange={(e) => setScope(e.target.value as CollectionSummary['scope'])}>
+                <option value="team">Shared Team Collection</option>
+                <option value="project">Project-Specific Collection</option>
+                {!isGuest && <option value="personal">Personal Collection</option>}
+              </select>
+            </div>
+          )}
           {scope === 'project' && (
             <div className="field">
               <label htmlFor="col-code">Project Code (optional)</label>
-              <input id="col-code" className="input" placeholder="e.g. PROJ-2026" value={projectCode} onChange={(e) => setProjectCode(e.target.value)} />
+              <input id="col-code" className="input" placeholder="e.g. PROJ-2026" maxLength={64} value={projectCode} onChange={(e) => setProjectCode(e.target.value)} />
             </div>
           )}
           <div className="field">

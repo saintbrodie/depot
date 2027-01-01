@@ -209,8 +209,18 @@ def _build_candidate(
         )
     )[:6]
 
-    title = _clean_text(asset.title, 140)
-    summary = _clean_text(asset.description, 220)
+    title, summary = asset.title, asset.description
+    if json.loads(asset.technical_metadata_json or "{}").get("source_review_revision"):
+        from app.services.catalog import resolve_product_field
+
+        item_id = item.id if item else asset.id
+        overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
+        if "title" not in overrides:
+            title, _ = resolve_product_field(db, item_id, "title", fallback=title)
+        if "description" not in overrides:
+            summary, _ = resolve_product_field(db, item_id, "description", fallback=summary)
+    title = _clean_text(title, 140)
+    summary = _clean_text(summary, 220)
     if summary.casefold() == title.casefold():
         summary = ""
 
@@ -343,6 +353,7 @@ def build_agent_context(
     query: str | None = None,
     task: str | None = None,
     library_id: str | None = None,
+    library_set_id: str | None = None,
     category: str | None = None,
     kind: str | None = None,
     application: str | None = None,
@@ -350,7 +361,7 @@ def build_agent_context(
     folder: str | None = None,
     tags: list[str] | None = None,
     availability: str | None = None,
-    mode: str = "hybrid",
+    mode: str = "keyword",
     include_unreviewed: bool = False,
     result_mode: str = "combined",
     limit: int = DEFAULT_LIMIT,
@@ -366,12 +377,18 @@ def build_agent_context(
     raw_query = _clean_text(query, 300) if query else ""
     raw_task = _clean_text(task, 300) if task else ""
     effective_q = raw_query or raw_task or None
-    requested_mode = mode if mode in ("keyword", "semantic", "hybrid") else "hybrid"
+    requested_mode = mode if mode in ("keyword", "semantic", "hybrid") else "keyword"
     requested_result_mode = result_mode if result_mode in ("combined", "packs", "files") else "combined"
     clean_tags = [t.strip() for t in (tags or []) if t and t.strip()]
 
     from app.services.search import get_catalog_generation
 
+    from app.services.library_sets import member_scope
+
+    members = member_scope(db, library_set_id, user.id, library_id)
+    rights = permission_revision(db, user.id, library_id, allowed_ops, members)
+    if members is not None:
+        rights = json.dumps([rights, library_set_id, members])
     current_gen = get_catalog_generation(db)
     sig = _cursor_sig(
         viewer_id=user.id,
@@ -387,7 +404,7 @@ def build_agent_context(
         mode=requested_mode,
         include_unreviewed=include_unreviewed,
         result_mode=requested_result_mode,
-        rights=permission_revision(db, user.id, library_id, allowed_ops),
+        rights=rights,
     )
 
     offset, anchor = decode_cursor(cursor, expected_gen=current_gen, expected_sig=sig)
@@ -395,6 +412,7 @@ def build_agent_context(
         db,
         q=effective_q,
         library_id=library_id or None,
+        library_set_id=library_set_id,
         category_slug=category or None,
         tag_slugs=clean_tags or None,
         package_format=package_format or None,
@@ -471,9 +489,9 @@ def build_agent_context(
                 cand["matching_members"] = meta["matching_members"]
         raw_candidates.append(cand)
 
-    if result.get("sequence_ids"):
+    if result.get("virtual_ids"):
         prefix = base_url.rstrip("/")
-        for item_id in result["sequence_ids"]:
+        for item_id in result["virtual_ids"]:
             detail = build_product_detail(
                 db, item_id, user, show_previews=Operation.PREVIEW in allowed_ops, show_download=False,
             )
@@ -494,9 +512,9 @@ def build_agent_context(
                 "format": detail["format"],
                 "category": "uncategorized",
                 "result_kind": "pack",
-                "product_kind": "image_sequence",
+                "product_kind": "image_sequence" if detail["kind"] == "image_sequence" else detail["product_kind"],
                 "availability_status": detail["availability_status"],
-                "evidence": {"source": "catalog_metadata", "verified": False, "label": "Catalog sequence"},
+                "evidence": {"source": "catalog_metadata", "verified": False, "label": "Catalog group"},
                 "allowed_operations": operations,
                 "actions": actions,
             })

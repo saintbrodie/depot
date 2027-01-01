@@ -1,3 +1,4 @@
+import { LibraryScopeEditor, allFolders, FolderSelection } from '../components/LibraryScopeEditor';
 import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
@@ -7,11 +8,9 @@ import {
   Check,
   Cpu,
   FolderOpen,
-  Globe,
   HardDrive,
   Layers,
   Loader2,
-  Lock,
   Plus,
   RefreshCw,
   Server,
@@ -20,8 +19,10 @@ import {
   Wifi,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { AccessMode, accessModes, getAccessMode } from '../accessModes';
 import { api } from '../api';
 import { useAuth } from '../AuthContext';
+import { AccessModePicker } from '../components/AccessModePicker';
 import {
   AI_PROVIDER_PRESETS,
   AiHostRecord,
@@ -29,6 +30,7 @@ import {
   AiProviderKey,
   formatAiProvider,
 } from '../components/AiHostsPanel';
+import { AiModelAssignments, AiModelFields, getConfiguredAiModels } from '../components/AiModelFields';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 
 interface AddedLib {
@@ -83,8 +85,9 @@ export const SetupWizardPage: React.FC = () => {
   const {
     authRequired: initialAuthReq,
     noLoginRole: initialNoLoginRole,
+    allowGuestCollectionEditing: initialGuestEditing,
     markSetupComplete,
-    refreshAuthConfig,
+    refreshUser,
     notify,
   } = useAuth();
   const navigate = useNavigate();
@@ -92,8 +95,8 @@ export const SetupWizardPage: React.FC = () => {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
 
   // Step 1 — Access, LAN & optional password change
-  const [requireLogin, setRequireLogin] = useState(initialAuthReq);
-  const [openRole, setOpenRole] = useState<'user' | 'admin'>(initialNoLoginRole);
+  const initialAccessMode = getAccessMode(initialAuthReq, initialNoLoginRole, initialGuestEditing);
+  const [accessMode, setAccessMode] = useState<AccessMode | null>(initialAccessMode);
   const [initialNetwork, setInitialNetwork] = useState<NetworkState | null>(null);
   const [exposeToLan, setExposeToLan] = useState(false);
   const [portInput, setPortInput] = useState('8000');
@@ -107,6 +110,17 @@ export const SetupWizardPage: React.FC = () => {
   const [libName, setLibName] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
   const [libType, setLibType] = useState('automatic');
+  const [folderSelections, setFolderSelections] = useState<Record<string, FolderSelection>>({});
+  const folderSelection = folderSelections[folderPath] ?? allFolders();
+  const [connectionReview, setConnectionReview] = useState<{
+    candidate: string; confirmation: string | null; managed: string[]; includes: string[]; excludes: string[];
+  } | null>(null);
+  const candidate = JSON.stringify({
+    name: libName.trim() || folderBasename(folderPath.trim()) || 'My Library',
+    library_type: libType, root_path: folderPath.trim(), access_mode: 'read_only', enabled: true,
+    discovery_config: libType === 'automatic' ? { scope_version: 2, ...folderSelection, exclude_runtime_dirs: true } : {},
+  });
+  const activeReview = connectionReview?.candidate === candidate ? connectionReview : null;
   const [browseOpen, setBrowseOpen] = useState(false);
   const [pathStatus, setPathStatus] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
   const [pathMessage, setPathMessage] = useState('');
@@ -123,8 +137,9 @@ export const SetupWizardPage: React.FC = () => {
   const [aiProbeResult, setAiProbeResult] = useState<AiProbeResponse | null>(null);
   const [aiProbeError, setAiProbeError] = useState('');
   const [aiModels, setAiModels] = useState<string[]>([]);
-  const [aiEmbedModel, setAiEmbedModel] = useState('');
-  const [aiVisionModel, setAiVisionModel] = useState('');
+  const [aiModelAssignments, setAiModelAssignments] = useState<AiModelAssignments>({});
+  const configuredAiModels = getConfiguredAiModels(aiModelAssignments);
+  const enabledAiOperations = Object.keys(configuredAiModels);
   const [aiSaveBusy, setAiSaveBusy] = useState(false);
 
   // Step 4 — Finish (external provider metadata lookup defaults off pending authorization)
@@ -199,20 +214,21 @@ export const SetupWizardPage: React.FC = () => {
       setStepError('Choose a folder first.');
       return;
     }
-    const finalName = libName.trim() || folderBasename(folderPath.trim()) || 'My Library';
     setAddBusy(true);
     try {
+      if (!activeReview?.confirmation) {
+        const review = await api<{ confirmation: string | null; conflicts: { message: string }[];
+          effective_discovery_config: {include_paths?: string[]; exclude_paths?: string[]};
+          managed_exclusions: { relative_path: string }[] }>('/api/libraries/plan', { method: 'POST', body: candidate });
+        setConnectionReview({ candidate, confirmation: review.confirmation, managed: review.managed_exclusions.map(m => m.relative_path),
+          includes: review.effective_discovery_config.include_paths ?? [], excludes: review.effective_discovery_config.exclude_paths ?? [] });
+        if (review.conflicts.length) setStepError(review.conflicts.map(c => c.message).join(' '));
+        return;
+      }
       const created = await api<AddedLib>('/api/libraries', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: finalName,
-          library_type: libType,
-          root_path: folderPath.trim(),
-          access_mode: 'read_only',
-          enabled: true,
-          discovery_config: libType === 'automatic' ? { exclude_runtime_dirs: true } : undefined,
-        }),
+        method: 'POST', body: JSON.stringify({ ...JSON.parse(candidate), confirmation: activeReview.confirmation }),
       });
+      setConnectionReview(null);
       setAddedLibs((prev) => [...prev, created]);
       setFolderPath('');
       setLibName('');
@@ -221,6 +237,7 @@ export const SetupWizardPage: React.FC = () => {
       setPathMessage('');
       notify(`Added "${created.name}"`, 'success');
     } catch (err: any) {
+      setConnectionReview(null);
       setStepError(err.message || 'Could not add library');
     } finally {
       setAddBusy(false);
@@ -256,6 +273,7 @@ export const SetupWizardPage: React.FC = () => {
     setAiProbeBusy(true);
     setAiProbeError('');
     setAiProbeResult(null);
+    setAiModels([]);
     try {
       const res = await api<AiProbeResponse>('/api/ai/probe', {
         method: 'POST',
@@ -287,15 +305,9 @@ export const SetupWizardPage: React.FC = () => {
       setStepError('Enter a server URL.');
       return;
     }
-    const models: Record<string, string> = {};
-    const ops: string[] = [];
-    if (aiEmbedModel.trim()) {
-      models.text_embed = aiEmbedModel.trim();
-      ops.push('text_embed');
-    }
-    if (aiVisionModel.trim()) {
-      models.vision = aiVisionModel.trim();
-      ops.push('vision');
+    if (enabledAiOperations.length === 0) {
+      setStepError('Choose or enter at least one model.');
+      return;
     }
     setAiSaveBusy(true);
     try {
@@ -307,14 +319,13 @@ export const SetupWizardPage: React.FC = () => {
           endpoint_url: finalUrl,
           enabled: true,
           paused: false,
-          enabled_operations: ops,
-          models,
+          enabled_operations: enabledAiOperations,
+          models: configuredAiModels,
           schedule_mode: 'immediate',
         }),
       });
       setAiHosts((prev) => [...prev, created]);
-      setAiEmbedModel('');
-      setAiVisionModel('');
+      setAiModelAssignments({});
       setAiNameTouched(false);
       setAiProbeResult(null);
       setAiProbeError('');
@@ -365,8 +376,7 @@ export const SetupWizardPage: React.FC = () => {
     setFinishBusy(true);
     try {
       const payload: Record<string, unknown> = {
-        auth_required: requireLogin,
-        no_login_role: requireLogin ? 'user' : openRole,
+        ...(accessMode && accessModes[accessMode].settings),
         enrich_enabled: enrichEnabled,
         scan_library_ids: !skip && startScanOnFinish ? addedLibs.map((l) => l.id) : [],
       };
@@ -384,7 +394,6 @@ export const SetupWizardPage: React.FC = () => {
         body: JSON.stringify(payload),
       });
       markSetupComplete();
-      await refreshAuthConfig();
 
       // Apply LAN/port preferences if modified during onboarding
       let redirected = false;
@@ -438,6 +447,7 @@ export const SetupWizardPage: React.FC = () => {
       }
 
       if (!redirected) {
+        await refreshUser();
         if (res.queued_scans && res.queued_scans.length > 0) {
           window.dispatchEvent(new Event('depot:jobs-changed'));
           notify(
@@ -529,53 +539,12 @@ export const SetupWizardPage: React.FC = () => {
         {/* Step 1: Access, LAN & Password */}
         {step === 1 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-            <div style={{ fontSize: 13.5, fontWeight: 600 }}>How should people access Depot?</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
-              <button
-                type="button"
-                onClick={() => setRequireLogin(true)}
-                style={{
-                  textAlign: 'left',
-                  padding: 14,
-                  borderRadius: 'var(--radius-md)',
-                  border: `1px solid ${requireLogin ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  background: requireLogin ? 'var(--accent-soft)' : 'var(--bg-input)',
-                  color: 'var(--text-primary)',
-                  cursor: 'pointer',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, marginBottom: 4 }}>
-                  <Lock size={15} color="var(--accent)" /> Require Sign-In
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                  Best for teams and shared networks. Users sign in with an account.
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setRequireLogin(false);
-                  setOpenRole('user');
-                }}
-                style={{
-                  textAlign: 'left',
-                  padding: 14,
-                  borderRadius: 'var(--radius-md)',
-                  border: `1px solid ${!requireLogin ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  background: !requireLogin ? 'var(--accent-soft)' : 'var(--bg-input)',
-                  color: 'var(--text-primary)',
-                  cursor: 'pointer',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, marginBottom: 4 }}>
-                  <Globe size={15} color="var(--cyan)" /> Open Access (No Login)
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                  Browse instantly on your home or studio network. Admin stays password-protected.
-                </div>
-              </button>
-            </div>
+            {initialAccessMode === null && (
+              <p style={{ margin: 0, color: 'var(--accent)', fontSize: 13 }}>
+                Legacy Open Admin is active. Anyone who can reach Depot has administrator access. Select an access mode to replace it.
+              </p>
+            )}
+            <AccessModePicker value={accessMode} onChange={setAccessMode} />
 
             {/* LAN Sharing */}
             <div
@@ -774,8 +743,15 @@ export const SetupWizardPage: React.FC = () => {
                 </div>
               </div>
 
+              {folderPath && libType === 'automatic' && <LibraryScopeEditor root={folderPath.trim()} value={folderSelection}
+                managed={activeReview?.managed} onChange={value => setFolderSelections(old => ({ ...old, [folderPath]: value }))} />}
+              {activeReview?.managed.map(path => <p key={path}>{path} · Already managed · Skipped</p>)}
+              {activeReview?.confirmation && libType === 'automatic' && <div>
+                <p>Included folders: {activeReview.includes.join(', ') || 'All'}</p>
+                <p>Excluded paths: {activeReview.excludes.join(', ') || 'None'}</p>
+              </div>}
               <button type="submit" className="btn" disabled={addBusy || !folderPath.trim()} style={{ alignSelf: 'flex-start' }}>
-                {addBusy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />} Add Library
+                {addBusy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />} {activeReview?.confirmation ? 'Add Library' : 'Review library'}
               </button>
             </form>
 
@@ -841,7 +817,7 @@ export const SetupWizardPage: React.FC = () => {
         {step === 3 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-              Optionally connect <strong>Ollama</strong> or <strong>LM Studio</strong> on this computer or another machine on your LAN for smart descriptions and semantic search. Browsing and keyword search always work without AI.
+              You can connect <strong>Ollama</strong> or <strong>LM Studio</strong> on this computer or your local network. After setup, enable processing for the libraries you choose under <strong>Admin → AI &amp; Models</strong>. Browsing and keyword search work without AI.
             </div>
 
             <form onSubmit={handleAddAiHost} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -885,6 +861,7 @@ export const SetupWizardPage: React.FC = () => {
                       setAiUrl(e.target.value);
                       setAiProbeResult(null);
                       setAiProbeError('');
+                      setAiModels([]);
                     }}
                   />
                   <button
@@ -921,66 +898,14 @@ export const SetupWizardPage: React.FC = () => {
                 />
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 }}>
-                <div className="field">
-                  <label htmlFor="setup-ai-embed">Embedding Model (optional)</label>
-                  <input
-                    id="setup-ai-embed"
-                    list="setup-ai-models-list"
-                    className="input mono"
-                    placeholder="e.g. nomic-embed-text"
-                    value={aiEmbedModel}
-                    onChange={(e) => setAiEmbedModel(e.target.value)}
-                  />
-                  {aiModels.length > 0 && (
-                    <select
-                      className="select"
-                      aria-label="Pick discovered embedding model"
-                      style={{ marginTop: 6 }}
-                      value={aiModels.includes(aiEmbedModel) ? aiEmbedModel : ''}
-                      onChange={(e) => { if (e.target.value) setAiEmbedModel(e.target.value); }}
-                    >
-                      <option value="">Pick discovered model…</option>
-                      {aiModels.map((m) => (
-                        <option key={m} value={m}>{m}</option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-                <div className="field">
-                  <label htmlFor="setup-ai-vision">Vision Model (optional)</label>
-                  <input
-                    id="setup-ai-vision"
-                    list="setup-ai-models-list"
-                    className="input mono"
-                    placeholder="e.g. llama3.2-vision"
-                    value={aiVisionModel}
-                    onChange={(e) => setAiVisionModel(e.target.value)}
-                  />
-                  {aiModels.length > 0 && (
-                    <select
-                      className="select"
-                      aria-label="Pick discovered vision model"
-                      style={{ marginTop: 6 }}
-                      value={aiModels.includes(aiVisionModel) ? aiVisionModel : ''}
-                      onChange={(e) => { if (e.target.value) setAiVisionModel(e.target.value); }}
-                    >
-                      <option value="">Pick discovered model…</option>
-                      {aiModels.map((m) => (
-                        <option key={m} value={m}>{m}</option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-              </div>
+              <AiModelFields
+                idPrefix="setup-ai"
+                assignments={aiModelAssignments}
+                discoveredModels={aiModels}
+                onChange={setAiModelAssignments}
+              />
 
-              <datalist id="setup-ai-models-list">
-                {aiModels.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-
-              <button type="submit" className="btn" disabled={aiSaveBusy || !aiUrl.trim()} style={{ alignSelf: 'flex-start' }}>
+              <button type="submit" className="btn" disabled={aiSaveBusy || !aiUrl.trim() || enabledAiOperations.length === 0} style={{ alignSelf: 'flex-start' }}>
                 {aiSaveBusy ? <Loader2 size={14} className="spin" /> : <Plus size={14} />} Add AI Server
               </button>
             </form>
@@ -1058,7 +983,7 @@ export const SetupWizardPage: React.FC = () => {
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Access mode</span>
-                <strong>{requireLogin ? 'Require Sign-In' : 'Open Access (No Login)'}</strong>
+                <strong>{accessMode ? accessModes[accessMode].label : 'Legacy Open Admin'}</strong>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Local network (LAN)</span>

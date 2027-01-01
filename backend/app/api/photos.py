@@ -6,11 +6,13 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import (
-    get_client_ip, require_admin, require_non_guest, require_search, serialize_visible_assets, token_allows,
+    get_client_ip, require_admin, require_collection_editor, require_non_guest, require_search,
+    require_shared_collection_for_guest, serialize_visible_assets, token_allows,
 )
 from app.core.security import log_audit
 from app.database import get_db
@@ -216,36 +218,35 @@ def remove_photo_tag(
     return {"items": _group_tags(db, group_id)}
 
 
-def _photo_collection(db: Session, user: User, group_id: str, collection_id: str) -> CollectionAsset | None:
+def _require_photo_collection(db: Session, user: User, group_id: str, collection_id: str) -> None:
     _visible_group(db, group_id, user)
     collection = db.get(Collection, collection_id)
     if collection is None or (
         collection.scope == "personal" and collection.owner_id != user.id and user.role != "admin"
     ):
         raise HTTPException(status_code=404, detail="Collection not found")
-    return db.scalar(
-        select(CollectionAsset).where(CollectionAsset.item_id == group_id, CollectionAsset.collection_id == collection_id)
-    )
+    require_shared_collection_for_guest(user, collection.scope)
 
 
 @router.put("/{group_id}/collections/{collection_id}")
 def add_photo_to_collection(
-    group_id: str, collection_id: str, user: User = Depends(require_non_guest), db: Session = Depends(get_db),
+    group_id: str, collection_id: str, user: User = Depends(require_collection_editor), db: Session = Depends(get_db),
 ):
-    if _photo_collection(db, user, group_id, collection_id) is None:
-        db.add(CollectionAsset(
-            collection_id=collection_id, item_id=group_id, asset_id=None, added_by=user.id, provenance="photo_group",
-        ))
-        db.commit()
+    _require_photo_collection(db, user, group_id, collection_id)
+    db.execute(insert(CollectionAsset).values(
+        collection_id=collection_id, item_id=group_id, added_by=user.id, provenance="photo_group",
+    ).on_conflict_do_nothing(index_elements=[CollectionAsset.collection_id, CollectionAsset.item_id]))
+    db.commit()
     return {"status": "added"}
 
 
 @router.delete("/{group_id}/collections/{collection_id}")
 def remove_photo_from_collection(
-    group_id: str, collection_id: str, user: User = Depends(require_non_guest), db: Session = Depends(get_db),
+    group_id: str, collection_id: str, user: User = Depends(require_collection_editor), db: Session = Depends(get_db),
 ):
-    link = _photo_collection(db, user, group_id, collection_id)
-    if link is not None:
-        db.delete(link)
-        db.commit()
+    _require_photo_collection(db, user, group_id, collection_id)
+    db.execute(delete(CollectionAsset).where(
+        CollectionAsset.item_id == group_id, CollectionAsset.collection_id == collection_id,
+    ))
+    db.commit()
     return {"status": "removed"}

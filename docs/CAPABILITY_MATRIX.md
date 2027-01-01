@@ -7,6 +7,10 @@
 
 ## Three independent capability levels
 
+Audio audition and optional video proxies are capped at 30 seconds. A host without FFmpeg can render a waveform and a reduced-rate mono audition for supported PCM WAV inputs. The detail page shows when playback is unavailable.
+
+All Assets connections can reserve existing managed children through a signed Storage review. See the [administrator workflow](ADMIN_GUIDE.md#adding-a-new-library) and [Windows fixture results](RELEASE_EVIDENCE.md#creative-library-implementation-ledger--30-december-2026).
+
 | Level | Contract | Proof needed for each advertised operation |
 | --- | --- | --- |
 | L1 · Cataloging | Recognize sources and formats, assign stable identity, record type, compatibility, origin, availability and rights, expose authorized search and ordinary file access | Representative files index and rescan consistently, unsupported internals remain discoverable, access rules hold |
@@ -16,6 +20,21 @@
 L1 never promises a decoder. Track metadata and each preview separately within L2. L3 requires a tested format-specific implementation. A thumbnail, a listing of members or a full project download does not establish L3 support.
 
 **Ordinary delivery is cross-cutting.** Files, explicit folder members and supported archive entries use the M4 delivery service. They do not require a native project integration. ZIP member delivery is the initial required archive case. Preserve existing whole-archive, multipart and Unreal handling. Listing through 7-Zip alone proves no extraction capability.
+
+### C5 application format probes
+
+| Format | L1 evidence | Limits |
+| --- | --- | --- |
+| PDF-compatible Illustrator | Illustrator private-data references identify Illustrator artwork inside a PDF container. A PDF named as a PDF remains a document. An unmarked PDF named `.ai` carries a tentative Illustrator hint. | The probe reads up to 64 KiB and keeps container evidence alongside the logical format. [Illustrator PDF private tags](https://exiftool.org/TagNames/PDF.html#Illustrator) |
+| Premiere Pro | A complete plain or gzip-compressed XML sample must contain a Premiere project structure. Ordinary gzip remains an archive. | The probe caps input at 64 KiB, inflated XML at 2 MiB and 128 times the compressed size, and XML depth at 64 levels. It rejects document type declarations and records the reason when a named project exceeds a probe limit. [Premiere XML structure example](https://community.adobe.com/questions-729/which-premiere-pro-version-is-the-29-version-as-it-appears-in-notepad-1350242) |
+| GIF | Recognizes GIF87a and GIF89a. Reports animation and produces a still WebP poster. An opt-in motion proxy requires FFmpeg and ffprobe. | The input cap is 8 MiB and 120 frames. Posters use a 960 px longest side. A named kit demo can supply a cover and remains retrievable as its own file. |
+| ComfyUI | Recognizes graph and API workflow structure and lists inert node types and model names. | The local worker inspects inputs up to 2 MiB and 4,096 nodes. Valid generic JSON, invalid JSON and limits have separate states. |
+| OpenType and TrueType | Reads family, style and supported variation axes. Webfont kit pages and scripts carry a scaffolding role. | The 32 MiB specimen adapter requires the optional FreeType decoder. WOFF and WOFF2 have inventory evidence. |
+| DXF, Resolve grade, Photoshop action and Cube LUT | Reads bounded format signatures or header structure and retains tentative extension evidence for unproven inputs. | Inventory only. [Resolve grade documentation](https://documents.blackmagicdesign.com/UserManuals/DaVinci-Resolve-20-Colorist-Guide.pdf#page=275) · [Photoshop action format](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) |
+
+The probes catalog local evidence and require no editor or decoder installation. Ordinary original retrieval follows the existing source permissions.
+
+Open **Supported formats** from the account menu or visit `/help/formats`. It uses `GET /api/capabilities/formats` to display the registry's inventory, metadata, preview, member listing, original retrieval, component export and tool availability. Item permissions and source evidence still apply.
 
 ## Target matrix
 
@@ -60,6 +79,8 @@ These are planned capabilities, distinct from claiming a decoder or a supported 
 | Local retrieval evidence and visual/semantic matching | M7.6–M7.7: local model and modality verification, refresh, provenance, rights, no hidden repeated processing; distinguish exact duplicates from similarities |
 | Smart collections, folder browsing, health, bulk catalog actions | M8.5: authorization, owner visibility, current counts, no source writes |
 | Compact human/agent shared retrieval, progressive detail | M8.6: bounded context API and MCP, compatibility, budget and scope checks |
+| Offline source review | C9: versioned source evidence and candidate review, manual URL and field provenance, and explicit public browser-query disclosure |
+| Local retrieval and logical libraries | C11: keyword default, independent model-query consent, exact selected delivery review, and authorization-matched REST and HTTP MCP |
 | Retrieval quality and context-efficiency | M9.5: measured relevance, bytes/tokens, latency and model/cache work on a representative fixture; no fixed savings assumption |
 | Catalog scalability & runtime folder exclusions | M10.1–M10.4: indexed live SQL authorization (`0008_catalog_performance`), 1k/5k/10k+ warm benchmarks, configurable dev/runtime exclusions |
 | Cross-platform deployment (Windows, Linux Docker/Compose, Linux, macOS Apple Silicon) | M11.1–M11.6: multi-OS scripts, container stack, per-library case sensitivity, cross-OS relocation, remote LAN inference, multi-OS CI (Windows verified locally; live Docker daemon & physical Apple Silicon verified via CI/static checks) |
@@ -74,3 +95,5 @@ Track **delivery state** and **runtime availability** separately. Use a row per 
 - **Unsupported** means the current handler cannot perform the operation. Provide the reason and fallback without scheduling futile retries. A missing optional tool on one host means unavailable there, not universal lack of support.
 
 Report runtime states such as ready, tool missing, source offline, denied, unsupported, pending or failed independently of delivery evidence. Never present an unauthorized operation as selectable. A container can be cataloged while its internals remain inaccessible. Use explicit unavailable labels rather than fabricated attributes.
+
+Folder selection (I4–I7) and multi-location library views (I8–I9) have synthetic Windows coverage. Library sets preserve the physical connection's identity and intersect its live search permissions on every read. The [release evidence](RELEASE_EVIDENCE.md) records the scope widths, client viewports, migration rehearsal and remaining host checks.

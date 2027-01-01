@@ -24,15 +24,21 @@ from zipfile import BadZipFile, ZipFile
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
+from app.services.playback import PLAYBACK_SECONDS
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, normalize_relative_path
 from app.services.handler_contracts import ReadOnlyLibrary
+from app.services.creative_formats import classify_file
 
 MAX_PHOTO_PIXELS = 48_000_000
 MAX_GLTF_BYTES = 16 * 1024 * 1024
 MAX_GLTF_VERTS = 8_000
 MAX_GLTF_TRIS = 12_000
 MAX_FONT_BYTES = 32 * 1024 * 1024
+MAX_GIF_BYTES = 8 * 1024 * 1024
+MAX_GIF_FRAMES = 120
+MAX_GIF_PIXELS = 16_000_000
+GIF_RENDERER_REVISION = "pillow-gif-1"
 MAX_SVG_BYTES = 2 * 1024 * 1024
 MAX_PDF_BYTES = 16 * 1024 * 1024
 MAX_TEXT_BYTES = 1 * 1024 * 1024
@@ -384,9 +390,11 @@ def _inspect_video(
                     "-y",
                     "-protocol_whitelist", "file",
                     "-i", str(source),
+                    "-t", str(PLAYBACK_SECONDS),
                     "-map", "0:v:0",
                     "-map", "0:a:0?",
-                    "-vf", "scale='min(960,iw)':-2",
+                    "-vf", "scale='max(2,trunc(min(960,iw)/2)*2)':-2",
+                    "-c:a", "aac",
                     "-c:v", "libx264",
                     "-preset", "veryfast",
                     "-crf", "28",
@@ -424,17 +432,17 @@ def _inspect_video(
     return result
 
 
-def _wav_metadata_and_waveform(source: Path, scratch_dir: Path) -> tuple[dict[str, Any], bytes, Path]:
-    """Stdlib WAV fallback for uncompressed PCM metadata, waveform WebP, and stripped WAV copy."""
+def _wav_metadata_and_waveform(source: Path) -> tuple[dict[str, Any], bytes, bytes]:
+    """Render the waveform and a reduced-rate mono audition clip from bounded PCM."""
     with wave.open(str(source), "rb") as wf:
         channels = wf.getnchannels()
         sample_width = wf.getsampwidth()
         sample_rate = wf.getframerate()
         n_frames = wf.getnframes()
-        if channels <= 0 or sample_rate <= 0 or sample_width not in (1, 2):
+        if not 1 <= channels <= 8 or not 2 <= sample_rate <= 384000 or sample_width not in (1, 2):
             raise ValueError("Unsupported WAV PCM encoding")
         duration = round(n_frames / float(sample_rate), 3)
-        raw_frames = wf.readframes(min(n_frames, sample_rate * 120))
+        raw_frames = wf.readframes(min(n_frames, sample_rate * 120, 4 * 1024**2 // (channels * sample_width)))
     meta = {
         "duration_seconds": duration,
         "channels": channels,
@@ -472,25 +480,21 @@ def _wav_metadata_and_waveform(source: Path, scratch_dir: Path) -> tuple[dict[st
             draw.rectangle([x + 1, mid - bar_h, x + 4, mid + bar_h], fill=(56, 189, 248))
     waveform_bytes, _, _ = _encode_clean_webp(img, max_side=960)
 
-    fd, clean_path = tempfile.mkstemp(dir=scratch_dir, prefix="depot-audio-", suffix=".wav")
-    os.close(fd)
-    wav_path = Path(clean_path)
-    try:
-        with wave.open(str(source), "rb") as src, wave.open(str(wav_path), "wb") as dst:
-            dst.setnchannels(src.getnchannels())
-            dst.setsampwidth(src.getsampwidth())
-            dst.setframerate(src.getframerate())
-            remaining = src.getnframes()
-            while remaining > 0:
-                chunk = src.readframes(min(remaining, 16384))
-                if not chunk:
-                    break
-                dst.writeframes(chunk)
-                remaining -= len(chunk) // frame_size
-    except BaseException:
-        wav_path.unlink(missing_ok=True)
-        raise
-    return meta, waveform_bytes, wav_path
+    # Average source frames and channels into unsigned 8-bit mono samples.
+    # Halving even low sample rates prevents the fallback from becoming a remux.
+    preview_rate = min(8000, sample_rate // 2)
+    samples = raw_frames if sample_width == 1 else raw_frames[1::2].translate(bytes((i + 128) % 256 for i in range(256)))
+    count = min(total_samples * preview_rate // sample_rate, PLAYBACK_SECONDS * preview_rate)
+    mono = bytearray(count)
+    for i in range(count):
+        start = (i * sample_rate // preview_rate) * channels
+        end = ((i + 1) * sample_rate // preview_rate) * channels
+        mono[i] = sum(samples[start:end]) // (end - start)
+    preview = io.BytesIO()
+    with wave.open(preview, "wb") as output:
+        output.setparams((1, 1, preview_rate, 0, "NONE", ""))
+        output.writeframes(mono)
+    return meta, waveform_bytes, preview.getvalue()
 
 
 def _inspect_audio(
@@ -507,7 +511,7 @@ def _inspect_audio(
     if not ffprobe_exe or not ffmpeg_exe:
         if extension == "wav":
             try:
-                meta, wave_bytes, clean_wav = _wav_metadata_and_waveform(source, scratch_dir)
+                meta, wave_bytes, clip = _wav_metadata_and_waveform(source)
                 return MediaInspectionResult(
                     metadata=meta,
                     capabilities={
@@ -522,7 +526,7 @@ def _inspect_audio(
                         ),
                         DerivativeOutput(
                             media_type="audio", origin="derivative_audio", mime_type="audio/wav",
-                            file_suffix=".wav", temp_path=clean_wav, is_primary=False, sort_order=1,
+                            file_suffix=".wav", content_bytes=clip, is_primary=False, sort_order=1,
                         ),
                     ],
                     tool_version="stdlib-wave",
@@ -608,6 +612,7 @@ def _inspect_audio(
                 "-i", str(source),
                 "-vn",
                 "-map_metadata", "-1",
+                "-t", str(PLAYBACK_SECONDS),
                 "-c:a", "libmp3lame",
                 "-b:a", "128k",
                 str(mp3_path),
@@ -1231,7 +1236,7 @@ def _inspect_font(source: Path) -> MediaInspectionResult:
             },
         )
     try:
-        title_font = ImageFont.truetype(str(source), size=44)
+        title_font = _load_verified_font(source, 44)
         body_font = ImageFont.truetype(str(source), size=30)
         small_font = ImageFont.truetype(str(source), size=20)
         family, style = title_font.getname()
@@ -1244,6 +1249,17 @@ def _inspect_font(source: Path) -> MediaInspectionResult:
             },
             warnings=[f"font_decode_failed: {exc}"],
         )
+    metadata: dict[str, Any] = {"font_family": str(family)[:120], "font_style": str(style)[:64]}
+    try:
+        axes = title_font.get_variation_axes()
+    except (AttributeError, OSError):
+        axes = []
+    if axes:
+        metadata["font_axes"] = [
+            {"name": axis["name"].decode("utf-8", errors="replace")[:80],
+             "minimum": axis["minimum"], "default": axis["default"], "maximum": axis["maximum"]}
+            for axis in axes[:32]
+        ]
     img = Image.new("RGB", (960, 540), (14, 18, 26))
     draw = ImageDraw.Draw(img)
     label_font = ImageFont.load_default()
@@ -1256,7 +1272,7 @@ def _inspect_font(source: Path) -> MediaInspectionResult:
     draw.text((40, 410), "Sample specimen rendered locally — read-only source", font=small_font, fill=(148, 163, 184))
     webp_bytes, pw, ph = _encode_clean_webp(img, max_side=960)
     return MediaInspectionResult(
-        metadata={"font_family": str(family)[:120], "font_style": str(style)[:64]},
+        metadata=metadata,
         capabilities={
             "cataloging": "available", "metadata": "available",
             "preview": "available", "native_export": "unsupported",
@@ -1268,6 +1284,32 @@ def _inspect_font(source: Path) -> MediaInspectionResult:
         )],
         tool_version="pillow-freetype",
     )
+
+
+def _load_verified_font(source: Path, size: int):
+    with source.open("rb") as stream:
+        classification = classify_file(source.name, stream.read(32))
+    if classification.format not in FONT_FORMATS or classification.confidence != "high":
+        raise OSError("Unverified font header")
+    return ImageFont.truetype(str(source), size=size)
+
+
+def render_font_sample(source: Path, sample: str) -> bytes:
+    if not get_settings().optional_decoders_enabled:
+        raise ValueError("The optional font decoder is unavailable.")
+    if source.stat().st_size > MAX_FONT_BYTES:
+        raise ValueError("Font exceeds the preview size limit.")
+    content = sample.splitlines()
+    if not content or len(content) > 4 or any(not line.isprintable() for line in content):
+        raise ValueError("Use up to four lines of printable sample text.")
+    font = _load_verified_font(source, 42)
+    image = Image.new("RGB", (960, 312), (14, 18, 26))
+    draw = ImageDraw.Draw(image)
+    for index, line in enumerate(content):
+        while line and draw.textlength(line, font=font) > 880:
+            line = line[:-1]
+        draw.text((40, 20 + 70 * index), line, font=font, fill=(241, 245, 249))
+    return _encode_clean_webp(image, max_side=960)[0]
 
 
 def _inspect_psd(source: Path) -> MediaInspectionResult:
@@ -1753,6 +1795,100 @@ def _inspect_text(source: Path, extension: str) -> MediaInspectionResult:
     )
 
 
+def _gif_frame_count(data: bytes, *, pixels: int, deadline: float, cancelled: Callable[[], bool]) -> int:
+    """Walk GIF framing only. Never decode animation frames for a still poster."""
+    if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
+        raise ValueError("invalid_gif")
+    width, height = struct.unpack_from("<HH", data, 6)
+    if not width or not height or width * height > pixels:
+        raise ValueError("pixel_limit")
+    pos = 13 + (3 << ((data[10] & 7) + 1) if data[10] & 128 else 0)
+    frames = 0
+    blocks = 0
+    try:
+        while pos < len(data):
+            block = data[pos]
+            pos += 1
+            if block == 0x3B and frames:
+                return frames
+            if block == 0x2C:
+                x, y, w, h, flags = struct.unpack_from("<HHHHB", data, pos)
+                if not w or not h or x + w > width or y + h > height:
+                    raise ValueError("invalid_gif")
+                frames += 1
+                if frames > MAX_GIF_FRAMES or frames * width * height > 64_000_000:
+                    raise ValueError("frame_limit")
+                pos += 10 + (3 << ((flags & 7) + 1) if flags & 128 else 0)
+            elif block == 0x21:
+                pos += 1
+            else:
+                break
+            while data[pos]:
+                if blocks % 256 == 0:
+                    if cancelled():
+                        raise DerivativeCancelled()
+                    if time.monotonic() >= deadline:
+                        raise ValueError("time_limit")
+                pos += data[pos] + 1
+                blocks += 1
+            pos += 1
+    except (IndexError, struct.error):
+        pass
+    raise ValueError("invalid_gif")
+
+
+def inspect_gif(
+    source: Path, scratch_dir: Path | None = None, *, include_video_proxy: bool = False,
+    timeout: float = 3.0, cancelled: Callable[[], bool] = lambda: False,
+) -> MediaInspectionResult:
+    result = MediaInspectionResult(tool_version=GIF_RENDERER_REVISION, capabilities={
+        "cataloging": "available", "metadata": "unsupported", "preview": "unsupported",
+        "video_proxy": "opt_in_disabled", "native_export": "unsupported",
+    })
+    settings = get_settings()
+    deadline = time.monotonic() + min(timeout, 3.0)
+    try:
+        with source.open("rb") as stream:
+            data = stream.read(MAX_GIF_BYTES + 1)
+        if len(data) > MAX_GIF_BYTES:
+            raise ValueError("input_limit")
+        frames = _gif_frame_count(data, pixels=min(settings.max_image_pixels, MAX_GIF_PIXELS),
+                                  deadline=deadline, cancelled=cancelled)
+        if cancelled():
+            raise DerivativeCancelled()
+    except (ValueError, OSError) as exc:
+        status = str(exc) if isinstance(exc, ValueError) else "source_unavailable"
+        result.metadata = {"media_status": status}
+        result.capabilities.update(metadata=status, preview=status)
+        return result
+    result.metadata = {"frame_count": frames, "animated": frames > 1}
+    result.capabilities["metadata"] = "available"
+    if not settings.optional_decoders_enabled:
+        result.capabilities.update(preview="decoder_unavailable", video_proxy="decoder_unavailable")
+        return result
+    try:
+        with Image.open(io.BytesIO(data), formats=["GIF"]) as image:
+            result.metadata.update(width=image.width, height=image.height)
+            payload, width, height = _encode_clean_webp(image, max_side=960)
+    except _IMAGE_ERRORS:
+        result.capabilities["preview"] = "invalid_gif"
+        return result
+    result.outputs = [DerivativeOutput(
+        "image", "derivative_gif", "image/webp", ".webp", content_bytes=payload,
+        width=width, height=height, is_primary=True,
+    )]
+    result.capabilities["preview"] = "available"
+    if include_video_proxy and frames > 1 and scratch_dir is not None:
+        try:
+            motion = _inspect_video(source, scratch_dir, include_video_proxy=True, timeout=timeout, cancelled=cancelled)
+        except (DerivativeTimeout, ValueError, OSError):
+            result.capabilities["video_proxy"] = "failed"
+        else:
+            result.outputs.extend(output for output in motion.outputs if output.media_type == "video")
+            result.capabilities["video_proxy"] = motion.capabilities["video_proxy"]
+    return result
+
+
 def inspect_and_render_media(
     source: Path,
     extension: str,
@@ -1766,6 +1902,9 @@ def inspect_and_render_media(
 ) -> MediaInspectionResult:
     """Dispatch read-only bounded inspection and derivative generation by format."""
     ext = extension.casefold().removeprefix(".")
+    if ext == "gif":
+        return inspect_gif(source, scratch_dir, include_video_proxy=include_video_proxy,
+                           timeout=timeout, cancelled=cancelled)
     if ext in SOFTWARE_FORMATS:
         return MediaInspectionResult(
             metadata={"media_status": "unsupported_executable"},

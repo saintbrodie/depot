@@ -17,7 +17,7 @@ from app.models.library import Library
 from app.models.user import User
 from app.services.automatic_discovery import AutomaticDiscoveryHandler
 from app.services.catalog import sync_physical_item
-from app.services.catalog_access import Operation, asset_access, visible_asset
+from app.services.catalog_access import Operation, asset_access, bulk_search_access, visible_asset
 from app.services.handler_contracts import DiscoveryRequest, ReadOnlyLibrary
 from app.services.search import sync_asset_fts
 
@@ -76,6 +76,9 @@ def test_m10_restricted_alias_invariants_and_query_plan(app_client, tmp_path: Pa
         db.get(CatalogOccurrence, child.id).allowed_operations_json = json.dumps(["preview"])
         db.get(CatalogOccurrence, ver_target.id).allowed_operations_json = json.dumps(["preview"])
         db.commit()
+        assert set(db.scalars(select(Asset.id).where(bulk_search_access(artist.id)))) == set(
+            db.scalars(select(Asset.id).where(asset_access(artist.id)))
+        )
 
         assert visible_asset(db, child.id, artist.id, Operation.SEARCH) is None
         assert visible_asset(db, container.id, artist.id, Operation.SEARCH) is None  # child alias blocks parent

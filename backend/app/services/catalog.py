@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import and_, false, or_, select, update
+from sqlalchemy import and_, false, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.path_guard import PathSecurityError, normalize_relative_path
@@ -33,6 +33,7 @@ from app.models.catalog import (
 )
 from app.models.library import Library
 from app.models.taxonomy import AssetNote, AssetTag, Collection, CollectionAsset, Favorite, Tag
+from app.services.covers import cover_override, gallery_order
 from app.services.handler_contracts import RelationshipObservation, ScanCoverage
 from app.services.source_observations import SourceObservations
 
@@ -397,12 +398,62 @@ def get_current_decision(db: Session, scope: str, target_key: str) -> CatalogDec
     )
 
 
+CREATIVE_GROUP_KINDS = frozenset({"variant", "variant_kit", "font_family", "material_set"})
+
+
+def visible_group_members(db: Session, item_id: str, user_id: str, *, include_inactive: bool = False) -> bool:
+    """Check current authorized physical sources across a virtual product's nested groups."""
+    from app.services.catalog_access import Operation, asset_access, occurrence_access
+
+    states = ("active", "suggested", "split", "ignored") if include_inactive else ("active",)
+    parents = select(literal(item_id).label("id")).cte(recursive=True)
+    parents = parents.union(select(CatalogProductChild.child_item_id).where(
+        CatalogProductChild.parent_item_id == parents.c.id, CatalogProductChild.state.in_(states),
+    ))
+    return db.scalar(
+        select(CatalogOccurrence.id).select_from(CatalogMembership)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+        .where(
+            CatalogMembership.parent_item_id.in_(select(parents.c.id)), CatalogMembership.state.in_(states),
+            CatalogOccurrence.state == "available", Asset.availability_status == "available",
+            occurrence_access(CatalogOccurrence, Operation.SEARCH), asset_access(user_id),
+        ).limit(1)
+    ) is not None
+
+
 def effective_group_action(decision: CatalogDecision | None) -> str:
     if decision is None:
         return "automatic"
     if decision.action != "undo":
         return decision.action
     return json.loads(decision.payload_json or "{}").get("restored_action", "automatic")
+
+
+def _approved_member_revisions(decision: CatalogDecision | None) -> dict:
+    return json.loads(decision.payload_json or "{}").get("approved_members", {}) if decision else {}
+
+
+def _member_review_key(member: CatalogMembership) -> str:
+    return f"{member.occurrence_id}:{member.role}"
+
+
+def _reviewed_membership_state(member: CatalogMembership, action: str, approved: dict) -> str:
+    if action == "show_separately":
+        return "split"
+    if action == "ignore":
+        return "ignored"
+    if member.anchor_occurrence_id or member.anchor_revision:
+        revision = [member.source_revision, member.anchor_revision]
+        return "active" if approved.get(_member_review_key(member)) == revision else "suggested"
+    return "active"
+
+
+def _manual_membership_state(db: Session, member: CatalogMembership) -> str | None:
+    decision = db.get(CatalogDecision, member.decision_id) if member.decision_id else None
+    if decision and decision.scope == "membership" and decision.action == "move" and decision.is_current:
+        return "split" if decision.item_id == member.parent_item_id else "active"
+    return None
 
 
 def apply_group_decision(
@@ -417,6 +468,20 @@ def apply_group_decision(
     """Record and apply a durable group decision ('keep_together' | 'show_separately' | 'ignore')."""
     if action not in {"keep_together", "show_separately", "ignore"}:
         raise ValueError(f"Unsupported group decision action: {action}")
+    members = db.scalars(select(CatalogMembership).where(CatalogMembership.parent_item_id == group_item_id)).all()
+    approved = {}
+    if action == "keep_together" and actor_id:
+        from app.services.catalog_access import Operation, asset_access, occurrence_access
+
+        authorized = set(db.scalars(
+            select(CatalogOccurrence.id).select_from(CatalogMembership)
+            .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+            .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+            .where(CatalogMembership.parent_item_id == group_item_id, CatalogMembership.state != "missing",
+                   occurrence_access(CatalogOccurrence, Operation.SEARCH), asset_access(actor_id))
+        ))
+        approved = {_member_review_key(member): [member.source_revision, member.anchor_revision]
+                    for member in members if member.occurrence_id in authorized and member.anchor_revision}
     decision = record_catalog_decision(
         db,
         scope="grouping",
@@ -427,22 +492,24 @@ def apply_group_decision(
         rule_name="manual_review",
         evidence_revision=evidence_revision,
         reason=reason,
+        payload={"approved_members": approved} if approved else None,
     )
     new_state = {
         "keep_together": "active",
         "show_separately": "split",
         "ignore": "ignored",
     }[action]
-    for mem in db.scalars(
-        select(CatalogMembership).where(CatalogMembership.parent_item_id == group_item_id)
-    ).all():
+    for mem in members:
+        manual = _manual_membership_state(db, mem)
         if mem.state != "missing":
-            mem.state = new_state
-        mem.decision_id = decision.id
+            mem.state = manual if manual and action == "keep_together" else _reviewed_membership_state(mem, action, approved)
+        if not manual:
+            mem.decision_id = decision.id
     for child in db.scalars(
         select(CatalogProductChild).where(CatalogProductChild.parent_item_id == group_item_id)
     ).all():
-        child.state = new_state
+        if child.state != "missing":
+            child.state = new_state
         child.decision_id = decision.id
     group = db.get(CatalogGroup, group_item_id)
     if group is not None:
@@ -468,6 +535,7 @@ def undo_catalog_decision(
     prev = db.get(CatalogDecision, target.previous_decision_id) if target.previous_decision_id else None
     restored_action = effective_group_action(prev)
     if target.scope == "grouping" and target.item_id is not None:
+        approved = _approved_member_revisions(prev)
         undo_dec = record_catalog_decision(
             db,
             scope="grouping",
@@ -478,7 +546,7 @@ def undo_catalog_decision(
             rule_name="manual_undo",
             evidence_revision=target.evidence_revision,
             reason=reason,
-            payload={"reverted_decision_id": target.id, "restored_action": restored_action},
+            payload={"reverted_decision_id": target.id, "restored_action": restored_action, "approved_members": approved},
         )
         restored_state = {
             "keep_together": "active",
@@ -488,14 +556,20 @@ def undo_catalog_decision(
         for mem in db.scalars(
             select(CatalogMembership).where(CatalogMembership.parent_item_id == target.item_id)
         ).all():
+            manual = _manual_membership_state(db, mem)
             if mem.state != "missing":
-                mem.state = restored_state
-            mem.decision_id = undo_dec.id
+                mem.state = manual if manual and restored_state == "active" else _reviewed_membership_state(mem, restored_action, approved)
+            if not manual:
+                mem.decision_id = undo_dec.id
         for child in db.scalars(
             select(CatalogProductChild).where(CatalogProductChild.parent_item_id == target.item_id)
         ).all():
-            child.state = restored_state
+            if child.state != "missing":
+                child.state = restored_state
             child.decision_id = undo_dec.id
+        group = db.get(CatalogGroup, target.item_id)
+        if group is not None:
+            group.group_revision = hashlib.sha256(f"{group.group_revision}:{undo_dec.id}".encode()).hexdigest()[:24]
         from app.services.search import bump_catalog_generation
 
         bump_catalog_generation(db)
@@ -519,7 +593,7 @@ def sync_product_sources_from_links(
     db: Session, item_id: str, links: list[AssetLink], retired_ids: Sequence[str] = (),
 ) -> None:
     """Synchronize AssetLink rows into catalog_product_sources without altering AssetLink IDs."""
-    from app.services.enrichment import identify
+    from app.services.source_evidence import public_reference
 
     now = _iso_now()
     if retired_ids:
@@ -529,15 +603,25 @@ def sync_product_sources_from_links(
             CatalogProductSource.association_state.in_(("suggested", "confirmed", "verified_local")),
         )):
             source.association_state = "stale"
+    references = []
     for lnk in links:
+        try:
+            references.append((lnk, public_reference(lnk.normalized_url or lnk.url)))
+        except ValueError:
+            continue
+    descriptors = {(ref.provider_key, ref.product_id) for link, ref in references
+                   if ref.product_id and (link.source_file or "").lower().endswith((".uplugin", ".uproject", "manifest"))}
+    unreal = db.get(CatalogApplication, (item_id, "unreal", "")) is not None if descriptors else False
+    for lnk, identified in references:
         source_id = str(uuid5(NAMESPACE_URL, f"depot:product-source:link:{lnk.id}"))
-        identified = identify(lnk.normalized_url or lnk.url)
         src_file = lnk.source_file or ""
         if src_file == "fab_search_match":
             assoc_state = "suggested"
             ev_type = "fab_search_match"
         elif src_file.lower().endswith((".uplugin", ".uproject", "manifest")):
-            assoc_state = "verified_local"
+            assoc_state = "verified_local" if unreal and identified.product_id and len(descriptors) == 1 else (
+                "conflict" if len(descriptors) > 1 else "suggested"
+            )
             ev_type = "local_descriptor"
         elif src_file.lower().endswith((".url", ".webloc")):
             assoc_state = "suggested"
@@ -548,6 +632,7 @@ def sync_product_sources_from_links(
 
         existing = db.get(CatalogProductSource, source_id)
         canonical = identified.canonical_url or lnk.normalized_url or lnk.url
+        revision = hashlib.sha256(f"{canonical}:{src_file}:{assoc_state}".encode()).hexdigest()[:24]
         if existing is None:
             db.add(
                 CatalogProductSource(
@@ -558,21 +643,27 @@ def sync_product_sources_from_links(
                     external_id=identified.product_id,
                     canonical_url=canonical,
                     evidence_type=ev_type,
-                    evidence_revision=hashlib.sha256(f"{canonical}:{src_file}".encode()).hexdigest()[:16],
+                    evidence_revision=revision,
                     association_state=assoc_state,
                     fetch_status="disabled",
                     last_observed_at=now,
                 )
             )
         else:
-            if existing.association_state == "stale" and existing.review_decision_id is None:
+            if existing.review_decision_id is None or existing.evidence_revision != revision:
                 existing.association_state = assoc_state
+                if existing.evidence_revision != revision and existing.review_decision_id is not None:
+                    # The new reference requires its own review. Retain the earlier decision as history.
+                    from app.services.source_matching import _retire_review_fields
+
+                    _retire_review_fields(db, existing)
+                    existing.review_decision_id = None
             # A repaired URL invalidates previous verification.
             if existing.canonical_url != canonical:
                 existing.canonical_url = canonical
                 existing.external_id = identified.product_id
-                if existing.association_state in ("verified_local", "confirmed"):
-                    existing.association_state = "suggested"
+                existing.provider_key = identified.provider_key
+            existing.evidence_revision = revision
             existing.last_observed_at = now
 
 
@@ -616,6 +707,40 @@ def record_product_field(
         row.observed_at = now
         row.expires_at = expires_at
     return row
+
+
+def record_web_source(db: Session, item_id: str, url: str, summary: str) -> CatalogProductSource:
+    """Record a user-confirmed reference without creating a server-fetchable AssetLink."""
+    from app.services.source_evidence import public_reference
+
+    reference = public_reference(url)
+    source = db.scalar(
+        select(CatalogProductSource)
+        .where(CatalogProductSource.item_id == item_id, CatalogProductSource.canonical_url == reference.canonical_url,
+               CatalogProductSource.evidence_type == "manual_web_reference")
+        .order_by(CatalogProductSource.source_id)
+        .limit(1)
+    )
+    if source is None:
+        source = CatalogProductSource(
+            source_id=str(uuid5(NAMESPACE_URL, f"depot:web-source:{item_id}:{reference.canonical_url}")),
+            item_id=item_id,
+            provider_key=reference.provider_key if reference.provider_key != "unknown" else "other",
+            external_id=reference.product_id,
+            canonical_url=reference.canonical_url,
+            evidence_type="manual_web_reference",
+            fetch_status="disabled",
+        )
+        db.add(source)
+    if source.association_state != "verified_local":
+        source.association_state = "confirmed"
+    source.last_observed_at = _iso_now()
+    if summary:
+        record_product_field(
+            db, item_id, source_id=source.source_id, field_name="reference_summary",
+            value=summary, provenance="manual", evidence=source.canonical_url,
+        )
+    return source
 
 
 def resolve_product_field(
@@ -699,6 +824,9 @@ def build_product_detail(
     lib = db.get(Library, item.library_id)
     product = db.get(CatalogProduct, item.id)
     group = db.get(CatalogGroup, item.id)
+    creative_group = group is not None and group.group_kind in CREATIVE_GROUP_KINDS
+    if creative_group and asset is None and not visible_group_members(db, item.id, user.id, include_inactive=True):
+        return None
 
     # Resolve title / description / publisher with provenance
     default_title = (
@@ -776,6 +904,9 @@ def build_product_detail(
         total_authorized_members += 1
         if not observed_blender and occ.member_key == "":
             observed_blender = has_blender_signature(member_asset)
+        metadata = json.loads(member_asset.technical_metadata_json or "{}")
+        dimensions = metadata.get("photography", {}) or metadata.get("media", {})
+        declared = metadata.get("creative", {}).get("declared_dimensions") or (None, None)
         members_out.append({
             "item_id": occ.item_id,
             "asset_id": member_asset.id if occ.member_key == "" else None,
@@ -786,6 +917,8 @@ def build_product_detail(
             "kind": member_item.kind if member_item else "unknown",
             "format": member_item.format if member_item else member_asset.package_format,
             "size_bytes": occ.observed_size_bytes if occ.observed_size_bytes is not None else member_asset.total_size_bytes,
+            "width": dimensions.get("width") or declared[0],
+            "height": dimensions.get("height") or declared[1],
             "availability_status": member_asset.availability_status,
             "download_url": f"/api/downloads/assets/{member_asset.id}" if (can_dl_member and occ.member_key == "") else None,
         })
@@ -799,6 +932,8 @@ def build_product_detail(
         .order_by(CatalogProductChild.sort_order.asc(), CatalogProductChild.child_item_id.asc())
     ).all():
         if child_item.asset_id is not None and visible_asset(db, child_item.asset_id, user.id, Operation.SEARCH) is None:
+            continue
+        if child_item.asset_id is None and not visible_group_members(db, child_item.id, user.id):
             continue
         child_prod = db.get(CatalogProduct, child_item.id)
         child_asset = db.get(Asset, child_item.asset_id) if child_item.asset_id else None
@@ -827,9 +962,18 @@ def build_product_detail(
             "association_state": s.association_state,
             "fetch_status": s.fetch_status,
             "last_observed_at": s.last_observed_at,
+            "summary": json.loads(summary_json) if summary_json and s.association_state in ("confirmed", "verified_local") else None,
         }
-        for s in db.scalars(
-            select(CatalogProductSource)
+        for s, summary_json in db.execute(
+            select(CatalogProductSource, CatalogProductField.value_json)
+            .outerjoin(CatalogProductField, and_(
+                CatalogProductField.item_id == CatalogProductSource.item_id,
+                CatalogProductField.source_id == CatalogProductSource.source_id,
+                CatalogProductField.field_name == "reference_summary",
+                CatalogProductField.ordinal == 0,
+                CatalogProductField.revision == "1",
+                CatalogProductField.status == "active",
+            ))
             .where(CatalogProductSource.item_id == item.id)
             .order_by(CatalogProductSource.provider_key, CatalogProductSource.source_id)
         ).all()
@@ -882,9 +1026,10 @@ def build_product_detail(
     # Ordered authorized gallery (never falls back to unauthorized member thumbnails)
     gallery: list[dict[str, Any]] = []
     if show_previews and asset is not None and visible_asset(db, asset.id, user.id, Operation.PREVIEW) is not None:
-        for p in sorted(asset.previews, key=lambda x: (not x.is_primary, x.media_type != "image", x.sort_order)):
-            if not (p.cached_filename or p.source_relative_path) or not preview_allowed(db, p, asset, user.id):
-                continue
+        previews = [p for p in asset.previews if (p.cached_filename or p.source_relative_path) and preview_allowed(db, p, asset, user.id)]
+        override = cover_override(asset)
+        override_id = override if any(p.id == override for p in previews) else None
+        for p in gallery_order(asset, previews):
             gallery.append({
                 "id": p.id,
                 "media_type": p.media_type,
@@ -893,12 +1038,21 @@ def build_product_detail(
                 "url": f"/api/media/thumbnails/{p.id}",
                 "width": p.width,
                 "height": p.height,
-                "is_primary": p.is_primary,
+                "is_primary": p.id == override_id if override_id and p.media_type == "image" else p.is_primary,
             })
-    if show_previews and asset is None and group is not None and group.group_kind == "sequence" and members_out:
+    if show_previews and asset is None and group is not None and (creative_group or group.group_kind == "sequence"):
         from app.services.search import _id_values
 
         member_ids = [member["asset_id"] for member in members_out if member["asset_id"]]
+        if nested_children:
+            member_ids.extend(db.scalars(
+                select(CatalogOccurrence.container_asset_id).join(CatalogMembership,
+                    CatalogMembership.occurrence_id == CatalogOccurrence.id)
+                .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+                .where(CatalogMembership.parent_item_id.in_([child["item_id"] for child in nested_children]),
+                       CatalogMembership.state == "active", occurrence_access(CatalogOccurrence, Operation.PREVIEW),
+                       occurrence_access(CatalogOccurrence, Operation.SEARCH), asset_access(user.id))
+            ))
         candidates = defaultdict(list)
         if member_ids:
             for preview, frame in db.execute(
@@ -911,9 +1065,16 @@ def build_product_detail(
                 ).order_by(AssetPreview.is_primary.desc(), AssetPreview.sort_order, AssetPreview.id)
             ):
                 candidates[frame.id].append((preview, frame))
-        center = (len(members_out) - 1) / 2
-        for index in sorted(range(len(members_out)), key=lambda i: abs(i - center)):
-            cover = next((preview for preview, frame in candidates.get(members_out[index]["asset_id"], ())
+        preferred, _ = resolve_product_field(db, item.id, "cover_occurrence", fallback=None)
+        if preferred:
+            preferred = next((member["asset_id"] for member in members_out if member["occurrence_id"] == preferred), None)
+        if group.group_kind == "sequence":
+            center = (len(members_out) - 1) / 2
+            cover_order = [members_out[i]["asset_id"] for i in sorted(range(len(members_out)), key=lambda i: abs(i - center))]
+        else:
+            cover_order = list(dict.fromkeys(([preferred] if preferred else []) + member_ids))
+        for member_id in cover_order:
+            cover = next((preview for preview, frame in candidates.get(member_id, ())
                           if preview_allowed(db, preview, frame, user.id)), None)
             if cover is not None:
                 gallery.append({
@@ -935,6 +1096,27 @@ def build_product_detail(
         delivery_blockers.append("Virtual product has no authorized local files available for delivery.")
 
     current_group_dec = get_current_decision(db, "grouping", f"group:{item.id}") if group else None
+    missing_dependencies = db.scalar(
+        select(func.count()).select_from(CatalogMembership)
+        .join(CatalogOccurrence, CatalogOccurrence.id == CatalogMembership.occurrence_id)
+        .join(Asset, Asset.id == CatalogOccurrence.container_asset_id)
+        .where(CatalogMembership.parent_item_id == item.id, CatalogMembership.role == "dependency",
+               CatalogMembership.state == "missing", asset_access(user.id),
+               occurrence_access(CatalogOccurrence, Operation.SEARCH))
+    ) if group else 0
+    suggested = []
+    if creative_group:
+        suggested = [
+            {"occurrence_id": occurrence_id, "title": title, "role": role}
+            for occurrence_id, title, role in db.execute(
+                select(CatalogOccurrence.id, Asset.title, CatalogMembership.role)
+                .join(CatalogOccurrence, CatalogOccurrence.container_asset_id == Asset.id)
+                .join(CatalogMembership, CatalogMembership.occurrence_id == CatalogOccurrence.id)
+                .where(CatalogMembership.parent_item_id == item.id, CatalogMembership.state == "suggested",
+                       occurrence_access(CatalogOccurrence, Operation.SEARCH), asset_access(user.id))
+                .order_by(CatalogMembership.sort_order, CatalogOccurrence.id).limit(100)
+            )
+        ]
 
     return {
         "schema_version": PRODUCT_DETAIL_SCHEMA_VERSION,
@@ -964,7 +1146,7 @@ def build_product_detail(
             "detected_local": local_compat,
             "inferred_local": inferred_compat,
             "advertised": advertised_compat if isinstance(advertised_compat, list) else [],
-            "dependency_status": "unknown",
+            "dependency_status": "incomplete" if missing_dependencies else "unknown",
         },
         "local_releases": local_releases,
         "advertised_releases": advertised_releases if isinstance(advertised_releases, list) else [],
@@ -981,6 +1163,8 @@ def build_product_detail(
                 "group_revision": group.group_revision,
                 "decision": effective_group_action(current_group_dec),
                 "decision_id": current_group_dec.id if current_group_dec and current_group_dec.action != "undo" else None,
+                "reason": json.loads(item.technical_json or "{}").get("grouping_rule") if creative_group else None,
+                "suggested_members": suggested,
             }
             if group
             else None
@@ -1260,7 +1444,7 @@ def sync_zip_member_items(
     from app.services.zip_members import inspect_zip
 
     try:
-        path = library_reader(library.id, library.root_path).resolve_path(asset.relative_path)
+        path = library_reader(library.id, library.root_path, policy=library.discovery_config_json).resolve_path(asset.relative_path)
         revision = (
             source_observations.revision(path, path.lstat())
             if source_observations is not None and source_observations.mounts else None
@@ -1410,6 +1594,9 @@ def sync_zip_member_items(
 def _reconcile_local_product_fields(
     db: Session, item: CatalogItem, asset: Asset, evidence: dict[str, Any],
 ) -> None:
+    from app.services.source_matching import synchronize_structured_sources
+
+    synchronize_structured_sources(db, item, asset, evidence.get("source_candidates") or [])
     src_key = f"local:{item.id}"
     overrides = set(json.loads(asset.manual_override_fields_json or "[]"))
     existing = {
@@ -1470,15 +1657,14 @@ def sync_discovered_groups(
     Preserves durable human decisions (show_separately, ignore, keep_together) and never overwrites
     physical frame identities. Negative membership pruning runs only under complete scan coverage.
     """
-    if not groups:
-        return {"groups_synced": 0, "members_synced": 0}
-
     needed_paths: set[str] = set()
     for obs in groups:
         if obs.parent_relative_path:
             needed_paths.add(obs.parent_relative_path)
         for mem in obs.members:
             needed_paths.add(mem.relative_path)
+            if mem.anchor_relative_path:
+                needed_paths.add(mem.anchor_relative_path)
 
     assets_by_rel = (
         {
@@ -1526,6 +1712,8 @@ def sync_discovered_groups(
 
     groups_synced = 0
     members_synced = 0
+    observed_groups = {}
+    nested_work = []
 
     for obs in groups:
         if obs.parent_relative_path is not None:
@@ -1570,8 +1758,12 @@ def sync_discovered_groups(
             parent_item.technical_json = json.dumps(obs.metadata or {})
 
         # Ensure CatalogGroup row
+        cur_dec = get_current_decision(db, "grouping", f"group:{parent_item.id}")
+        revision = obs.evidence_revision
+        if cur_dec:
+            revision = hashlib.sha256(f"{revision}:{cur_dec.id}".encode()).hexdigest()[:24]
         grp = db.get(CatalogGroup, parent_item.id)
-        refresh_index = force or grp is None or grp.group_revision != obs.evidence_revision or db.is_modified(parent_item)
+        refresh_index = force or grp is None or grp.group_revision != revision or db.is_modified(parent_item)
         if grp is None:
             grp = CatalogGroup(
                 item_id=parent_item.id,
@@ -1579,11 +1771,12 @@ def sync_discovered_groups(
                 group_kind=obs.group_kind,
                 boundary_key=obs.boundary_key,
                 split_subkey="",
-                group_revision=obs.evidence_revision,
+                group_revision=revision,
             )
             db.add(grp)
         else:
-            grp.group_revision = obs.evidence_revision
+            grp.group_revision = revision
+        observed_groups[(obs.group_kind, obs.boundary_key)] = parent_item.id
 
         # Ensure CatalogProduct profile
         profile = ensure_product_profile(
@@ -1602,13 +1795,15 @@ def sync_discovered_groups(
         db.flush()
 
         # Respect durable human grouping decision (show_separately / ignore suppress active memberships)
-        cur_dec = get_current_decision(db, "grouping", f"group:{parent_item.id}")
         suppressed_state = None
         action = effective_group_action(cur_dec)
         if action == "show_separately":
             suppressed_state = "split"
         elif action == "ignore":
             suppressed_state = "ignored"
+        approved = _approved_member_revisions(cur_dec)
+        if obs.children or obs.parent_relative_path:
+            nested_work.append((parent_item.id, obs, suppressed_state, cur_dec))
 
         existing_mems = {
             (m.occurrence_id, m.role): m
@@ -1633,7 +1828,11 @@ def sync_discovered_groups(
             key = (occ.id, mem_obs.role)
             seen_keys.add(key)
             existing = existing_mems.get(key)
-            target_state = suppressed_state or "active"
+            anchor_asset = assets_by_rel.get(mem_obs.anchor_relative_path)
+            anchor = occ_by_asset.get(anchor_asset.id) if anchor_asset else None
+            anchor_revision = anchor.source_revision if anchor else ("ambiguous" if mem_obs.state == "suggested" else "")
+            chosen = approved.get(f"{occ.id}:{mem_obs.role}") == [occ.source_revision, anchor_revision]
+            target_state = suppressed_state or ("active" if chosen else mem_obs.state)
             if existing is None:
                 if not would_create_item_cycle(db, parent_item.id, occ.item_id):
                     db.add(
@@ -1645,22 +1844,31 @@ def sync_discovered_groups(
                             decision_id=cur_dec.id if cur_dec else None,
                             state=target_state,
                             source_revision=occ.source_revision,
+                            anchor_occurrence_id=anchor.id if anchor else None,
+                            anchor_revision=anchor_revision,
                         )
                     )
                     members_synced += 1
             else:
                 existing.sort_order = mem_obs.sort_order
                 existing.source_revision = occ.source_revision
-                if suppressed_state is not None:
-                    existing.state = suppressed_state
-                elif existing.state == "missing":
-                    existing.state = "active"
+                existing.anchor_occurrence_id = anchor.id if anchor else None
+                existing.anchor_revision = anchor_revision
+                manual = _manual_membership_state(db, existing)
+                existing.state = suppressed_state or manual or target_state
                 members_synced += 1
 
         # Negative reconciliation ONLY on complete verified coverage
-        if coverage.can_reconcile and coverage.covers(obs.boundary_key if obs.parent_relative_path else ""):
+        real_boundary = obs.parent_relative_path or obs.metadata.get("boundary_path", "")
+        if coverage.can_reconcile and coverage.covers(real_boundary):
             for key, mem_row in existing_mems.items():
-                if key not in seen_keys and mem_row.state == "active":
+                if key not in seen_keys and mem_row.state != "missing":
+                    manual = _manual_membership_state(db, mem_row)
+                    if manual:
+                        occurrence = db.get(CatalogOccurrence, mem_row.occurrence_id)
+                        if occurrence is not None and occurrence.state == "available":
+                            mem_row.state = suppressed_state or manual
+                            continue
                     mem_row.state = "missing"
 
         groups_synced += 1
@@ -1669,5 +1877,39 @@ def sync_discovered_groups(
 
             sync_item_fts(db, parent_item.id)
 
+    for parent_id, obs, suppressed_state, decision in nested_work:
+        observed_children = set()
+        for index, child in enumerate(obs.children):
+            child_id = observed_groups.get((child.group_kind, child.boundary_key))
+            if child_id is None or would_create_item_cycle(db, parent_id, child_id):
+                continue
+            existing_child = db.get(CatalogProductChild, (parent_id, child_id))
+            if existing_child is None or existing_child.evidence_revision.startswith("automatic:"):
+                add_product_child(db, parent_id, child_id, role=child.role, sort_order=index,
+                                  state=suppressed_state or "active", evidence_revision=f"automatic:{obs.evidence_revision}",
+                                  decision_id=decision.id if decision else None)
+            observed_children.add(child_id)
+            db.flush()
+        if coverage.can_reconcile and coverage.covers(obs.parent_relative_path or obs.metadata.get("boundary_path", "")):
+            for child in db.scalars(select(CatalogProductChild).where(CatalogProductChild.parent_item_id == parent_id)):
+                if child.evidence_revision.startswith("automatic:") and child.child_item_id not in observed_children:
+                    child.state = "missing"
+    if coverage.can_reconcile:
+        _retire_unobserved_creative_groups(db, library, set(observed_groups.values()), coverage)
     db.flush()
     return {"groups_synced": groups_synced, "members_synced": members_synced}
+
+
+def _retire_unobserved_creative_groups(db: Session, library: Library, observed: set[str], coverage: ScanCoverage) -> None:
+    unseen = []
+    for group, item in db.execute(select(CatalogGroup, CatalogItem)
+                                  .join(CatalogItem, CatalogItem.id == CatalogGroup.item_id)
+                                  .where(CatalogGroup.library_id == library.id,
+                                         CatalogGroup.group_kind.in_(CREATIVE_GROUP_KINDS))):
+        if group.item_id not in observed and coverage.covers(json.loads(item.technical_json).get("boundary_path", "")):
+            unseen.append(group.item_id)
+    if unseen:
+        db.execute(update(CatalogMembership).where(CatalogMembership.parent_item_id.in_(unseen),
+                                                CatalogMembership.state != "missing").values(state="missing"))
+        db.execute(update(CatalogProductChild).where(CatalogProductChild.parent_item_id.in_(unseen),
+                                                    CatalogProductChild.state != "missing").values(state="missing"))

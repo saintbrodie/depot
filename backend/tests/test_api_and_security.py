@@ -12,6 +12,7 @@ from app.core.path_guard import PathSecurityError, safe_resolve_under_root
 from app.core.security import create_api_token
 from app.mcp_server.server import McpAuthError, invoke_tool
 from app.models import Asset, Collection, Library, Tag, User
+from app.models.catalog import CatalogOccurrence
 from app.services.archives import clear_archive_cache, enforce_archive_cache_limit
 from app.services.indexer import apply_library_relocation, preview_library_relocation, scan_library
 
@@ -32,6 +33,109 @@ def test_path_traversal_blocked(tmp_path: Path):
         safe_resolve_under_root(str(root), "/etc/passwd")
     with pytest.raises(PathSecurityError):
         safe_resolve_under_root(str(root), "bad\x00name")
+
+
+def test_asset_url_slug_resolves_same_asset_and_permissions(app_client):
+    client, factory, _ = app_client
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "test-admin-pass-123"}).status_code == 200
+    with factory() as db:
+        library = db.scalar(select(Library))
+        assert scan_library(db, library.id)["status"] == "completed"
+
+    listing = client.get("/api/assets", params={"q": "Dragon"}).json()["items"]
+    asset = next(item for item in listing if "Dragon" in item["title"])
+    asset_url = f"/api/assets/{asset['id']}"
+    alias_url = f"/api/assets/{asset['url_slug']}"
+    assert asset["url_slug"].startswith("dragon-")
+    assert client.get(asset_url).json()["url_slug"] == asset["url_slug"]
+    assert client.get(alias_url).json()["id"] == asset["id"]
+
+    response = client.patch(asset_url, json={"title": "Revised Dragon Rig"})
+    assert response.status_code == 200
+    detail = client.get(alias_url).json()
+    assert detail["title"] == "Revised Dragon Rig"
+    assert detail["url_slug"] == asset["url_slug"]
+
+    with factory() as db:
+        occurrence = db.scalar(select(CatalogOccurrence).where(
+            CatalogOccurrence.container_asset_id == asset["id"], CatalogOccurrence.member_key == "",
+        ))
+        occurrence.allowed_operations_json = "[]"
+        db.commit()
+    assert client.get(asset_url).status_code == 404
+    assert client.get(alias_url).status_code == 404
+
+
+def test_no_login_shared_collection_editing_is_opt_in_and_scoped(app_client):
+    client, factory, _ = app_client
+    credentials = {"username": "admin", "password": "test-admin-pass-123"}
+    assert client.post("/api/auth/login", json=credentials).status_code == 200
+    team = client.post("/api/collections", json={"name": "Office references", "scope": "team"}).json()
+    personal = client.post("/api/collections", json={"name": "Private references", "scope": "personal"}).json()
+    team_url = f"/api/collections/{team['id']}"
+    personal_url = f"/api/collections/{personal['id']}"
+    with factory() as db:
+        lib = db.scalar(select(Library))
+        assert scan_library(db, lib.id)["status"] == "completed"
+        visible, hidden = db.scalars(select(Asset).order_by(Asset.id).limit(2)).all()
+        visible_id, hidden_id = visible.id, hidden.id
+        source = db.scalar(select(CatalogOccurrence).where(
+            CatalogOccurrence.container_asset_id == hidden_id, CatalogOccurrence.member_key == "",
+        ))
+        source.allowed_operations_json = "[]"
+        db.commit()
+        admin = db.scalar(select(User).where(User.username == "admin"))
+        raw_token, _ = create_api_token(db, admin, name="Collection boundary")
+
+    settings_url = "/api/auth/access-settings"
+    assert client.patch(settings_url, json={"auth_required": False}).status_code == 200
+    client.post("/api/auth/logout")
+    assert client.get("/api/auth/config").json()["allow_guest_collection_editing"] is False
+    assert client.patch(team_url, json={"name": "Disabled edit"}).status_code == 403
+    assert client.patch(settings_url, json={"allow_guest_collection_editing": True}).status_code == 403
+
+    assert client.post("/api/auth/login", json=credentials).status_code == 200
+    change = client.patch(settings_url, json={"allow_guest_collection_editing": True})
+    assert change.status_code == 200 and change.json()["allow_guest_collection_editing"] is True
+    client.post("/api/auth/logout")
+    guest = client.get("/api/auth/me").json()
+    assert guest["user"]["is_guest"] and not guest["is_authenticated_session"]
+    assert guest["allow_guest_collection_editing"] is True
+
+    result = client.post("/api/collections", json={"name": "Lobby refresh", "scope": "project", "project_code": "L01"})
+    assert result.status_code == 201, result.text
+    project_url = f"/api/collections/{result.json()['id']}"
+    assert client.patch(project_url, json={"name": "Lobby refresh v2", "project_code": None}).json()["project_code"] is None
+    assert client.get(project_url).json()["name"] == "Lobby refresh v2"
+    assert client.patch(team_url, json={"description": "Materials for the office"}).status_code == 200
+    for _ in range(2):
+        assert client.post(f"{team_url}/assets", json={"asset_id": visible_id}).status_code == 200
+    assert [item["id"] for item in client.get(team_url).json()["items"]] == [visible_id]
+    assert client.delete(f"{team_url}/assets/{visible_id}").status_code == 200
+    assert client.get(team_url).json()["items"] == []
+
+    assert client.post(f"{team_url}/assets", json={"asset_id": hidden_id}).status_code == 404
+    assert client.delete(f"{team_url}/assets/{hidden_id}").status_code == 404
+    assert client.post("/api/collections", json={"name": "Personal", "scope": "personal"}).status_code == 403
+    assert client.patch(personal_url, json={"description": "Denied"}).status_code == 403
+    assert client.post(f"{personal_url}/assets", json={"asset_id": visible_id}).status_code == 403
+    assert client.delete(project_url).status_code == 403
+    assert client.get("/api/admin/dashboard").status_code == 403
+    assert client.post(f"/api/favorites/{visible_id}").status_code == 403
+    assert client.post("/api/smart-collections", json={"name": "Dynamic", "definition": {}}).status_code == 403
+    assert client.patch(team_url, json={"description": "Bearer edit"}, headers={
+        "Authorization": f"Bearer {raw_token}",
+    }).status_code == 403
+
+    assert client.post("/api/auth/login", json=credentials).status_code == 200
+    assert client.patch(settings_url, json={"auth_required": True}).status_code == 200
+    client.post("/api/auth/logout")
+    assert client.patch(project_url, json={"name": "Denied"}).status_code == 401
+    assert client.post("/api/auth/login", json=credentials).status_code == 200
+    assert client.patch(settings_url, json={"auth_required": False, "allow_guest_collection_editing": False}).status_code == 200
+    client.post("/api/auth/logout")
+    assert client.patch(project_url, json={"name": "Disabled edit"}).status_code == 403
+    assert client.get(project_url).json()["name"] == "Lobby refresh v2"
 
 
 def test_offline_preserves_catalog_and_relocation_preserves_ids(app_client, tmp_path: Path):

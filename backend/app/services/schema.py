@@ -32,6 +32,9 @@ ITEM_CURATION = "0010_item_curation"
 DELIVERY_SNAPSHOTS = "0011_delivery_snapshots"
 ITEM_SEARCH = "0012_item_search"
 INFERENCE_POLICY = "0013_inference_policy"
+ASSET_ROUTES = "0014_asset_routes"
+LIBRARY_SCOPE = "0015_library_scope"
+LIBRARY_SETS = "0016_library_sets"
 MIGRATIONS = PROJECT_ROOT / "backend" / "alembic"
 _SCHEMA_FILES = {
     BASELINE: "baseline_0001.sql",
@@ -47,6 +50,9 @@ _SCHEMA_FILES = {
     DELIVERY_SNAPSHOTS: "delivery_snapshots_0011.sql",
     ITEM_SEARCH: "item_search_0012.sql",
     INFERENCE_POLICY: "inference_policy_0013.sql",
+    ASSET_ROUTES: "asset_routes_0014.sql",
+    LIBRARY_SCOPE: "scope_0015.sql",
+    LIBRARY_SETS: "library_sets_0016.sql",
 }
 
 

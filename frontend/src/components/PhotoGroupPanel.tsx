@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Download, Heart, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { api, formatFormatLabel } from '../api';
+import { assetPagePath } from '../assetLinks';
 import { useAuth } from '../AuthContext';
 import { CollectionSummary, PhotoFile, PhotoGroup } from '../types';
 
@@ -19,12 +20,13 @@ export function PhotoGroupPanel({ group, selectedId, role, collections, onChange
   collections: CollectionSummary[];
   onChange: () => Promise<void>;
 }) {
-  const { isGuest, notify } = useAuth();
+  const { isGuest, canEditCollections, notify } = useAuth();
   const [name, setName] = useState('');
   const [collection, setCollection] = useState('');
   const [pending, setPending] = useState(false);
   const endpoint = `/api/photos/${group.id}`;
   const editing = !isGuest && role !== 'finished_edit';
+  const editingCollections = canEditCollections && role !== 'finished_edit';
   const availableCollections = collections.filter((item) => group.collections.every((member) => member.id !== item.id));
 
   const perform = async (suffix: string, method: string, body?: string) => {
@@ -48,7 +50,7 @@ export function PhotoGroupPanel({ group, selectedId, role, collections, onChange
         {group.files.map((file) => (
           <li key={file.id}>
             <div>
-              <Link to={`/assets/${file.id}`} aria-current={file.id === selectedId ? 'page' : undefined}>
+              <Link to={assetPagePath(file)} aria-current={file.id === selectedId ? 'page' : undefined}>
                 {file.original_name}
               </Link>
               <span>{roleLabels[file.role]} · {formatFormatLabel(file.package_format)}</span>
@@ -61,7 +63,7 @@ export function PhotoGroupPanel({ group, selectedId, role, collections, onChange
           </li>
         ))}
       </ul>
-      {role !== 'finished_edit' && (editing || group.tags.length > 0 || group.collections.length > 0) && (
+      {role !== 'finished_edit' && (editing || editingCollections || group.tags.length > 0 || group.collections.length > 0) && (
         <div className="photo-organization">
           {editing && (
             <button className="btn btn-sm" type="button" aria-pressed={group.is_favorite}
@@ -69,7 +71,7 @@ export function PhotoGroupPanel({ group, selectedId, role, collections, onChange
               <Heart size={14} fill={group.is_favorite ? 'currentColor' : 'none'} /> Favorite photograph
             </button>
           )}
-          <div>
+          {(editing || group.tags.length > 0) && <div>
             <h3>Photograph tags</h3>
             <div className="photo-tags">
               {group.tags.map((tag) => (
@@ -94,13 +96,13 @@ export function PhotoGroupPanel({ group, selectedId, role, collections, onChange
                 <button className="btn btn-sm" type="submit" disabled={pending || !name.trim()}>Add tag</button>
               </form>
             )}
-          </div>
+          </div>}
           <div>
             <h3>Photograph collections</h3>
             <div className="photo-tags">
               {group.collections.map((item) => (
                 <span className="badge badge-accent" key={item.id}>{item.name}
-                  {editing && (
+                  {editingCollections && (!isGuest || collections.some((collection) => collection.id === item.id)) && (
                     <button className="btn btn-ghost btn-icon btn-sm" type="button"
                       aria-label={`Remove photograph from ${item.name}`} disabled={pending}
                       onClick={() => perform(`/collections/${item.id}`, 'DELETE')}>
@@ -110,7 +112,7 @@ export function PhotoGroupPanel({ group, selectedId, role, collections, onChange
                 </span>
               ))}
             </div>
-            {editing && availableCollections.length > 0 && (
+            {editingCollections && availableCollections.length > 0 && (
               <form className="photo-control-row" onSubmit={async (event) => {
                 event.preventDefault();
                 if (await perform(`/collections/${collection}`, 'PUT')) setCollection('');

@@ -16,7 +16,10 @@ from typing import Any
 
 from app.config import get_settings
 from app.core.path_guard import PathSecurityError, normalize_relative_path
-from app.services.creative_formats import classify_file, file_extension, infer_creative_category, software_extension
+from app.services.creative_formats import (
+    classify_file, file_extension, infer_creative_category, needs_application_sample, software_extension,
+)
+from app.services.workflow_formats import MAX_WORKFLOW_BYTES
 from app.services.descriptors import DescriptorInfo, clean_asset_title, is_epic_vault_manifest, parse_ue_descriptor, slugify
 from app.services.discovery import (
     DEFAULT_DISCOVERY_CONFIG, DEFAULT_RUNTIME_EXCLUDE_NAMES, DESCRIPTOR_EXTENSIONS, ordered_archive_parts,
@@ -27,8 +30,8 @@ from app.services.discovery import (
 )
 from app.services.folder_delivery import BundleError
 from app.services.handler_contracts import (
-    AssetHandler, DiscoveryRequest, DiscoveryResult, GroupMemberObservation, GroupObservation,
-    GroupResult, ReadOnlyLibrary, RelationshipObservation, ScanStatus,
+    AssetHandler, DiscoveryRequest, DiscoveryResult, GroupChildObservation, GroupMemberObservation, GroupObservation,
+    GroupResult, HandlerCapabilities, ProbeRequest, ProbeResult, ReadOnlyLibrary, RelationshipObservation, ScanStatus,
 )
 from app.services.photography import PhotographyHandler, _photo_item
 from app.services.platform_adapters import (
@@ -38,6 +41,8 @@ from app.services.platform_adapters import (
     match_platform_bundle,
 )
 from app.services.zip_members import inspect_zip
+from app.services.scope_rules import ScopeRules
+from app.services.variant_groups import observe_variant_groups, variant_layout
 
 _HEADER_LIMIT = 64 * 1024
 _UNREAL_MAGIC = (b"\xc1\x83\x2a\x9e", b"\x9e\x2a\x83\xc1")
@@ -67,6 +72,16 @@ def _classify_pack_member_role(pack: DiscoveredAsset, member: DiscoveredAsset) -
     preview_paths = {p.relative_path for p in pack.previews}
     if member.relative_path in preview_paths:
         return "cover"
+    if pack.technical_metadata.get("discovery_reason") == "webfont_kit" and ext in {"css", "html", "htm", "js"}:
+        return "scaffolding"
+    if pack.technical_metadata.get("discovery_reason") == "motion_project_bundle":
+        if member.kind in {"video", "image"} and re.search(r"\b(?:demo|preview|showcase)\b", name_low):
+            return "demo"
+        subpath = member.relative_path.removeprefix(pack.relative_path + "/")
+        if "/" in subpath and subpath.split("/", 1)[0].casefold() in {"(files)", "files", "footage", "(footage)", "media"}:
+            return "dependency"
+        if member.kind in {"video", "image", "audio"}:
+            return "unrelated"
     if name_low in _DOC_NAMES or ext in {"pdf", "txt", "md"}:
         return "documentation"
     if ext in _SIDECAR_EXTS or name_low in {"package.json", "manifest.json", "product.json"}:
@@ -166,10 +181,17 @@ def _build_product_group_observations(assets: list[DiscoveredAsset]) -> list[Gro
             prefix = pack.relative_path + "/"
             if leaf.relative_path.startswith(prefix):
                 role = _classify_pack_member_role(pack, leaf)
-                members_by_pack[pack.relative_path].append(
-                    GroupMemberObservation(relative_path=leaf.relative_path, role=role)
-                )
+                if role != "unrelated":
+                    members_by_pack[pack.relative_path].append(
+                        GroupMemberObservation(relative_path=leaf.relative_path, role=role)
+                    )
                 break
+
+    nested_by_pack = defaultdict(list)
+    for child in packs:
+        parent = next((pack for pack in packs_by_depth if child.relative_path.startswith(pack.relative_path + "/")), None)
+        if parent:
+            nested_by_pack[parent.relative_path].append(GroupChildObservation("product_pack", child.relative_path, "component"))
 
     observations: list[GroupObservation] = []
     for pack in packs:
@@ -196,6 +218,7 @@ def _build_product_group_observations(assets: list[DiscoveredAsset]) -> list[Gro
                 product_kind=product_kind,
                 evidence_revision=ev_digest,
                 metadata={"local_product_evidence": (pack.technical_metadata or {}).get("local_product_evidence") or {}},
+                children=tuple(sorted(nested_by_pack[pack.relative_path], key=lambda child: child.boundary_key)),
             )
         )
     return observations
@@ -261,7 +284,7 @@ def _extract_referenced_paths(relative: str, extension: str, sample: bytes, *, c
 
 def _match_key(value: str, *, case_sensitive: bool | None = None) -> str:
     cs = (os.name != "nt") if case_sensitive is None else case_sensitive
-    return value if cs else value.lower()
+    return value if cs else value.casefold()
 
 
 def _under(path: str, parent: str, *, case_sensitive: bool | None = None) -> bool:
@@ -280,6 +303,7 @@ class AutomaticOptions:
     exclude_dir_names: tuple[str, ...] = ()
     case_sensitive: bool | None = None
     mount_sentinel: str | None = None
+    scope: ScopeRules | None = None
 
     @property
     def is_case_sensitive(self) -> bool:
@@ -289,8 +313,12 @@ class AutomaticOptions:
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> AutomaticOptions:
+        scope = None
+        if any(k in config for k in ("scope_version", "selection_mode", "include_paths")):
+            scope = ScopeRules.parse(config)
+            config = {**config, **scope.config()}
         raw = config.get("exclude_paths", [])
-        if not isinstance(raw, list) or len(raw) > 64 or any(not isinstance(path, str) for path in raw):
+        if not isinstance(raw, list) or (scope is None and len(raw) > 64) or any(not isinstance(path, str) for path in raw):
             raise ValueError("Automatic exclusions must be a list of up to 64 relative paths.")
         normalized = tuple(dict.fromkeys(normalize_relative_path(path) for path in raw))
         if any(not path or len(path) > 1024 for path in normalized):
@@ -345,10 +373,12 @@ class AutomaticOptions:
             exclude_runtime_dirs=exclude_runtime_dirs,
             exclude_dir_names=tuple(dict.fromkeys(clean_dir_names)),
             case_sensitive=case_sensitive,
-            mount_sentinel=mount_sentinel,
+            mount_sentinel=mount_sentinel, scope=scope,
         )
 
     def excludes(self, relative: str) -> bool:
+        if self.scope:
+            return self.scope.decision(relative) == "skip"
         cs = self.is_case_sensitive
         return any(_under(relative, path, case_sensitive=cs) for path in self.exclude_paths)
 
@@ -359,6 +389,10 @@ class AutomaticOptions:
         return any(folded == item.casefold() for item in self.exclude_dir_names)
 
     def has_excluded_descendant(self, relative: str) -> bool:
+        if self.scope:
+            return self.scope.decision(relative) != "eligible" or self.scope.contains_exclusion(relative)
+        if not relative:
+            return bool(self.exclude_paths)
         cs = self.is_case_sensitive
         return any(_under(path, relative, case_sensitive=cs) for path in self.exclude_paths)
 
@@ -448,17 +482,29 @@ def _classify_loose(
         raise PathSecurityError("Source is no longer a regular file.")
     max_sample = min(_HEADER_LIMIT, request.limits.max_input_bytes or _HEADER_LIMIT)
     extension = file_extension(path.name)
-    # Only structured text formats need a longer header. Other probes use signature bytes.
-    needs_longer = extension in {"json", "gltf", "mtl"}
+    layout = variant_layout(relative)
+    variant_svg = extension == "svg" and layout is not None
+    needs_longer = variant_svg or extension in {"json", "gltf", "mtl", "dxf", "atn", "cube", "drx"} or needs_application_sample(extension)
     sample_limit = max_sample if needs_longer else min(32, max_sample)
     with path.open("rb") as stream:
         sample = stream.read(sample_limit)
+        if sample_limit < max_sample and len(sample) < info.st_size and needs_application_sample(extension, sample):
+            sample += stream.read(max_sample - len(sample))
         complete = len(sample) == info.st_size
-        result = classify_file(path.name, sample, complete=complete)
+        result = classify_file(path.name, sample, complete=complete, timeout_seconds=request.limits.timeout_seconds)
         creative_info: dict[str, Any] = {
             "kind": result.kind, "format": result.format, "applications": result.applications,
-            "confidence": result.confidence, "extension": extension[:64], "revision": "1",
+            "confidence": result.confidence, "extension": extension[:64], "revision": result.revision,
         }
+        if result.container:
+            creative_info["container"] = result.container
+        if result.adapter_id:
+            creative_info["adapter"] = result.adapter_id
+        if variant_svg and complete:
+            creative_info["variant_digest"] = hashlib.sha256(sample).hexdigest()
+        if layout and layout[3]:
+            width, height = layout[3].split("x", 1)
+            creative_info["declared_dimensions"] = [int(width), int(height)]
         referenced = _extract_referenced_paths(relative, extension, sample, complete=complete)
         if referenced:
             creative_info["referenced_paths"] = referenced
@@ -466,6 +512,8 @@ def _classify_loose(
             "discovery_reason": result.evidence,
             "creative": creative_info,
         }
+        if result.adapter_id == "comfyui":
+            classification["workflow"] = result.details if info.st_size <= MAX_WORKFLOW_BYTES else {"status": "input_limit"}
         if result.format == extension:
             photo = _photo_item(path, relative, info, request.limits, stream=stream)
             if photo is not None:
@@ -487,7 +535,8 @@ def _classify_loose(
     ):
         raise OSError("Source changed during discovery")
     fingerprint = _compute_fingerprint(relative, info.st_mtime, info.st_size,
-                                       f"automatic:1:{info.st_mtime_ns}:{result.format}")
+                                       f"automatic:{result.revision}:{info.st_mtime_ns}:{result.format}"
+                                       + (f":{creative_info['variant_digest']}" if "variant_digest" in creative_info else ""))
     cat_slug, subcat = infer_creative_category(relative, result.kind, result.format)
     return DiscoveredAsset(
         relative_path=relative, title=path.stem, original_name=path.name, slug=slugify(path.stem),
@@ -573,7 +622,7 @@ def _build_creative_bundle_asset(
 
 class AutomaticDiscoveryHandler(AssetHandler):
     handler_id = "automatic"
-    revision = "1"
+    revision = "4"
 
     def __init__(self, config: dict[str, Any], max_items: int | None):
         self.options = AutomaticOptions.from_config(config)
@@ -582,6 +631,17 @@ class AutomaticDiscoveryHandler(AssetHandler):
 
     def discover(self, reader: ReadOnlyLibrary, request: DiscoveryRequest) -> DiscoveryResult:
         return self._scan(reader, request, None)
+
+    def probe(self, request: ProbeRequest) -> ProbeResult:
+        from app.config import get_settings
+        from app.services.format_registry import FORMATS_BY_EXTENSION, FORMATS_BY_ID
+
+        observed = classify_file(request.filename, request.header, complete="complete" in request.context)
+        entry = FORMATS_BY_ID.get(observed.adapter_id) or FORMATS_BY_EXTENSION.get(observed.format)
+        supported = observed.confidence == "high" and entry is not None
+        capabilities = entry.capabilities(get_settings()) if supported else HandlerCapabilities()
+        return ProbeResult(entry.id if entry else self.handler_id, entry.revision if entry else self.revision,
+                           observed.kind, observed.format, capabilities, (observed.evidence,))
 
     def discover_one(self, reader: ReadOnlyLibrary, request: DiscoveryRequest, relative_path: str) -> DiscoveryResult:
         return self._scan(reader, request, normalize_relative_path(relative_path))
@@ -681,7 +741,27 @@ class AutomaticDiscoveryHandler(AssetHandler):
         start = "" if target is not None else request.subtree
         scoped_reader = ReadOnlyLibrary(reader.library_id, root)
         pending = [start]
+        scope = self.options.scope
+        if scope and scope.mode == "selected":
+            # Start directly at selected leaves. Ancestor files and unrelated siblings
+            # cannot contribute package evidence or appear in scan coverage.
+            pending = []
+            for selected in reversed(scope.includes):
+                if scope.decision(selected) != "eligible" or any(
+                    self.options.excludes_dir_name(part) or (software_extension(part) and not self.options.allow_software)
+                    for part in selected.split("/")
+                ):
+                    continue
+                if target and not _under(target, selected, case_sensitive=scope.sensitive):
+                    continue
+                if not start or _under(selected, start, case_sensitive=scope.sensitive):
+                    pending.append(selected)
+                elif _under(start, selected, case_sensitive=scope.sensitive):
+                    pending.append(start)
         delegated_roots: set[str] = set()
+        unvisited: set[str] = set()
+        raw_files = raw_bytes = 0
+        file_metadata = hashlib.sha256()
         delegated_inputs: set[str] = set()
         delegated_packs: set[str] = set()
         raw_conc = self.config.get("scan_concurrency")
@@ -692,6 +772,17 @@ class AutomaticDiscoveryHandler(AssetHandler):
         pool = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 and target is None and self.max_items is None else None
         source_observations = request.source_observations
         cache_scope = (reader.library_id, root, json.dumps(self.config, sort_keys=True), request.limits)
+        published = 0
+        closed: list[str] = []
+        current_folder = start
+
+        def publish(inside_folder: bool = False) -> None:
+            nonlocal published
+            if request.on_inventory and (len(assets) != published or closed):
+                frontier = [*pending, current_folder] if inside_folder else list(pending)
+                request.on_inventory(assets[published:], closed, frontier)
+                published = len(assets)
+                closed.clear()
 
         def append(asset: DiscoveredAsset) -> None:
             if self.max_items is not None and len(assets) >= self.max_items:
@@ -699,6 +790,8 @@ class AutomaticDiscoveryHandler(AssetHandler):
                 raise TraversalStopped(ScanStatus.PARTIAL)
             assets.append(asset)
             traversal.note_asset(asset.relative_path)
+            if request.on_inventory and (len(assets) == 24 or len(assets) % 100 == 0):
+                publish(inside_folder=True)
 
         def _probe_loose_file(
             entry: os.DirEntry, verified_dir: Path,
@@ -733,18 +826,19 @@ class AutomaticDiscoveryHandler(AssetHandler):
             except OSError:
                 return ("gap", path, "source_unreadable")
 
-        def discover_file(entry: os.DirEntry, verified_dir: Path) -> None:
-            path = Path(entry.path)
-            relative = path.relative_to(root).as_posix()
-            if target is not None and relative != target:
-                return
-            kind_res, res_path, payload = _probe_loose_file(entry, verified_dir)
+        def record_probe(result: tuple[str, Path, DiscoveredAsset | str]) -> None:
+            kind_res, res_path, payload = result
             if kind_res == "asset":
                 append(payload)  # type: ignore[arg-type]
             elif kind_res == "exclude":
                 traversal.exclude(res_path, str(payload))
             else:
                 traversal.gap(res_path, str(payload))
+
+        def discover_file(entry: os.DirEntry, verified_dir: Path) -> None:
+            relative = Path(entry.path).relative_to(root).as_posix()
+            if target is None or target == relative:
+                record_probe(_probe_loose_file(entry, verified_dir))
 
         def _collapse_unreal_dir(
             directory: Path, relative: str, descriptor: DescriptorInfo | None, reason: str,
@@ -758,9 +852,25 @@ class AutomaticDiscoveryHandler(AssetHandler):
             append(replace(item, handler_id="unreal", applications=("unreal",)))
 
         def walk(relative: str) -> None:
+            nonlocal raw_files, raw_bytes
             traversal.note_dir(relative)
             directory = scoped_reader.resolve_path(relative)
             dirs, files = _scan_dir_children(directory, config)
+            if request.collect_inventory_totals:
+                unvisited.discard(relative)
+                unvisited.update(Path(d.path).relative_to(root).as_posix() for d in dirs)
+                for entry in files:
+                    path = Path(entry.path)
+                    traversal.check(path)
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        traversal.gap(path, "file_metadata_unavailable")
+                        continue
+                    raw_files += 1
+                    raw_bytes += info.st_size
+                    file_metadata.update(json.dumps([relative, entry.name, info.st_size, info.st_mtime_ns,
+                                                     info.st_dev, info.st_ino]).encode())
 
             covered = relative in delegated_packs
             if covered:
@@ -922,16 +1032,14 @@ class AutomaticDiscoveryHandler(AssetHandler):
             # Numbered frames remain individual physical assets with stable IDs.
 
             if pool is not None and len(loose) >= 4:
-                futures = [pool.submit(_probe_loose_file, entry, directory) for entry in loose]
-                for fut in futures:
+                window = concurrency * 2
+                for offset in range(0, len(loose), window):
                     traversal.check(directory)
-                    kind_res, res_path, payload = fut.result()
-                    if kind_res == "asset":
-                        append(payload)  # type: ignore[arg-type]
-                    elif kind_res == "exclude":
-                        traversal.exclude(res_path, str(payload))
-                    else:
-                        traversal.gap(res_path, str(payload))
+                    futures = [pool.submit(_probe_loose_file, entry, directory)
+                               for entry in loose[offset:offset + window]]
+                    for future in futures:
+                        traversal.check(directory)
+                        record_probe(future.result())
             else:
                 for entry in loose:
                     discover_file(entry, directory)
@@ -944,7 +1052,7 @@ class AutomaticDiscoveryHandler(AssetHandler):
             for child in reversed(dirs):
                 child_path = Path(child.path)
                 child_relative = child_path.relative_to(root).as_posix()
-                if target is not None and not _under(target, child_relative):
+                if target is not None and not _under(target, child_relative, case_sensitive=self.options.case_sensitive):
                     continue
                 if child.name.casefold().endswith("_files") and child.name[:-6].casefold() in html_stems:
                     traversal.exclude(child_path, "html_companion_dir")
@@ -965,8 +1073,18 @@ class AutomaticDiscoveryHandler(AssetHandler):
             else:
                 while pending:
                     relative = pending.pop()
+                    current_folder = relative
+                    previous_gaps = len(traversal.gaps)
                     try:
                         walk(relative)
+                        if request.on_inventory and len(traversal.gaps) == previous_gaps:
+                            closed.append(relative)
+                            if len(closed) >= 100:
+                                publish()
+                        if request.resume_pending:
+                            # Prioritize previously pending children only after their
+                            # current parent has authorized and rediscovered them.
+                            pending.sort(key=request.resume_pending.__contains__)
                     except PathSecurityError:
                         traversal.exclude(root / relative, "linked_or_unsafe_source")
                     except (OSError, ValueError):
@@ -974,6 +1092,7 @@ class AutomaticDiscoveryHandler(AssetHandler):
                             raise
                         traversal.gap(root / relative, "directory_unreadable")
             traversal.check(root / start)
+            publish()
         except TraversalStopped as stopped:
             traversal.status = stopped.status
         except FileNotFoundError:
@@ -987,9 +1106,15 @@ class AutomaticDiscoveryHandler(AssetHandler):
                 pool.shutdown(wait=True, cancel_futures=True)
         traversal.maybe_report(force=True)
         coverage = traversal.coverage()
+        if scope:
+            coverage = replace(coverage, selector_json=json.dumps(scope.config(), sort_keys=True))
         warnings.extend(f"{gap.reason}: {gap.relative_path or '.'}" for gap in coverage.gaps[:50])
         group_observations: list[GroupObservation] = []
         if target is None:
             group_observations.extend(_build_product_group_observations(assets))
             group_observations.extend(_propose_virtual_sequences(assets))
-        return DiscoveryResult(tuple(assets), coverage, tuple(warnings[:50]), tuple(group_observations))
+            group_observations.extend(observe_variant_groups(assets))
+        counted = request.collect_inventory_totals and coverage.can_reconcile and not unvisited.difference(traversal.exclusions)
+        return DiscoveryResult(tuple(assets), coverage, tuple(warnings[:50]), tuple(group_observations),
+                               raw_files if counted else None, raw_bytes if counted else None,
+                               file_metadata.hexdigest() if request.collect_inventory_totals else None)

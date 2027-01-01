@@ -103,6 +103,8 @@ def _request_json(
     try:
         with httpx.Client(follow_redirects=False, timeout=timeout, transport=transport) as client:
             resp = client.request(method, url, headers=headers, json=json_body)
+    except httpx.ReadTimeout as exc:
+        raise InferenceUnavailableError(f"Model server did not respond within {timeout:g} seconds") from exc
     except httpx.HTTPError as exc:
         raise InferenceUnavailableError(f"Inference host unreachable: {type(exc).__name__}") from exc
     if 300 <= resp.status_code < 400:
@@ -165,7 +167,7 @@ class OllamaAdapter:
     ) -> list[float]:
         data = _request_json(
             "POST", endpoint, "/api/embed", timeout=timeout, secret_ref=secret_ref,
-            json_body={"model": model, "input": "", "images": [image_b64]},
+            json_body={"model": model, "input": {"image": image_b64}},
         )
         embeddings = data.get("embeddings")
         if isinstance(embeddings, list) and embeddings:

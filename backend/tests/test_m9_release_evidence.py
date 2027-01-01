@@ -31,6 +31,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from benchmark_m9 import run_m9_benchmark  # noqa: E402
+from restore_catalog import restore  # noqa: E402
 
 
 def _insert_row(db, table: str, **values) -> None:
@@ -111,7 +112,7 @@ def test_m91_clean_upgrade_backup_restore_restart_offline_and_cancel(tmp_path: P
         assert rdb.execute("PRAGMA foreign_key_check").fetchall() == []
         assert rdb.execute("SELECT id, title FROM assets").fetchall() == [("a-legacy", "Legacy Prop")]
     with closing(sqlite3.connect(db_path)) as cdb:
-        assert cdb.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.INFERENCE_POLICY,)
+        assert cdb.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.LIBRARY_SETS,)
         assert cdb.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert cdb.execute("PRAGMA foreign_key_check").fetchall() == []
 
@@ -172,6 +173,64 @@ def test_m91_clean_upgrade_backup_restore_restart_offline_and_cancel(tmp_path: P
     assert sample.read_bytes() == sample_bytes
     assert sample.stat().st_mtime == orig_mtime
     get_settings.cache_clear()
+
+
+def test_creative_catalog_restore_preserves_routes_grants_sources_and_both_indexes(app_client, tmp_path):
+    from app.models import Asset
+    from app.models.catalog import AssetRoute, CatalogGroup, CatalogLibraryGrant, CatalogLibraryPolicy
+    from test_automatic_catalog import _create, _login, _snapshot
+    from test_creative_groups import _group_fixture
+
+    client, factory, _ = app_client
+    root = tmp_path / "Source-fixtures"
+    _group_fixture(root)
+    original = _snapshot(root)
+    _login(client)
+    library_id = _create(client, root)
+    with factory() as db:
+        assert scan_library(db, library_id)["status"] == "completed"
+        asset_id = db.scalar(select(Asset.id).where(Asset.library_id == library_id, Asset.package_format == "svg"))
+        group_id = db.scalar(select(CatalogGroup.item_id).where(CatalogGroup.library_id == library_id,
+                                                               CatalogGroup.group_kind == "variant"))
+        route = db.scalar(select(AssetRoute.slug).where(AssetRoute.asset_id == asset_id))
+        artist_id = db.scalar(select(User.id).where(User.username == "artist"))
+        admin_id = db.scalar(select(User.id).where(User.username == "admin"))
+    assert route and group_id
+    for item_id, description in [(asset_id, "PolishedPhysicalFixture"), (group_id, "PolishedVirtualFixture")]:
+        result = client.patch(f"/api/items/{item_id}/metadata", json={"description": description})
+        assert result.is_success, result.text
+    manual_url = "https://example.com/synthetic-restore-fixture"
+    manual = client.post(f"/api/items/{group_id}/web-sources", json={"url": manual_url})
+    assert manual.status_code == 201, manual.text
+    with factory() as db:
+        db.add(CatalogLibraryPolicy(library_id=library_id, revision="synthetic-restore"))
+        db.add(CatalogLibraryGrant(library_id=library_id, user_id=artist_id, operation="search"))
+        for op in ("search", "preview", "download"):
+            db.add(CatalogLibraryGrant(library_id=library_id, user_id=admin_id, operation=op))
+        db.commit()
+    db_file = Path(get_engine().url.database).resolve()
+    backup = tmp_path / "current-backup.sqlite"
+    restored_state = tmp_path / "restored-state"
+    restored_state.mkdir()
+    recovered = restored_state / "rollback.sqlite"
+    with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True)) as source, closing(sqlite3.connect(backup)) as target:
+        source.backup(target)
+    result = client.patch(f"/api/items/{group_id}/metadata", json={"description": "EditedAfterBackup"})
+    assert result.is_success, result.text
+    restore(backup, recovered)
+    with closing(sqlite3.connect(recovered.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (schema.LIBRARY_SETS,)
+        assert db.execute("SELECT asset_id FROM asset_routes WHERE slug=?", (route,)).fetchone() == (asset_id,)
+        assert db.execute("SELECT canonical_url FROM catalog_product_sources WHERE source_id=?",
+                          (manual.json()["source_id"],)).fetchone() == (manual_url,)
+        assert db.execute("SELECT operation FROM catalog_library_grants WHERE library_id=? AND user_id=?",
+                          (library_id, artist_id)).fetchall() == [("search",)]
+        assert db.execute("SELECT asset_id FROM assets_fts WHERE assets_fts MATCH 'PolishedPhysicalFixture'").fetchall() == [(asset_id,)]
+        assert db.execute("SELECT item_id FROM items_fts WHERE items_fts MATCH 'PolishedVirtualFixture'").fetchall() == [(group_id,)]
+        assert db.execute("SELECT item_id FROM items_fts WHERE items_fts MATCH 'EditedAfterBackup'").fetchall() == []
+    assert _snapshot(root) == original
 
 
 def test_m92_synthetic_workload_and_configured_ceilings():

@@ -1054,6 +1054,55 @@ a:focus-visible {
   flex-wrap: wrap;
 }
 
+.format-capability {
+  margin-block: 14px;
+  padding: 18px;
+}
+
+.format-capability h2 {
+  margin: 0 0 6px;
+}
+
+.format-operations {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 12px;
+  margin-bottom: 0;
+}
+
+.format-operations dt {
+  color: var(--text-secondary);
+}
+
+.format-operations dd {
+  margin: 0;
+  text-transform: capitalize;
+}
+
+.group-member-review {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.group-member-review label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.group-member-review select {
+  max-width: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .asset-card,
+  .gallery-thumb {
+    transition: none;
+  }
+}
+
 .page-title {
   margin: 0;
   font-size: 24px;

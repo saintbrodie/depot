@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from typing import Any
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from app.core.path_guard import normalize_relative_path
 from app.models.asset import Asset, AssetPreview
 from app.models.taxonomy import Category
-from app.services.catalog_access import Operation, asset_access, preview_allowed
+from app.services.library_sets import member_scope
+from app.services.catalog_access import Operation, asset_access, bulk_search_access, preview_allowed
 
 
 def _format_summary(asset_count: int, top_formats: list[dict[str, Any]], cat_name: str | None) -> str:
@@ -34,6 +35,7 @@ def build_folder_browser(
     *,
     viewer_id: str | None,
     library_id: str | None = None,
+    library_set_id: str | None = None,
     folder: str | None = None,
     include_tree: bool = True,
     previews_allowed: bool = True,
@@ -45,11 +47,21 @@ def build_folder_browser(
     current_depth = len(current_parts)
 
     conds = []
+    members = member_scope(db, library_set_id, viewer_id, library_id)
+    if members is not None:
+        conds.append(Asset.library_id.in_(members))
     if viewer_id is not None:
-        conds.append(asset_access(viewer_id, Operation.SEARCH))
+        conds.append(bulk_search_access(viewer_id))
     if library_id:
         conds.append(Asset.library_id == library_id)
-    if current and not include_tree:
+    leaf_counts: Counter[str] = Counter()
+    if current and include_tree:
+        # Aggregate the authorized tree in SQLite. Fetch detailed rows only
+        # for the open folder. The trim character set contains no slash.
+        directory = func.rtrim(func.rtrim(Asset.relative_path, func.replace(Asset.relative_path, "/", "")), "/")
+        leaf_counts.update(dict(db.execute(select(directory, func.count()).where(*conds).group_by(directory)).all()))
+        leaf_counts.pop("", None)
+    if current:
         from app.services.search import _folder_prefix_filter
 
         conds.append(_folder_prefix_filter(current))
@@ -74,7 +86,6 @@ def build_folder_browser(
     # Expand tree prefixes once per distinct directory.
     tree_nodes: dict[str, dict[str, Any]] = {}
     tree_children: dict[str, set[str]] = defaultdict(set)
-    leaf_counts: Counter[str] = Counter()
     directory_segments: dict[str, list[str]] = {}
 
     # Stats for immediate child subfolders of `current`
@@ -91,7 +102,7 @@ def build_folder_browser(
         if not rel_path:
             continue
         directory = rel_path.rpartition("/")[0]
-        if include_tree and directory:
+        if include_tree and not current and directory:
             leaf_counts[directory] += 1
 
         # Check whether this asset belongs under `current`

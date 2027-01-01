@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Any
@@ -21,7 +22,7 @@ import httpx
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "search_assets",
-        "description": "Search the internal Depot Unreal Engine asset catalog with keyword and facet filters.",
+        "description": "Search Depot's creative catalog with keyword, library and facet filters.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -29,7 +30,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "category": {"type": "string"},
                 "ue_version": {"type": "string"},
                 "package_format": {"type": "string"},
+                "library_id": {"type": "string"},
+                "library_set_id": {"type": "string"},
                 "limit": {"type": "integer", "default": 12},
+            },
+        },
+    },
+    {
+        "name": "list_library_sets",
+        "description": "List accessible logical libraries and visible physical connections by ID.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "preview_item_delivery",
+        "description": "Review a product or selected member delivery. Returns an exact REST request when eligible.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["item_id"],
+            "properties": {
+                "item_id": {"type": "string"},
+                "scope": {"type": "string"},
+                "version_id": {"type": "string"},
+                "occurrence_id": {"type": "string"},
+                "selected_member_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
             },
         },
     },
@@ -91,6 +114,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "query": {"type": "string"},
                 "task": {"type": "string"},
                 "library_id": {"type": "string"},
+                "library_set_id": {"type": "string"},
                 "category": {"type": "string"},
                 "kind": {"type": "string"},
                 "application": {"type": "string"},
@@ -98,7 +122,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "folder": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "availability": {"type": "string"},
-                "mode": {"type": "string", "enum": ["keyword", "semantic", "hybrid"], "default": "hybrid"},
+                "mode": {"type": "string", "enum": ["keyword", "semantic", "hybrid"], "default": "keyword"},
                 "include_unreviewed": {"type": "boolean", "default": False},
                 "result_mode": {"type": "string", "enum": ["combined", "packs", "files"], "default": "combined"},
                 "limit": {"type": "integer", "default": 8},
@@ -143,6 +167,68 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 class McpAuthError(PermissionError):
     """Raised when an MCP tool call lacks a valid Depot API token or required scope."""
+
+
+def _route_id(args: dict[str, Any], field: str) -> str:
+    value = args.get(field)
+    if not isinstance(value, str) or not re.fullmatch(r"[\w~-]{1,255}", value):
+        raise ValueError(f"Invalid {field}.")
+    return value
+
+
+def _compact_library_sets(response: dict[str, Any]) -> dict[str, Any]:
+    return {"items": [
+        {"id": group["id"], "name": group["name"], "members": [
+            {key: member[key] for key in ("library_id", "name", "health_status")}
+            for member in group["members"]
+        ]}
+        for group in response["items"]
+    ]}
+
+
+def _delivery_selection(args: dict[str, Any]) -> dict[str, Any]:
+    selected = args.get("selected_member_ids")
+    if isinstance(selected, list) and len(selected) > 32:
+        raise ValueError("Review up to 32 selected members per tool call.")
+    return {key: args[key] for key in ("scope", "version_id", "occurrence_id", "selected_member_ids")
+            if args.get(key) is not None}
+
+
+def _compact_delivery_preview(plan: dict[str, Any], selection: dict[str, Any], base_url: str) -> dict[str, Any]:
+    keys = ("item_id", "scope", "output_type", "output_filename", "member_count", "source_bytes_total",
+            "eligible", "blocker_reason", "warnings")
+    result = {key: plan[key] for key in keys}
+    entries = plan["entries"][:12]
+    result["entries"] = [{key: entry[key] for key in ("occurrence_id", "output_name", "role", "size_bytes")}
+                         for entry in entries]
+    result["entries_truncated"] = len(entries) < plan["member_count"]
+    if plan["eligible"]:
+        result["request"] = {
+            "method": "POST",
+            "url": _prefix_url(base_url, f"/api/items/{plan['item_id']}/deliver"),
+            "body": {**selection, "selection_revision": plan["selection_revision"]},
+        }
+    return result
+
+
+def _virtual_details(detail: dict[str, Any], item_id: str) -> dict[str, Any]:
+    return {
+        "id": detail.get("item_id", item_id),
+        "item_id": detail.get("item_id", item_id),
+        "title": detail.get("title", ""),
+        "description": detail.get("description") or "",
+        "publisher": detail.get("original_publisher"),
+        "category": None,
+        "subcategory": None,
+        "package_format": detail.get("format") or "group",
+        "ue_versions": [],
+        "total_size_bytes": detail.get("total_size_bytes", 0),
+        "availability_status": detail.get("availability_status", "available"),
+        "tags": [tag["name"] if isinstance(tag, dict) else str(tag) for tag in (detail.get("tags") or [])],
+        "links": [source["canonical_url"] for source in (detail.get("sources") or []) if source.get("canonical_url")],
+        "versions": detail.get("releases") or [],
+        "product_detail": detail,
+    }
 
 
 def _prefix_url(base_url: str, url: str | None) -> str | None:
@@ -213,6 +299,9 @@ def invoke_remote_tool(
                 params["ue_version"] = args["ue_version"]
             if args.get("package_format"):
                 params["package_format"] = args["package_format"]
+            for key in ("library_id", "library_set_id"):
+                if args.get(key):
+                    params[key] = args[key]
             data = _call(http, "GET", "/api/assets", params=params)
             return {
                 "total": data["total"],
@@ -231,19 +320,19 @@ def invoke_remote_tool(
             }
 
         if tool_name == "get_asset_details":
-            asset_id = str(args.get("asset_id", ""))
+            asset_id = _route_id(args, "asset_id")
             try:
                 d = _call(http, "GET", f"/api/assets/{asset_id}")
                 try:
-                    prod_detail = _call(http, "GET", f"/api/items/{asset_id}")
-                except Exception:
+                    prod_detail = _call(http, "GET", f"/api/items/{d['id']}")
+                except ValueError:
                     prod_detail = None
                 return {
                     "id": d["id"],
                     "item_id": d.get("item_id", d["id"]),
-                    "title": d["title"],
-                    "description": d.get("description", ""),
-                    "publisher": d.get("publisher"),
+                    "title": prod_detail["title"] if prod_detail else d["title"],
+                    "description": prod_detail["description"] if prod_detail else d.get("description", ""),
+                    "publisher": prod_detail["original_publisher"] if prod_detail else d.get("publisher"),
                     "category": d["category"]["name"] if isinstance(d.get("category"), dict) else d.get("category"),
                     "subcategory": d.get("subcategory"),
                     "package_format": d["package_format"],
@@ -266,23 +355,16 @@ def invoke_remote_tool(
                 }
             except ValueError:
                 d = _call(http, "GET", f"/api/items/{asset_id}")
-                return {
-                    "id": d.get("item_id", asset_id),
-                    "item_id": d.get("item_id", asset_id),
-                    "title": d.get("title", ""),
-                    "description": d.get("description") or "",
-                    "publisher": d.get("original_publisher"),
-                    "category": None,
-                    "subcategory": None,
-                    "package_format": d.get("product_kind") or "group",
-                    "ue_versions": [],
-                    "total_size_bytes": d.get("total_size_bytes", 0),
-                    "availability_status": d.get("availability_status", "available"),
-                    "tags": [t["name"] if isinstance(t, dict) else str(t) for t in (d.get("tags") or [])],
-                    "links": [s.get("canonical_url") for s in (d.get("sources") or []) if s.get("canonical_url")],
-                    "versions": d.get("releases") or [],
-                    "product_detail": d,
-                }
+                return _virtual_details(d, asset_id)
+
+        if tool_name == "list_library_sets":
+            return _compact_library_sets(_call(http, "GET", "/api/library-sets"))
+
+        if tool_name == "preview_item_delivery":
+            item_id = _route_id(args, "item_id")
+            selection = _delivery_selection(args)
+            plan = _call(http, "POST", f"/api/items/{item_id}/delivery-plan", json=selection)
+            return _compact_delivery_preview(plan, selection, root)
 
         if tool_name == "list_categories":
             data = _call(http, "GET", "/api/categories")
@@ -309,7 +391,7 @@ def invoke_remote_tool(
             }
 
         if tool_name == "get_asset_preview":
-            asset_id = str(args.get("asset_id", ""))
+            asset_id = _route_id(args, "asset_id")
             data = _call(http, "GET", f"/api/assets/{asset_id}/previews")
             return {
                 "asset_id": data["asset_id"],
@@ -325,7 +407,7 @@ def invoke_remote_tool(
             }
 
         if tool_name == "get_asset_download_url":
-            asset_id = str(args.get("asset_id", ""))
+            asset_id = _route_id(args, "asset_id")
             params = {}
             if args.get("version_id"):
                 params["version_id"] = str(args["version_id"])
@@ -344,6 +426,7 @@ def invoke_remote_tool(
                     "query",
                     "task",
                     "library_id",
+                    "library_set_id",
                     "category",
                     "kind",
                     "application",
@@ -369,7 +452,7 @@ def invoke_remote_tool(
             return data
 
         if tool_name == "request_archive_export":
-            asset_id = str(args.get("asset_id", ""))
+            asset_id = _route_id(args, "asset_id")
             body = {
                 "member_ids": args.get("member_ids") or [],
                 "profile": args.get("profile") or "zip-members",
@@ -377,14 +460,14 @@ def invoke_remote_tool(
             return _call(http, "POST", f"/api/assets/{asset_id}/exports", json=body)
 
         if tool_name == "get_export_status":
-            job_id = str(args.get("job_id", ""))
+            job_id = _route_id(args, "job_id")
             data = _call(http, "GET", f"/api/jobs/{job_id}")
             if data.get("download_url"):
                 data["download_url"] = _prefix_url(root, data["download_url"])
             return data
 
         if tool_name == "cancel_archive_export":
-            job_id = str(args.get("job_id", ""))
+            job_id = _route_id(args, "job_id")
             return _call(http, "POST", f"/api/jobs/{job_id}/cancel")
 
         raise ValueError(f"Unknown MCP tool: {tool_name}")
@@ -439,6 +522,8 @@ def invoke_tool(
         "search_assets": Operation.SEARCH,
         "get_asset_details": Operation.SEARCH,
         "list_categories": Operation.SEARCH,
+        "list_library_sets": Operation.SEARCH,
+        "preview_item_delivery": Operation.SEARCH,
         "list_collections": Operation.SEARCH,
         "get_asset_preview": Operation.PREVIEW,
         "get_asset_download_url": Operation.DOWNLOAD,
@@ -460,6 +545,8 @@ def invoke_tool(
             category_slug=args.get("category"),
             ue_version=args.get("ue_version"),
             package_format=args.get("package_format"),
+            library_id=args.get("library_id"),
+            library_set_id=args.get("library_set_id"),
             page=1,
             page_size=min(50, max(1, int(args.get("limit", 12)))),
             include_facets=False,
@@ -481,26 +568,48 @@ def invoke_tool(
             ],
         }
 
+    if tool_name == "list_library_sets":
+        from app.api.library_sets import list_sets
+
+        return _compact_library_sets(list_sets(user, db))
+
+    if tool_name == "preview_item_delivery":
+        from app.api.assets import DeliveryPlanRequest
+        from app.services.delivery import plan_item_delivery
+
+        selection = DeliveryPlanRequest.model_validate(_delivery_selection(args)).model_dump(exclude_none=True)
+        plan = plan_item_delivery(db, _route_id(args, "item_id"), user,
+                                  token_scopes=ops, token_id=token.id, **selection)
+        return _compact_delivery_preview(plan.to_dict(max_entries=12), selection, base_url)
+
     if tool_name == "get_asset_details":
         from app.services.catalog import build_product_detail
+        from app.models.catalog import AssetRoute
 
-        asset = visible_asset(db, str(args.get("asset_id", "")), user.id)
+        item_id = _route_id(args, "asset_id")
+        asset = visible_asset(db, item_id, user.id)
         if asset is None:
-            raise ValueError("Asset not found")
+            route = db.get(AssetRoute, item_id.lower())
+            if route:
+                asset = visible_asset(db, route.asset_id, user.id)
         prod_detail = build_product_detail(
             db,
-            asset.id,
+            asset.id if asset else item_id,
             user,
             show_previews=(Operation.PREVIEW in ops),
             show_download=(Operation.DOWNLOAD in ops),
             show_path=False,
         )
+        if asset is None:
+            if prod_detail is None:
+                raise ValueError("Asset not found")
+            return _virtual_details(prod_detail, item_id)
         return {
             "id": asset.id,
             "item_id": prod_detail["item_id"] if prod_detail else asset.id,
-            "title": asset.title,
-            "description": asset.description,
-            "publisher": asset.publisher,
+            "title": prod_detail["title"] if prod_detail else asset.title,
+            "description": prod_detail["description"] if prod_detail else asset.description,
+            "publisher": prod_detail["original_publisher"] if prod_detail else asset.publisher,
             "category": asset.category.name if asset.category else None,
             "subcategory": asset.subcategory,
             "package_format": asset.package_format,
@@ -619,6 +728,7 @@ def invoke_tool(
             query=args.get("query"),
             task=args.get("task"),
             library_id=args.get("library_id"),
+            library_set_id=args.get("library_set_id"),
             category=args.get("category"),
             kind=args.get("kind"),
             application=args.get("application"),
@@ -626,7 +736,7 @@ def invoke_tool(
             folder=args.get("folder"),
             tags=args.get("tags"),
             availability=args.get("availability"),
-            mode=args.get("mode", "hybrid"),
+            mode=args.get("mode", "keyword"),
             include_unreviewed=args.get("include_unreviewed") is True,
             result_mode=args.get("result_mode", "combined"),
             limit=args.get("limit", 8),

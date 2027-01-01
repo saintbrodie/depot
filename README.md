@@ -117,6 +117,7 @@ depot/
 - [Windows Deployment Guide](docs/WINDOWS_DEPLOYMENT.md)
 - [Cross-Platform Development & Deployment](docs/CROSS_PLATFORM_DEPLOYMENT.md)
 - [Administrator Guide](docs/ADMIN_GUIDE.md)
+- [Local AI setup and model roles](docs/ADMIN_GUIDE.md#local-ai-servers)
 - [REST API & MCP Reference](docs/API.md)
 - [Development Status](docs/DEVELOPMENT_STATUS.md)
 - [M9 Release Evidence](docs/RELEASE_EVIDENCE.md)

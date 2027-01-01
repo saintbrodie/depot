@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -35,9 +35,12 @@ from app.services.enrichment import (
     external_enrichment_allowed,
 )
 from app.services.folder_delivery import BundleError
+from app.services.format_inspection import WORKFLOW_JOB, inspect_catalog_workflow
 from app.services.indexer import reindex_single_asset, scan_library
 from app.services.scan_process import SCAN_JOB_TYPES, ScannerProcess, ScannerProcessError
 from app.services.zip_exports import ZIP_EXPORT_JOB, clean_abandoned_zip_scratch, run_zip_export
+from app.services.prepared_packages import PREPARED_PACKAGE_JOB, clean_prepared_packages, run_prepared_package
+from app.services.discovery_policy import POLICY_REVIEW_JOB, run_policy_review
 from app.models.library import Library
 
 logger = logging.getLogger(__name__)
@@ -94,6 +97,10 @@ class JobWorker:
             clean_abandoned_zip_scratch()
         except (BundleError, OSError):
             logger.warning("ZIP export scratch could not be maintained")
+        try:
+            clean_prepared_packages(startup=True)
+        except (BundleError, OSError, ValueError):
+            logger.warning("Prepared package scratch could not be maintained")
         try:
             clean_abandoned_derivative_scratch()
         except OSError:
@@ -185,17 +192,18 @@ class JobWorker:
             try:
                 with factory() as db:
                     if lane == "exports":
-                        predicate = BackgroundJob.job_type == ZIP_EXPORT_JOB
+                        predicate = BackgroundJob.job_type.in_((ZIP_EXPORT_JOB, PREPARED_PACKAGE_JOB))
                     elif lane == "derivatives":
                         predicate = BackgroundJob.job_type.in_(DERIVATIVE_JOB_TYPES)
                     else:
                         predicate = (
-                            (BackgroundJob.job_type != ZIP_EXPORT_JOB)
+                            (~BackgroundJob.job_type.in_((ZIP_EXPORT_JOB, PREPARED_PACKAGE_JOB)))
                             & (~BackgroundJob.job_type.in_(DERIVATIVE_JOB_TYPES))
                         )
+                    priority = [case((BackgroundJob.job_type == "generate_derivatives", 0), else_=1)] if lane == "derivatives" else []
                     next_job = (
                         select(BackgroundJob.id, BackgroundJob.job_type).where(BackgroundJob.status == "queued", predicate)
-                        .order_by(BackgroundJob.created_at.asc())
+                        .order_by(*priority, BackgroundJob.created_at.asc())
                         .limit(1)
                     )
                     candidate = db.execute(next_job).first()
@@ -210,7 +218,9 @@ class JobWorker:
 
             if job_id:
                 try:
-                    if lane == "exports":
+                    if job_type == PREPARED_PACKAGE_JOB:
+                        await asyncio.to_thread(run_prepared_package, job_id, stop_event.is_set)
+                    elif lane == "exports":
                         await asyncio.to_thread(run_zip_export, job_id, stop_event.is_set)
                     elif job_type in SCAN_JOB_TYPES:
                         await asyncio.to_thread(self._execute_scan_job, job_id, stop_event.is_set)
@@ -303,7 +313,9 @@ class JobWorker:
 
             try:
                 payload = json.loads(job.payload_json or "{}")
-                if job.job_type == "scan_library" and job.library_id:
+                if job.job_type == POLICY_REVIEW_JOB:
+                    result = run_policy_review(db, job, payload, _cancelled, _progress)
+                elif job.job_type == "scan_library" and job.library_id:
                     result = scan_library(
                         db,
                         job.library_id,
@@ -313,6 +325,9 @@ class JobWorker:
                         cancelled=_cancelled,
                         allow_empty_root=bool(payload.get("allow_empty_root", False)),
                         details_cb=_update_details,
+                        job_id=job.id,
+                        **({"subtree": payload["subtree"], "scope_stamp": payload.get("scope_stamp")}
+                           if payload.get("subtree") is not None else {}),
                     )
                 elif job.job_type == "reindex_asset" and job.asset_id:
                     _progress(0, 1, "Reindexing asset")
@@ -435,12 +450,17 @@ class JobWorker:
                             if client is not None:
                                 client.close()
                         result = stats
+                elif job.job_type == WORKFLOW_JOB and job.asset_id:
+                    _progress(0, 1, "Inspecting workflow structure")
+                    result = inspect_catalog_workflow(db, job.asset_id, payload.get("source_revision"), cancelled=_cancelled)
+                    _progress(1, 1, "Workflow inspection finished")
                 elif job.job_type == "generate_derivatives" and job.asset_id:
                     _progress(0, 1, "Generating derivatives")
                     result = generate_asset_derivatives(
                         db,
                         job.asset_id,
                         include_video_proxy=payload.get("include_video_proxy"),
+                        expected_revision=payload.get("source_revision"),
                         cancelled=_cancelled,
                     )
                     _progress(1, 1, f"Derivatives: {result.get('status')}")
@@ -456,6 +476,7 @@ class JobWorker:
                 elif job.job_type == "cache_cleanup":
                     _progress(0, 1, "Cleaning archive cache")
                     result = enforce_archive_cache_limit()
+                    clean_prepared_packages()
                     _progress(1, 1, "Cache cleanup complete")
                 else:
                     raise ValueError(f"Unsupported job type: {job.job_type}")
@@ -483,6 +504,9 @@ class JobWorker:
                              finished_at=_utcnow())
                 if current_details:
                     current_details["phase"] = domain_status
+                    if job.job_type == "scan_library":
+                        current_details["phase_label"] = "Inventory ready" if domain_status == "completed" else stage
+                        current_details["retryable_gaps"] = len((result.get("coverage") or {}).get("gaps", []))
                     current_details["coverage_status"] = domain_status
                     current_details["eta_seconds"] = None
                     current_details["updated_at"] = _utcnow().isoformat()
