@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 from datetime import datetime, timedelta, timezone
@@ -131,6 +132,54 @@ def _create_host(client, **overrides) -> dict:
 def _reset_transport():
     yield
     set_inference_transport_for_tests(None)
+
+
+def test_lm_studio_vision_uses_png_for_probes_and_asset_jobs(app_client, tmp_path):
+    client, factory, _ = app_client
+    _login(client)
+    root = tmp_path / "PNG vision fixture"
+    root.mkdir()
+    Image.new("RGB", (175, 125), "steelblue").save(root / "Sample.png")
+    library_id = _create_lib(client, root)
+    with factory() as db:
+        scan_library(db, library_id, compute_dir_sizes=False)
+        _permit_fixture_analysis(db, library_id)
+
+    image_sizes = []
+
+    def respond(request):
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "fixture-vision"}]})
+        assert request.url.path == "/v1/chat/completions"
+        url = json.loads(request.content)["messages"][1]["content"][1]["image_url"]["url"]
+        prefix, _, encoded = url.partition(",")
+        if prefix != "data:image/png;base64":
+            return httpx.Response(400, json={"error": {"message": "URL must be a base64 encoded image"}})
+        raw = base64.b64decode(encoded, validate=True)
+        assert len(raw) <= 4096
+        with Image.open(io.BytesIO(raw)) as image:
+            assert image.format == "PNG"
+            assert image.width * image.height <= 10_000
+            image_sizes.append(image.size)
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"short_description":"Blue fixture"}'}}]})
+
+    set_inference_transport_for_tests(_make_mock_transport(respond))
+    host = _create_host(client, provider="lm_studio", schedule_mode="manual",
+                        enabled_operations=["vision"], models={"vision": "fixture-vision"},
+                        max_pixels=10_000, max_input_bytes=4096)
+    host_path = f"/api/ai/hosts/{host['id']}"
+    probe = client.post(f"{host_path}/probe")
+    assert probe.json()["capabilities"]["vision"]["supported"], probe.text
+    assert image_sizes == [(16, 16)]
+
+    queue = client.post(f"/api/ai/libraries/{library_id}/enqueue", json={"host_id": host["id"]})
+    assert queue.json()["enqueued"] == 1, queue.text
+    result = client.post(f"{host_path}/dispatch")
+    assert result.json()["completed"] == 1, result.text
+    assert len(image_sizes) == 2 and image_sizes[1] != (16, 16)
+    with factory() as db:
+        observation = db.scalar(select(AiObservation))
+        assert observation is not None and observation.status == "active"
 
 
 def test_m71_independent_hosts_windows_capacity_pause_and_destination_policy(app_client, tmp_path):

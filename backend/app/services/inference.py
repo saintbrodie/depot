@@ -416,12 +416,17 @@ def build_payload_preview(db: Session, library_id: str, *, asset_id: str | None 
         "text_payload_example": sample_payload,
         "image_policy": {
             "enabled": bool(policy["input_scope"].get("derivatives", True)),
-            "format": "stripped_resized_webp_derivative_only",
+            "format": "stripped_resized_derivative_only",
+            "vision_encoding_by_provider": {"lm_studio": "png", "ollama": "webp"},
             "never_sends_originals": True,
             "skips_audio_covers": True,
         },
         "excluded_fields": excluded,
     }
+
+
+def _inference_image_format(host: InferenceHost, operation: str) -> str:
+    return "PNG" if host.provider == "lm_studio" and operation == "vision" else "WEBP"
 
 
 def build_safe_image_input(
@@ -430,8 +435,9 @@ def build_safe_image_input(
     host: InferenceHost,
     *,
     input_scope: dict[str, bool] | None = None,
+    operation: str = "image_embed",
 ) -> tuple[bytes, str] | None:
-    """Load ONLY a cached metadata-free derivative/thumbnail WebP, resized to host budgets."""
+    """Prepare a metadata-free image from an authorized cached preview within host budgets."""
     scope = input_scope if input_scope is not None else get_library_ai_policy_record(db, asset.library_id)["input_scope"]
     if not scope.get("derivatives", True):
         return None
@@ -494,6 +500,8 @@ def build_safe_image_input(
 
     max_pixels = max(1, int(host.max_pixels or 2_073_600))
     max_bytes = max(4096, int(host.max_input_bytes or 4 * 1024 * 1024))
+    image_format = _inference_image_format(host, operation)
+    encoder_options = {"compress_level": 3} if image_format == "PNG" else {"quality": 80, "method": 2}
     try:
         with Image.open(cached_path) as img:
             work = img.convert("RGB")
@@ -505,12 +513,14 @@ def build_safe_image_input(
                 )
             work.info.clear()
             buf = io.BytesIO()
-            work.save(buf, format="WEBP", quality=80, method=2)
+            work.save(buf, format=image_format, **encoder_options)
             raw = buf.getvalue()
             if len(raw) > max_bytes:
                 work.thumbnail((640, 640), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
-                work.save(buf, format="WEBP", quality=65, method=2)
+                if image_format == "WEBP":
+                    encoder_options["quality"] = 65
+                work.save(buf, format=image_format, **encoder_options)
                 raw = buf.getvalue()
     except OSError:
         return None
@@ -594,7 +604,7 @@ def enqueue_inference_for_asset(
         if op in {"text_embed", "text_generate"}:
             _, input_rev = build_safe_text_input(db, asset, input_scope=scope)
         else:
-            img_data = build_safe_image_input(db, asset, host, input_scope=scope)
+            img_data = build_safe_image_input(db, asset, host, input_scope=scope, operation=op)
             if img_data is None:
                 continue
             _, input_rev = img_data
@@ -738,9 +748,9 @@ def refill_automatic_queues(
     return {"enqueued": total_enqueued, "libraries": len(policies)}
 
 
-def _tiny_probe_webp_b64() -> str:
+def _tiny_probe_image_b64(image_format: str) -> str:
     buf = io.BytesIO()
-    Image.new("RGB", (16, 16), (120, 140, 160)).save(buf, format="WEBP", quality=75)
+    Image.new("RGB", (16, 16), (120, 140, 160)).save(buf, format=image_format)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -765,7 +775,6 @@ def probe_host_capabilities(
         models = _host_models(host)
         ops = _host_ops(host)
         if verify_operations and ops:
-            tiny_b64: str | None = None
             for op in ops:
                 model = str(models.get(op) or "").strip()
                 if not model:
@@ -779,16 +788,14 @@ def probe_host_capabilities(
                         )
                         capabilities[op] = {"supported": True, "model": model, "dimensions": len(vec)}
                     elif op == "image_embed":
-                        tiny_b64 = tiny_b64 or _tiny_probe_webp_b64()
                         vec = adapter.embed_image(
-                            host.endpoint_url, model, tiny_b64,
+                            host.endpoint_url, model, _tiny_probe_image_b64(_inference_image_format(host, op)),
                             timeout=timeout, secret_ref=host.secret_ref,
                         )
                         capabilities[op] = {"supported": True, "model": model, "dimensions": len(vec)}
                     elif op == "vision":
-                        tiny_b64 = tiny_b64 or _tiny_probe_webp_b64()
                         raw = adapter.vision_describe(
-                            host.endpoint_url, model, tiny_b64,
+                            host.endpoint_url, model, _tiny_probe_image_b64(_inference_image_format(host, op)),
                             'Return ONLY JSON: {"short_description":"probe","confidence":0.5}',
                             timeout=timeout, secret_ref=host.secret_ref,
                         )
@@ -1137,7 +1144,7 @@ def dispatch_host_jobs(
                     continue
                 _publish_vector(db, host, asset, "image", current_rev, job.model, job.model_revision, vec)
             elif job.operation == "vision":
-                img_data = build_safe_image_input(db, asset, host, input_scope=pol["input_scope"])
+                img_data = build_safe_image_input(db, asset, host, input_scope=pol["input_scope"], operation=job.operation)
                 if img_data is None:
                     raise InferenceUnavailableError("No cached safe preview available for vision observation")
                 raw_bytes, image_revision = img_data
@@ -1148,7 +1155,9 @@ def dispatch_host_jobs(
                     timeout=float(host.timeout_seconds), secret_ref=host.secret_ref,
                 )
                 ok_pub, reason_pub = _can_publish()
-                fresh_image = build_safe_image_input(db, asset, host, input_scope=pol["input_scope"]) if ok_pub else None
+                fresh_image = build_safe_image_input(
+                    db, asset, host, input_scope=pol["input_scope"], operation=job.operation,
+                ) if ok_pub else None
                 if ok_pub and (fresh_image is None or fresh_image[1] != image_revision):
                     ok_pub, reason_pub = False, "Prepared image changed before publication"
                 if not ok_pub:
